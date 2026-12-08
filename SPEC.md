@@ -31,7 +31,7 @@ Both `/sync.php` and `/sync` accept identical query parameters and HTTP methods.
 | Issue offline GenesisTicket | `POST /sync.php?lock_ticket` | Member/Registered/Admin `HUMOCO-DROP-REQ-V1` or server ticket PoW |
 | Submit lock batch or WAF probe | `POST /sync.php?lock` | Public (IP rate-limited; cryptographic causal & PoW admission) |
 | Inspect rotation / freeze state | `GET /sync.php?lock_freeze&anchor_id=<64-hex>` | Public (IP rate-limited) |
-| Submit pre-freeze, proposal, veto, heartbeat | `POST /sync.php?lock_freeze` | Authority / holder per §7.2 rotation rules |
+| Submit pre-freeze, proposal, veto, heartbeat | `POST /sync.php?lock_freeze` | Public (`pre_freeze`) / Authority (`propose`, `veto`, `heartbeat`) per §7.2 rotation rules |
 | Target union import & `ImportAck` | `POST /sync.php?lock_import` | Public (IP rate-limited; verifies `>= Q_old` snapshots & timelock) |
 | Sign or finalize `MigrationCert` commit | `POST /sync.php?lock_commit` | Public (IP rate-limited; verifies all `ImportAck`s / chain) |
 | Static catalog (friends only) | `GET <read_url>/index.json` | Public |
@@ -338,8 +338,6 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
        || [threshold: u8] (1B)
        || [servers.len() as u8] (1B)
        || concat(encode_server_entry(s) for s in servers)
-       || (successors.len() as u16).to_le_bytes() (2B)
-       || concat(encode_server_entry(s) for s in successors)
        || creator_mig_pub (32B)
        || [cosigner_mig_pubs.len() as u8] (1B)
        || concat(g for g in cosigner_mig_pubs)
@@ -376,9 +374,10 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
        || receiver_pubkey_hash (32B)
        || [has_change: u8] (1B)
        || change_pubkey_hash_or_zeros (32B)
+       || encrypted_payload_hash (32B)  // SHA-256(encrypted_payload)
      )
      ```
-     *(Preimage length: fixed 253 bytes. When `change_pubkey_hash` is `None`, `has_change = 0x00` and the trailing 32 bytes are `[0u8; 32]`.)*
+     *(Preimage length: fixed 285 bytes; `LockEntry` wire length remains 701 bytes because `encrypted_payload` is already present inside the entry. When `change_pubkey_hash` is `None`, `has_change = 0x00` and the preceding 32 bytes are `[0u8; 32]`.)*
    - **Flat Lock Proof-of-Work (`HUMOCO_LOCK_POW_V1`):**
      `pow_hash = SHA-256(b"HUMOCO_LOCK_POW_V1" || slot (32B) || child_lock (32B) || depth.to_le_bytes() (4B) || pow_nonce.to_le_bytes() (8B))`
      Required leading zero bits in `pow_hash`:
@@ -392,7 +391,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
      `hop_aead_nonce = SHA-256(b"HUMOCO_HOP_AEAD_NONCE_V1" || anchor_id (32B) || ds_tag_bytes (32B) || child_lock (32B) || layer2_signature (64B))[0..24]`
    - AAD (96 bytes): `slot (32B) || child_lock (32B) || sender_pubkey (32B)`
    - Plaintext (fixed **321 bytes**, little-endian integers):
-     - `flags`: `u8` (1B; bit `0` = `is_genesis`, bit `1` = `has_privacy_guard`, bits `2..7` = `0`)
+     - `flags`: `u8` (1B; bit `0` = `is_genesis`, bit `1` = `has_privacy_guard`, bit `2` = `non_redeemable_test_voucher`, bits `3..7` = `0`)
      - `l2_voucher_id`: `[u8; 32]` (32B; SHA3-256 raw L2 voucher container ID)
      - `commitment_c`: `[u8; 32]` (32B; Pedersen commitment $C = X + h \cdot B$, all-zeros when `is_genesis`)
      - `trap_p`: `[u8; 32]` (32B; SST V5 trap point $P_i = x \cdot G_i$, all-zeros when `is_genesis`)
@@ -448,6 +447,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
   {
     "anchor_id": "<64-hex>",
     "retain_until_quarter": 8125,
+    "bound_root_slot": null,
     "pow_timestamp": null,
     "pow_nonce": null
   }
@@ -459,6 +459,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
     "ticket": {
       "anchor_id": "<64-hex>",
       "retain_until_quarter": 8125,
+      "bound_root_slot": null,
       "issued_at": 1794916800,
       "lock_pub": "<64-hex>",
       "sig": "<128-hex>"
@@ -524,7 +525,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
      "quorum_certificates": [{ "...": "Optional QuorumCertificate JSON list for conflict healing" }]
    }
    ```
-   Bounds: `1 <= entries.len() <= 64`, non-zero `recipient_nonce`, each entry hex decodes to exactly 701 bytes.
+   Bounds: `1 <= entries.len() <= 64` (clients chunk deeper chains up to `MAX_PATH_DEPTH + 1 = 257` sequentially into `<= 64`-entry batches), non-zero `recipient_nonce`, each entry hex decodes to exactly 701 bytes.
 
 4. **Server Validation & Execution Order (Single Atomic `redb` Write Tx / PHP Lock+Link):**
    1. **Retention & Rollback Check (before writes):** If `known_head_receipt` is supplied, verify its `lock_pub == S.lock_pub`, `bucket == request.bucket`, `sig` valid over `HUMOCO_LOCK_RECEIPT_V1`. (Unsigned or forged receipts are rejected with `400`/`401` and **never** freeze a bucket.) First check `now >= bucket_purge_after_secs(kr.retain_until_quarter)` (and for an existing bucket `now >= bucket_purge_after_secs(bucket.retain_until_quarter)`): if expired, return **`410 Gone`** (`{"error": "retention_expired"}`, without `"revocation"`) **before** any rollback tombstone creation. Otherwise, if the bucket exists and either `known.write_seq > local.write_seq` or (`known.write_seq == local.write_seq && known.bucket_head != local.bucket_head`), OR if `known_head_receipt` carries a valid signature for this bucket when the bucket is missing altogether: **immediately mark the bucket self-frozen (`BUCKET_SELF_FROZEN`)** and return **`409 Conflict`** (`{"error": "bucket_self_frozen", "bucket": "<64-hex>"}`).
@@ -600,7 +601,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
 2. **`POST /sync.php?lock_freeze` (`{"action": ...}`):**
    - `pre_freeze`: Freezes active bucket with TTL `lock.pre_freeze_ttl_secs` (`1800 s`) and returns non-permanent `SnapshotExport`.
    - `heartbeat`: Verifies `CreatorHeartbeat` (`HUMOCO_CREATOR_HB_V1`) against `creator_mig_pub` and updates `last_creator_activity_secs`.
-   - `propose`: Enforces `voted_proposal[from_rev]` uniqueness (re-returns idempotently if identical digest, `409 Conflict` on differing proposal), authority/standby authorization, `CREATOR_INACTIVITY_TAKEOVER_SECS` (`30 d`) for `ProposalInitiator::Cosigner`, nomination binding (`humoco_proto::verify_nomination_binding`, including monotone `new_threshold >= 2` floor whenever `cosigner_mig_pubs` is empty and `prev.threshold >= 2`, and `new_threshold >= prev.threshold` when cosigners are present without full cosigner consent), binds `frozen_at = now` for the effective timelock (`0 s` when `initiator == Creator` and either `cosigner_mig_pubs` is empty with `is_pure_committee_growth` holding without shrinking/replacing any existing server, OR `!cosigner_mig_pubs.is_empty()` and every co-signer index `0..cosigner_mig_pubs.len()` carries a verified signature in `proposal.cosigner_cosigs`; otherwise `72 h` / `259200 s`), permanently freezes the bucket, and returns signed `SnapshotExport` (`HUMOCO_FREEZE_SNAP_V1` + `HUMOCO_FREEZE_STATE_V1`, committing `bound_root_slot`).
+   - `propose`: Enforces `voted_proposal[from_rev]` uniqueness (re-returns idempotently if identical digest, `409 Conflict` on differing proposal), authority authorization (`Creator` or active `Cosigner` holding `>= 1` seat in `prev_manifest.servers`; no standby/holder proposals), `CREATOR_INACTIVITY_TAKEOVER_SECS` (`30 d`) for `ProposalInitiator::Cosigner` (requiring unanimous `cosigner_cosigs` across all **active** co-signers `active_cosigner_indices()`, where `new_creator_cnt == 0` allows `prev.threshold <= new_servers.len() <= prev.servers.len()`), nomination binding (`humoco_proto::verify_nomination_binding`, including universal monotone `new_threshold >= 2` whenever `prev.threshold >= 2`, strict `new_threshold == prev.threshold` and no creator seat growth when active co-signers exist without unanimity), binds `frozen_at = now` for the effective timelock (`0 s` iff `initiator == Creator` AND either `active_cosigner_indices().is_empty()` with `is_pure_committee_growth` holding without shrinking/replacing any existing server, OR `!active_cosigner_indices().is_empty()` with verified `cosigner_cosigs` for every active co-signer index; otherwise `72 h` / `259200 s`), permanently freezes the bucket, and returns signed `SnapshotExport` (`HUMOCO_FREEZE_SNAP_V1` + `HUMOCO_FREEZE_STATE_V1`, committing `bound_root_slot`).
    - `veto`: Before `timelock` expiry AND before any `sign_commit` has locked `committed_state_hash` (`409 Conflict` once `sign_commit` is recorded), verifies `MigrationVeto` (`HUMOCO_MIGRATION_VETO_V1`) from an authority distinct from the proposer, blacklists `proposal_hash`, clears `voted_proposal[from_rev]`, and unfreezes the bucket back to `Active`.
 3. **`POST /sync.php?lock_import` (Stateless / Read-Only):** Target server in `proposal.new_servers` verifies `active_manifest.verify_anchor_id(&anchor_id)`, `retain_until_quarter` invariance (and `410 retention_expired` if past `bucket_purge_after_secs`), `lock_max_buckets` budget (`50000` default cap), effective timelock elapsed against both `proposal.proposed_at` and `>= Q_old` snapshot `frozen_at` timestamps, nomination binding, and executes `humoco_proto::resolve_import_union`:
    - Preserves every single-entry slot, reconciles `bound_root_slot` across snapshots, resolves conflicting slots with a strict-highest-revision `QuorumCertificate` across historical committees `origin_rev..=from_rev`, and tracks `ConflictProvenance` (`root_conflict`, `descendant_quarantine`, `dual_qc_locked`) per conflict group.

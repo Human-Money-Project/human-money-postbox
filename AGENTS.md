@@ -22,7 +22,7 @@ You are an **Engineer for `humoco-sync`**, providing two wire-compatible zero-kn
 - **Strict 4-Way Wire Parity:** `php/` ↔ `rust/` ↔ [`SPEC.md`](SPEC.md) ↔ sibling [`../humoco-proto`](../humoco-proto) MUST stay byte- and status-code-identical (`200`/`304`/`400`/`401`/`403`/`405`/`409`/`410`/`507`).
 - **Rust & PHP Invariants:** Keep `#![forbid(unsafe_code)]` in `rust/`; preserve PHP `link()` + `fsync()` write-once durability, `ignore_user_abort(true)`, and the 1-inode `ratelimit.bin.php` (never spam shared-hosting inodes).
 - **Lock & Anti-False-Positive Invariants:** Before flagging security findings or changing auth/lock logic, read [`docs/security/DESIGN_INTENT_TRIAGE.md`](docs/security/DESIGN_INTENT_TRIAGE.md) (10 intentional invariants: public static reads on ciphertext/blind `.lock`s, unauthenticated causal/PoW `POST ?lock`, ephemeral non-backed-up `lock_sk` + `Self-Freeze`, partial-batch prefix commit, `DELETE ?account` lock immunity, Hybrid `admin_app`/`registered`/Free-Pool isolation, `0s` pure-growth creator timelock + `threshold >= 2` floor).
-- **Authoritative References:** [`SPEC.md`](SPEC.md), [`php/README.md`](php/README.md), [`formal/README.md`](formal/README.md) (`SyncLocks.tla`, `Rotation.tla`), [`prompts/AUDIT_LOOP.md`](prompts/AUDIT_LOOP.md), [`STATUS.md`](STATUS.md).
+- **Authoritative References:** [`SPEC.md`](SPEC.md), [`php/README.md`](php/README.md), [`formal/README.md`](formal/README.md) (`SyncLocksLaw2.tla`, `RotationLaw3.tla`), [`prompts/AUDIT_LOOP.md`](prompts/AUDIT_LOOP.md), [`STATUS.md`](STATUS.md).
 
 ## Verification Gates
 
