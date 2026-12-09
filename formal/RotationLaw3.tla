@@ -32,9 +32,10 @@
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
-    Law3_RemoveStandbySystem, \* FALSE = old standby system (#15a/#15b); TRUE = Law 3 (no standbys)
-    B3_ActiveCosignersOnly,   \* FALSE = old all-ever-registered cosigners (#B3); TRUE = only active cosigners (seat >= 1)
-    Scenario                  \* "FullSafety" | "LiveTakeover30d" | "LiveDeadCosignerShrink" | "LiveB3TwoStep"
+    Law3_RemoveStandbySystem,   \* FALSE = old standby system (#15a/#15b); TRUE = Law 3 (no standbys)
+    B3_ActiveCosignersOnly,     \* FALSE = old all-ever-registered cosigners (#B3); TRUE = only active cosigners (seat >= 1)
+    Law3_RejectCosignerSelfVeto,\* FALSE = old auto-veto order + server allows cosigner veto (#3); TRUE = cosigner self-veto rejected
+    Scenario                    \* "FullSafety" | "LiveTakeover30d" | "LiveDeadCosignerShrink" | "LiveCosignedDeadShrink" | "LiveB3TwoStep"
 
 \* Server pool:
 \*   "c1"   = initial Creator server (BYZANTINE in FullSafety: may submit empty snapshot {}!)
@@ -194,11 +195,11 @@ Init ==
           ELSE IF s = "c1" THEN {"L1", "L2"}
           ELSE {}]
     /\ crashed = CASE Scenario = "LiveTakeover30d"        -> {"c1", "c_sb"}
-                   [] Scenario = "LiveDeadCosignerShrink" -> {"m1", "m_sb"}
+                   [] Scenario \in {"LiveDeadCosignerShrink", "LiveCosignedDeadShrink"} -> {"m1", "m_sb"}
                    [] Scenario \in {"LiveB3TwoStep", "CalibBug10b"} -> {"m1", "m_sb"}
                    [] OTHER                               -> {}
     /\ creatorInactive30d \in (IF Scenario = "FullSafety" THEN BOOLEAN ELSE {Scenario = "LiveTakeover30d"})
-    /\ g1Inactive \in (IF Scenario = "FullSafety" THEN BOOLEAN ELSE {Scenario \in {"LiveDeadCosignerShrink", "LiveB3TwoStep", "CalibBug10b"}})
+    /\ g1Inactive \in (IF Scenario = "FullSafety" THEN BOOLEAN ELSE {Scenario \in {"LiveDeadCosignerShrink", "LiveCosignedDeadShrink", "LiveB3TwoStep", "CalibBug10b"}})
     /\ g2Inactive = FALSE
     /\ freezeState = [s \in AllServers |-> "none"]
     /\ freezeAge = [s \in AllServers |-> 0]
@@ -303,6 +304,8 @@ SubmitProposal(init, cS, g1S, g2S, cosigs) ==
     /\ ((Scenario /= "FullSafety" /\ Law3_RemoveStandbySystem) => ((cS \cup g1S \cup g2S) \cap crashed = {}))
     \* In LiveB3TwoStep, Rev 2 tests Cosigner-G2 recovery specifically AFTER Creator disappears for 30d:
     /\ ((Scenario \in {"LiveB3TwoStep", "CalibBug10b"} /\ rev = 2) => creatorInactive30d)
+    \* In LiveCosignedDeadShrink, Creator + alive G2 explicitly co-sign removing dead G1:
+    /\ (Scenario = "LiveCosignedDeadShrink" => (init = "Creator" /\ "G2" \in cosigs))
     /\ LET redG == (Cardinality(g1S) < Cardinality(curG1Seats) /\ "G1" \notin cosigs)
                    \/ (Cardinality(g2S) < Cardinality(curG2Seats) /\ "G2" \notin cosigs)
        IN  /\ hasProposal' = TRUE
@@ -330,8 +333,8 @@ VetoProposal(vetoer) ==
     /\ timelockAge < TimelockTicks
     /\ round < MaxRounds
     /\ ( \/ (vetoer = "Creator" /\ ~creatorInactive30d /\ votedProposal.initiator /= "Creator")
-         \/ (vetoer = "G1"      /\ ~g1Inactive         /\ "G1" \notin votedProposal.cosigs /\ (B3_ActiveCosignersOnly => "G1" \in ActiveCosigners))
-         \/ (vetoer = "G2"      /\ ~g2Inactive         /\ "G2" \notin votedProposal.cosigs /\ (B3_ActiveCosignersOnly => "G2" \in ActiveCosigners)) )
+         \/ (vetoer = "G1"      /\ ~g1Inactive         /\ (Law3_RejectCosignerSelfVeto => "G1" \notin votedProposal.cosigs) /\ (B3_ActiveCosignersOnly => "G1" \in ActiveCosigners))
+         \/ (vetoer = "G2"      /\ ~g2Inactive         /\ (Law3_RejectCosignerSelfVeto => "G2" \notin votedProposal.cosigs) /\ (B3_ActiveCosignersOnly => "G2" \in ActiveCosigners)) )
     /\ round' = round + 1
     /\ hasProposal' = FALSE
     /\ votedProposal' = DummyProposal
@@ -366,6 +369,31 @@ ZombieG1AttemptsVeto ==
                    creatorInactive30d, g1Inactive, g2Inactive, round,
                    committedHashLocked, committedCountPerRev, lastCommitInfo>>
 
+\* #3 Surviving Co-Signer Background Auto-Veto (when G2 co-signs removing dead G1):
+\*   - When Law3_RejectCosignerSelfVeto = FALSE (old bug): evaluate_cosigner_veto_reason
+\*     checked `reducedG` BEFORE `cosigs`, and MigrationVeto::verify allowed G2's veto
+\*     -> infinite self-veto livelock cancelling G2's own co-signed proposal!
+\*   - When Law3_RejectCosignerSelfVeto = TRUE: both client & servers reject self-veto.
+AutoVetoByG2 ==
+    /\ Scenario = "LiveCosignedDeadShrink"
+    /\ rev < MaxRev /\ hasProposal /\ ~committedHashLocked
+    /\ timelockAge < TimelockTicks
+    /\ ~g2Inactive /\ "G2" \in ActiveCosigners
+    /\ IF Law3_RejectCosignerSelfVeto
+       THEN (votedProposal.initiator /= "Cosigner" /\ "G2" \notin votedProposal.cosigs /\ votedProposal.reducedG)
+       ELSE (votedProposal.reducedG /\ votedProposal.initiator /= "Cosigner")
+    /\ hasProposal' = FALSE
+    /\ votedProposal' = DummyProposal
+    /\ timelockAge' = 0
+    /\ freezeState' = [s \in AllServers |-> "none"]
+    /\ freezeAge' = [s \in AllServers |-> 0]
+    /\ hasSnapshot' = [s \in AllServers |-> FALSE]
+    /\ snapshots' = [s \in AllServers |-> {}]
+    /\ importAcks' = {}
+    /\ UNCHANGED <<rev, curCSeats, curG1Seats, curG2Seats, honestStore, crashed,
+                   creatorInactive30d, g1Inactive, g2Inactive, round,
+                   committedHashLocked, committedCountPerRev, lastCommitInfo>>
+
 TickTime ==
     /\ rev < MaxRev
     /\ \/ /\ ~hasProposal
@@ -376,6 +404,8 @@ TickTime ==
           /\ UNCHANGED timelockAge
        \/ /\ hasProposal
           /\ timelockAge < TimelockTicks
+          \* In LiveCosignedDeadShrink under ~Law3_RejectCosignerSelfVeto, background auto-veto runs before 72h elapses
+          /\ ~(Scenario = "LiveCosignedDeadShrink" /\ ~Law3_RejectCosignerSelfVeto /\ timelockAge = TimelockTicks - 1 /\ votedProposal.reducedG /\ "G2" \in ActiveCosigners)
           /\ timelockAge' = timelockAge + 1
           /\ UNCHANGED freezeAge
     /\ UNCHANGED <<rev, curCSeats, curG1Seats, curG2Seats, honestStore, crashed,
@@ -465,6 +495,7 @@ Next ==
           cs   \in SUBSET Cosigners :
             SubmitProposal(init, cS, g1S, g2S, cs)
     \/ \E v \in {"Creator", "G1", "G2"} : VetoProposal(v)
+    \/ AutoVetoByG2
     \/ ZombieG1AttemptsVeto
     \/ TickTime
     \/ \E s \in AllServers : PermanentFreezeAndSnapshot(s)
@@ -533,6 +564,17 @@ LiveShrinkSpec ==
     /\ WF_vars(\E t \in AllServers : TargetImport(t))
     /\ WF_vars(CommitMigration)
 
+\* Co-signed Dead Cosigner shrink (#3): Creator + alive G2 co-sign removing dead G1 (m1),
+\* and G2 evaluates automatic background veto without deadlocking on its own co-signature!
+LiveCosignedDeadShrinkSpec ==
+    Spec
+    /\ WF_vars(SubmitProposal("Creator", {"c1"}, {}, {"m2"}, {"G2"}))
+    /\ WF_vars(AutoVetoByG2)
+    /\ WF_vars(TickTime)
+    /\ WF_vars(\E s \in AllServers : PermanentFreezeAndSnapshot(s))
+    /\ WF_vars(\E t \in AllServers : TargetImport(t))
+    /\ WF_vars(CommitMigration)
+
 \* B3 Two-Step Liveness: Rev 1->2 Creator shrinks dead G1 (m1), THEN Creator disappears 30d,
 \* THEN Rev 2->3 surviving active Cosigner G2 ALONE completes takeover without dead G1 blocking unanimity!
 LiveB3TwoStepSpec ==
@@ -553,6 +595,9 @@ EmergencyTakeoverEventuallyCompletes ==
 
 DeadCosignerShrinkEventuallyCompletes ==
     <>(rev = 2 /\ lastCommitInfo.reducedG)
+
+CosignedDeadShrinkEventuallyCompletes ==
+    <>(rev = 2 /\ curG1Seats = {} /\ curG2Seats /= {} /\ lastCommitInfo.reducedG)
 
 B3TwoStepEventuallyRecovers ==
     <>(rev = 3)

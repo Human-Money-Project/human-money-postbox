@@ -29,6 +29,7 @@ CONSTANTS
     Law2_MergeManifestFirst,     \* TRUE = merge local manifest before evaluating receipts
     Law2_CheckRetention,         \* TRUE = enforce retention_covers on checkout
     B1_CausalSigCoversPayload,   \* TRUE = causal_sig binds SHA-256(encrypted_payload) (blocks 3rd-party poison!)
+    Law2_PerServerExclusion,     \* TRUE = exclude misbehaving server per-server instead of global Red abort (#1)
     AllowCreatorTrustInRev1,     \* FALSE = LUECKE-03 stranger trust {"g1","g2"}; TRUE = trusts Byzantine "c" (boundary test)
     Scenario                     \* "AdversarialSafety" | "AdversarialLiveness"
 
@@ -77,34 +78,40 @@ VARIABLES
     greenM1LocalRevAt, \* 0 | 1 | 2 (M1's localRevM1 at the moment greenM1 became /= "NONE")
     greenM2,           \* "NONE" | "Hop1" | "Hop2"
     greenM2Rev,        \* 0 | 1 | 2
-    greenM2LocalRevAt  \* 0 | 1 | 2
+    greenM2LocalRevAt, \* 0 | 1 | 2
+    byzFaultsM1        \* SUBSET {"WrongQuarter", "ForgedTargetConflict", "SelfEquivocation", "SelfContradiction"}
 
 vars == <<
     storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed,
     localRevM1, localRevM2, fwM1, fwM2, rawConflictM1, rawConflictM2,
     clientConflictM1, clientConflictM2,
     greenM1, greenM1Rev, greenM1LocalRevAt,
-    greenM2, greenM2Rev, greenM2LocalRevAt
+    greenM2, greenM2Rev, greenM2LocalRevAt,
+    byzFaultsM1
 >>
 
 \* --- HELPERS ---
+
+ExcludedM1(rev) ==
+    IF Law2_PerServerExclusion /\ rev = 1 /\ byzFaultsM1 /= {}
+    THEN {"c"} ELSE {}
 
 HasSimpleQC_S1_ChildOnly(fwSet, rev, tx) ==
     \E pl \in {"Valid", "Poison"} :
         Cardinality({r.server : r \in {x \in fwSet :
             x.rev = rev /\ x.slot = "s1" /\ x.tx = tx /\ x.payload = pl}}) >= Q
 
-S1PassesGreen(fwSet, trustedSet, rev, tx, checkHash) ==
+S1PassesGreen(fwSet, trustedSet, excludedSet, rev, tx, checkHash) ==
     LET matching == IF checkHash
                     THEN {x \in fwSet : x.rev = rev /\ x.slot = "s1" /\ x.tx = tx /\ x.payload = "Valid"}
                     ELSE {x \in fwSet : x.rev = rev /\ x.slot = "s1" /\ x.tx = tx}
-        srvs == {x.server : x \in matching}
+        srvs == {x.server : x \in matching} \ excludedSet
     IN  /\ Cardinality(srvs) >= Q
         /\ Cardinality(srvs \cap trustedSet) >= MinTrusted
 
-TargetPassesGreen(fwSet, trustedSet, rev, slot, tx) ==
+TargetPassesGreen(fwSet, trustedSet, excludedSet, rev, slot, tx) ==
     LET srvs == {x.server : x \in {r \in fwSet :
-                    r.rev = rev /\ r.slot = slot /\ r.tx = tx /\ r.payload = "Valid"}}
+                    r.rev = rev /\ r.slot = slot /\ r.tx = tx /\ r.payload = "Valid"}} \ excludedSet
     IN  /\ Cardinality(srvs) >= Q
         /\ Cardinality(srvs \cap trustedSet) >= MinTrusted
 
@@ -140,6 +147,7 @@ Init ==
     /\ greenM2 = "NONE"
     /\ greenM2Rev = 0
     /\ greenM2LocalRevAt = 0
+    /\ byzFaultsM1 = {}
 
 TypeOK ==
     /\ retentionOk \in BOOLEAN
@@ -155,6 +163,7 @@ TypeOK ==
     /\ greenM2 \in {"NONE", "Hop1", "Hop2"}
     /\ greenM2Rev \in {0, 1, 2}
     /\ greenM2LocalRevAt \in {0, 1, 2}
+    /\ byzFaultsM1 \subseteq {"WrongQuarter", "ForgedTargetConflict", "SelfEquivocation", "SelfContradiction"}
 
 \* --- ADVERSARIAL ACTIONS ---
 
@@ -173,7 +182,26 @@ ThirdPartyPoisonS1(rev, s) ==
     /\ UNCHANGED <<resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed,
                    localRevM1, localRevM2, fwM1, fwM2, rawConflictM1, rawConflictM2,
                    clientConflictM1, clientConflictM2,
-                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt>>
+                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
+                   byzFaultsM1>>
+
+\* Byzantine single-server DoS malice (#1a/1b/1c):
+\* Untrusted server "c" in Rev 1 emits wrong retain_until_quarter, forged/unverified
+\* ConflictSeen on target, self-equivocation, or self-contradiction.
+\* - When Law2_PerServerExclusion = FALSE (old global abort), aborts M1 to Conflicted/Red!
+\* - When Law2_PerServerExclusion = TRUE, excludes "c" per-server without blocking honest Green!
+ByzMaliceM1(fault) ==
+    /\ ~rotated
+    /\ greenM1 = "NONE"
+    /\ ~clientConflictM1
+    /\ fault \notin byzFaultsM1
+    /\ (Scenario = "AdversarialLiveness" \/ byzFaultsM1 = {})
+    /\ byzFaultsM1' = byzFaultsM1 \cup {fault}
+    /\ clientConflictM1' = IF ~Law2_PerServerExclusion THEN TRUE ELSE clientConflictM1
+    /\ UNCHANGED <<storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed,
+                   localRevM1, localRevM2, fwM1, fwM2, rawConflictM1, rawConflictM2,
+                   clientConflictM2, greenM1, greenM1Rev, greenM1LocalRevAt,
+                   greenM2, greenM2Rev, greenM2LocalRevAt>>
 
 \* Malicious Sender Poison Attack (only in AdversarialSafety, where sender itself cheats!):
 \* Even with B1 = TRUE, a cheating sender holding sender_ephemeral_sk can sign PoisonS1A or PoisonS1B!
@@ -188,7 +216,8 @@ MaliciousSenderPoisonS1(s, tx) ==
     /\ UNCHANGED <<resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed,
                    localRevM1, localRevM2, fwM1, fwM2, rawConflictM1, rawConflictM2,
                    clientConflictM1, clientConflictM2,
-                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt>>
+                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
+                   byzFaultsM1>>
 
 \* --- LOCK REQUESTS (Write-Once Honest Servers, Arbitrary Byzantine "c") ---
 
@@ -235,7 +264,8 @@ LockS1_M1(rev, s) ==
                          /\ UNCHANGED <<storeS1, fwM1>>
     /\ UNCHANGED <<resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed,
                    localRevM1, localRevM2, fwM2, rawConflictM2, clientConflictM2,
-                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt>>
+                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
+                   byzFaultsM1>>
 
 LockS1_M2(rev, s) ==
     /\ Scenario = "AdversarialSafety"
@@ -264,7 +294,8 @@ LockS1_M2(rev, s) ==
                          /\ UNCHANGED <<storeS1, fwM2>>
     /\ UNCHANGED <<resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed,
                    localRevM1, localRevM2, fwM1, rawConflictM1, clientConflictM1,
-                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt>>
+                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
+                   byzFaultsM1>>
 
 LockS2a_M1(rev, s) ==
     /\ (rev = 1 \/ rotated)
@@ -288,7 +319,8 @@ LockS2a_M1(rev, s) ==
                    /\ fwM1' = fwM1 \cup {[rev |-> rev, server |-> s, slot |-> "s2a", tx |-> "Tx2A", payload |-> "Valid"]}
     /\ UNCHANGED <<storeS1, storeS2b, retentionOk, rotated, crashed, localRevM1, localRevM2,
                    fwM2, rawConflictM1, rawConflictM2, clientConflictM1, clientConflictM2,
-                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt>>
+                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
+                   byzFaultsM1>>
 
 LockS2b_M2(rev, s) ==
     /\ Scenario = "AdversarialSafety"
@@ -313,7 +345,8 @@ LockS2b_M2(rev, s) ==
                    /\ fwM2' = fwM2 \cup {[rev |-> rev, server |-> s, slot |-> "s2b", tx |-> "Tx2B", payload |-> "Valid"]}
     /\ UNCHANGED <<storeS1, storeS2a, retentionOk, rotated, crashed, localRevM1, localRevM2,
                    fwM1, rawConflictM1, rawConflictM2, clientConflictM1, clientConflictM2,
-                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt>>
+                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
+                   byzFaultsM1>>
 
 \* --- B4-1: ARBITRARY Q-OF-N ROTATION SNAPSHOTS (INCLUDING LYING BYZANTINE "c"!) ---
 
@@ -329,14 +362,16 @@ RotateToRev2(snapSet) ==
            /\ storeS1' = [storeS1 EXCEPT ![2] = [s \in AllServers |-> IF s \in ServersR2 THEN honestSnaps ELSE {}]]
     /\ UNCHANGED <<resolvedS1, storeS2a, storeS2b, retentionOk, crashed, localRevM1, localRevM2,
                    fwM1, fwM2, rawConflictM1, rawConflictM2, clientConflictM1, clientConflictM2,
-                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt>>
+                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
+                   byzFaultsM1>>
 
 LearnRev2_M1 ==
     /\ rotated /\ localRevM1 = 1
     /\ localRevM1' = 2
     /\ UNCHANGED <<storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed, localRevM2,
                    fwM1, fwM2, rawConflictM1, rawConflictM2, clientConflictM1, clientConflictM2,
-                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt>>
+                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
+                   byzFaultsM1>>
 
 LearnRev2_M2 ==
     /\ Scenario = "AdversarialSafety"
@@ -344,7 +379,8 @@ LearnRev2_M2 ==
     /\ localRevM2' = 2
     /\ UNCHANGED <<storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed, localRevM1,
                    fwM1, fwM2, rawConflictM1, rawConflictM2, clientConflictM1, clientConflictM2,
-                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt>>
+                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
+                   byzFaultsM1>>
 
 \* Transient crash/recovery in AdversarialLiveness (at most 1 honest server down at a time)
 CrashHonest(s) ==
@@ -354,14 +390,16 @@ CrashHonest(s) ==
     /\ crashed' = {s}
     /\ UNCHANGED <<storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, localRevM1, localRevM2,
                    fwM1, fwM2, rawConflictM1, rawConflictM2, clientConflictM1, clientConflictM2,
-                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt>>
+                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
+                   byzFaultsM1>>
 
 RecoverHonest(s) ==
     /\ s \in crashed
     /\ crashed' = crashed \ {s}
     /\ UNCHANGED <<storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, localRevM1, localRevM2,
                    fwM1, fwM2, rawConflictM1, rawConflictM2, clientConflictM1, clientConflictM2,
-                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt>>
+                   greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
+                   byzFaultsM1>>
 
 \* --- MERCHANT CHECKOUT (B2: ACTIVE REVISION ONLY FOR UNFINALIZED ANCESTORS!) ---
 
@@ -372,13 +410,14 @@ CheckoutHop1_M1(rev) ==
     /\ ~clientConflictM1
     /\ (Law2_CheckRetention => retentionOk)
     /\ (Law2_MergeManifestFirst => rev >= localRevM1)
-    /\ S1PassesGreen(fwM1, TrustedM1(rev), rev, "Tx1A", TRUE)
+    /\ S1PassesGreen(fwM1, TrustedM1(rev), ExcludedM1(rev), rev, "Tx1A", TRUE)
     /\ greenM1' = "Hop1"
     /\ greenM1Rev' = rev
     /\ greenM1LocalRevAt' = localRevM1
     /\ UNCHANGED <<storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed,
                    localRevM1, localRevM2, fwM1, fwM2, rawConflictM1, rawConflictM2,
-                   clientConflictM1, clientConflictM2, greenM2, greenM2Rev, greenM2LocalRevAt>>
+                   clientConflictM1, clientConflictM2, greenM2, greenM2Rev, greenM2LocalRevAt,
+                   byzFaultsM1>>
 
 CheckoutHop2_M1(rev) ==
     /\ (rev = 1 \/ rotated)
@@ -386,16 +425,17 @@ CheckoutHop2_M1(rev) ==
     /\ ~clientConflictM1
     /\ (Law2_CheckRetention => retentionOk)
     /\ (Law2_MergeManifestFirst => rev >= localRevM1)
-    /\ TargetPassesGreen(fwM1, TrustedM1(rev), rev, "s2a", "Tx2A")
+    /\ TargetPassesGreen(fwM1, TrustedM1(rev), ExcludedM1(rev), rev, "s2a", "Tx2A")
     \* B2: Ancestor s1 MUST pass Green-Rule on the ACTIVE revision `rev` (no historical shortcut!).
     /\ (Law2_CheckAllHopsGreen =>
-           S1PassesGreen(fwM1, TrustedM1(rev), rev, "Tx1A", Law2_CheckAncestorEntryHash))
+           S1PassesGreen(fwM1, TrustedM1(rev), ExcludedM1(rev), rev, "Tx1A", Law2_CheckAncestorEntryHash))
     /\ greenM1' = "Hop2"
     /\ greenM1Rev' = rev
     /\ greenM1LocalRevAt' = localRevM1
     /\ UNCHANGED <<storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed,
                    localRevM1, localRevM2, fwM1, fwM2, rawConflictM1, rawConflictM2,
-                   clientConflictM1, clientConflictM2, greenM2, greenM2Rev, greenM2LocalRevAt>>
+                   clientConflictM1, clientConflictM2, greenM2, greenM2Rev, greenM2LocalRevAt,
+                   byzFaultsM1>>
 
 CheckoutHop2_M2(rev) ==
     /\ Scenario = "AdversarialSafety"
@@ -404,18 +444,21 @@ CheckoutHop2_M2(rev) ==
     /\ ~clientConflictM2
     /\ (Law2_CheckRetention => retentionOk)
     /\ (Law2_MergeManifestFirst => rev >= localRevM2)
-    /\ TargetPassesGreen(fwM2, TrustedM2(rev), rev, "s2b", "Tx2B")
+    /\ TargetPassesGreen(fwM2, TrustedM2(rev), {}, rev, "s2b", "Tx2B")
     /\ (Law2_CheckAllHopsGreen =>
-           S1PassesGreen(fwM2, TrustedM2(rev), rev, "Tx1B", Law2_CheckAncestorEntryHash))
+           S1PassesGreen(fwM2, TrustedM2(rev), {}, rev, "Tx1B", Law2_CheckAncestorEntryHash))
     /\ greenM2' = "Hop2"
     /\ greenM2Rev' = rev
     /\ greenM2LocalRevAt' = localRevM2
     /\ UNCHANGED <<storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed,
                    localRevM1, localRevM2, fwM1, fwM2, rawConflictM1, rawConflictM2,
-                   clientConflictM1, clientConflictM2, greenM1, greenM1Rev, greenM1LocalRevAt>>
+                   clientConflictM1, clientConflictM2, greenM1, greenM1Rev, greenM1LocalRevAt,
+                   byzFaultsM1>>
 
 Next ==
     \/ \E rev \in {1, 2}, s \in AllServers : ThirdPartyPoisonS1(rev, s)
+    \/ \E fault \in {"WrongQuarter", "ForgedTargetConflict", "SelfEquivocation", "SelfContradiction"} :
+         ByzMaliceM1(fault)
     \/ \E s \in ServersR1, tx \in {"Tx1A", "Tx1B"} : MaliciousSenderPoisonS1(s, tx)
     \/ \E rev \in {1, 2}, s \in AllServers : LockS1_M1(rev, s)
     \/ \E rev \in {1, 2}, s \in AllServers : LockS1_M2(rev, s)
