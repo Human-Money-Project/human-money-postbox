@@ -52,7 +52,7 @@ QOld == 2
 TimelockTicks == 2
 MaxPreFreezeAge == 1
 MaxRounds == 2
-MaxRev == IF Scenario = "LiveB3TwoStep" THEN 3 ELSE 2
+MaxRev == IF Scenario \in {"LiveB3TwoStep", "CalibBug10b"} THEN 3 ELSE 2
 
 \* Initial seat ownership in Rev 1:
 InitCreatorSeats == {"c1"}
@@ -195,10 +195,10 @@ Init ==
           ELSE {}]
     /\ crashed = CASE Scenario = "LiveTakeover30d"        -> {"c1", "c_sb"}
                    [] Scenario = "LiveDeadCosignerShrink" -> {"m1", "m_sb"}
-                   [] Scenario = "LiveB3TwoStep"          -> {"m1", "m_sb"}
+                   [] Scenario \in {"LiveB3TwoStep", "CalibBug10b"} -> {"m1", "m_sb"}
                    [] OTHER                               -> {}
     /\ creatorInactive30d \in (IF Scenario = "FullSafety" THEN BOOLEAN ELSE {Scenario = "LiveTakeover30d"})
-    /\ g1Inactive \in (IF Scenario = "FullSafety" THEN BOOLEAN ELSE {Scenario \in {"LiveDeadCosignerShrink", "LiveB3TwoStep"}})
+    /\ g1Inactive \in (IF Scenario = "FullSafety" THEN BOOLEAN ELSE {Scenario \in {"LiveDeadCosignerShrink", "LiveB3TwoStep", "CalibBug10b"}})
     /\ g2Inactive = FALSE
     /\ freezeState = [s \in AllServers |-> "none"]
     /\ freezeAge = [s \in AllServers |-> 0]
@@ -249,7 +249,7 @@ CrashServer(s) ==
 \* In LiveB3TwoStep, after Rev 2 commits (dead G1 removed, leaving 2-of-2 {"c1","m2"} or {"c_new","m2"}),
 \* Creator becomes unreachable for 30 days while >= QOld old servers remain online so rotation can proceed!
 CreatorDisappearsInRev2 ==
-    /\ Scenario = "LiveB3TwoStep"
+    /\ Scenario \in {"LiveB3TwoStep", "CalibBug10b"}
     /\ rev = 2
     /\ ~creatorInactive30d
     /\ ~hasProposal
@@ -302,7 +302,7 @@ SubmitProposal(init, cS, g1S, g2S, cosigs) ==
     \* unless the old buggy standby rule forces promoting a dead standby. In FullSafety ALL proposals run!
     /\ ((Scenario /= "FullSafety" /\ Law3_RemoveStandbySystem) => ((cS \cup g1S \cup g2S) \cap crashed = {}))
     \* In LiveB3TwoStep, Rev 2 tests Cosigner-G2 recovery specifically AFTER Creator disappears for 30d:
-    /\ ((Scenario = "LiveB3TwoStep" /\ rev = 2) => creatorInactive30d)
+    /\ ((Scenario \in {"LiveB3TwoStep", "CalibBug10b"} /\ rev = 2) => creatorInactive30d)
     /\ LET redG == (Cardinality(g1S) < Cardinality(curG1Seats) /\ "G1" \notin cosigs)
                    \/ (Cardinality(g2S) < Cardinality(curG2Seats) /\ "G2" \notin cosigs)
        IN  /\ hasProposal' = TRUE
@@ -330,8 +330,8 @@ VetoProposal(vetoer) ==
     /\ timelockAge < TimelockTicks
     /\ round < MaxRounds
     /\ ( \/ (vetoer = "Creator" /\ ~creatorInactive30d /\ votedProposal.initiator /= "Creator")
-         \/ (vetoer = "G1"      /\ ~g1Inactive         /\ "G1" \notin votedProposal.cosigs)
-         \/ (vetoer = "G2"      /\ ~g2Inactive         /\ "G2" \notin votedProposal.cosigs) )
+         \/ (vetoer = "G1"      /\ ~g1Inactive         /\ "G1" \notin votedProposal.cosigs /\ (B3_ActiveCosignersOnly => "G1" \in ActiveCosigners))
+         \/ (vetoer = "G2"      /\ ~g2Inactive         /\ "G2" \notin votedProposal.cosigs /\ (B3_ActiveCosignersOnly => "G2" \in ActiveCosigners)) )
     /\ round' = round + 1
     /\ hasProposal' = FALSE
     /\ votedProposal' = DummyProposal
@@ -343,6 +343,27 @@ VetoProposal(vetoer) ==
     /\ importAcks' = {}
     /\ UNCHANGED <<rev, curCSeats, curG1Seats, curG2Seats, honestStore, crashed,
                    creatorInactive30d, g1Inactive, g2Inactive,
+                   committedHashLocked, committedCountPerRev, lastCommitInfo>>
+
+\* #10b Zombie Cosigner Veto (only possible when active-cosigner veto guard is missing):
+\* A previously removed cosigner ("G1" with 0 seats in CurCommittee) attempts to veto
+\* a valid Rev 2 -> 3 takeover by surviving active cosigner "G2".
+ZombieG1AttemptsVeto ==
+    /\ Scenario \in {"LiveB3TwoStep", "CalibBug10b"}
+    /\ (Scenario = "LiveB3TwoStep" /\ B3_ActiveCosignersOnly => "G1" \in ActiveCosigners)
+    /\ rev = 2 /\ curG1Seats = {} /\ hasProposal /\ ~committedHashLocked
+    /\ timelockAge < TimelockTicks
+    /\ "G1" \notin votedProposal.cosigs
+    /\ hasProposal' = FALSE
+    /\ votedProposal' = DummyProposal
+    /\ timelockAge' = 0
+    /\ freezeState' = [s \in AllServers |-> "none"]
+    /\ freezeAge' = [s \in AllServers |-> 0]
+    /\ hasSnapshot' = [s \in AllServers |-> FALSE]
+    /\ snapshots' = [s \in AllServers |-> {}]
+    /\ importAcks' = {}
+    /\ UNCHANGED <<rev, curCSeats, curG1Seats, curG2Seats, honestStore, crashed,
+                   creatorInactive30d, g1Inactive, g2Inactive, round,
                    committedHashLocked, committedCountPerRev, lastCommitInfo>>
 
 TickTime ==
@@ -444,6 +465,7 @@ Next ==
           cs   \in SUBSET Cosigners :
             SubmitProposal(init, cS, g1S, g2S, cs)
     \/ \E v \in {"Creator", "G1", "G2"} : VetoProposal(v)
+    \/ ZombieG1AttemptsVeto
     \/ TickTime
     \/ \E s \in AllServers : PermanentFreezeAndSnapshot(s)
     \/ \E t \in AllServers : TargetImport(t)
