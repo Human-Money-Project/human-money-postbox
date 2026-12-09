@@ -1896,3 +1896,139 @@ async fn b_10b_rust_server_rejects_removed_zero_seat_cosigner_veto() {
         .unwrap();
     assert_eq!(c_veto, 200);
 }
+
+#[tokio::test]
+async fn b_03_rust_server_rejects_cosigner_self_veto() {
+    let (a1_sk, _, s1) = start_lock_test_server(true, Some(259_200)).await;
+    let (a2_sk, _, s2) = start_lock_test_server(true, Some(259_200)).await;
+    let (a3_sk, _, s3) = start_lock_test_server(true, Some(259_200)).await;
+    let creator_sk = SigningKey::from_bytes(&[31u8; 32]);
+    let creator_pk = creator_sk.verifying_key().to_bytes();
+    let cos0_sk = SigningKey::from_bytes(&[32u8; 32]);
+    let cos0_pk = cos0_sk.verifying_key().to_bytes();
+    let cos1_sk = SigningKey::from_bytes(&[33u8; 32]);
+    let cos1_pk = cos1_sk.verifying_key().to_bytes();
+    let owner_sk = SigningKey::from_bytes(&[34u8; 32]);
+    let rcv_pk = SigningKey::from_bytes(&[35u8; 32]).verifying_key().to_bytes();
+    let now = unix_now();
+    let quarter = encode_quarter(2031, 4).unwrap();
+
+    let e1 = server_entry_for_test(&s1, &a1_sk, NominatedBy::Creator);
+    let e2 = server_entry_for_test(&s2, &a2_sk, NominatedBy::Cosigner(0));
+    let e3 = server_entry_for_test(&s3, &a3_sk, NominatedBy::Cosigner(1));
+    let rev1 = build_multi_server_manifest(
+        vec![e1.clone(), e2, e3],
+        Vec::new(),
+        2,
+        creator_pk,
+        vec![cos0_pk, cos1_pk],
+        now.saturating_sub(120) * 1_000,
+        quarter,
+    );
+    let anchor_id = rev1.rev1_anchor_id().unwrap();
+    let root = sign_lock_entry_helper(
+        anchor_id,
+        [0x91; 32],
+        [0; 32],
+        0,
+        0,
+        [0x92; 32],
+        &owner_sk,
+        hash_pubkey_sha3(&rcv_pk),
+        Some(hash_pubkey_sha3(&owner_sk.verifying_key().to_bytes())),
+        Some(&creator_sk),
+        0,
+    );
+    let tkt = issue_bound_ticket_for_test(&s1, anchor_id, quarter, now, Some(root.slot));
+    let bkt = derive_bucket(&anchor_id, &e1.lock_pub);
+    let (code, _) = s1
+        .state
+        .db
+        .process_lock_batch(
+            &s1.state.config,
+            LockBatchRequest {
+                anchor_id,
+                bucket: bkt,
+                recipient_nonce: [0x15; 32],
+                entries: vec![root.to_wire_hex().unwrap()],
+                manifest: Some(rev1),
+                genesis_ticket: Some(tkt),
+                known_head_receipt: None,
+                quorum_certificates: Vec::new(),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(code, 200);
+
+    // Creator proposes shrink to 2 seats co-signed by cos0 (not cos1 -> 72h timelock open)
+    let prop = build_signed_proposal(
+        anchor_id,
+        1,
+        2,
+        vec![e1, server_entry_for_test(&s2, &a2_sk, NominatedBy::Cosigner(0))],
+        vec![],
+        quarter,
+        now - 2,
+        ProposalInitiator::Creator,
+        Some(&creator_sk),
+        vec![(&cos0_sk, 0)],
+    );
+    let (c_prop, _) = s1
+        .state
+        .db
+        .process_lock_freeze(
+            &s1.state.config,
+            LockFreezeRequest::Propose {
+                proposal: prop.clone(),
+                current_manifest: None,
+            },
+            now - 1,
+        )
+        .unwrap();
+    assert_eq!(c_prop, 200);
+
+    let prop_hash = prop.core_digest().unwrap();
+    let mut cos0_veto = MigrationVeto {
+        anchor_id,
+        from_rev: 1,
+        proposal_hash: prop_hash,
+        vetoer_pub: cos0_pk,
+        vetoed_at: now,
+        sig: [0; 64],
+    };
+    cos0_veto.sig = cos0_sk.sign(&cos0_veto.digest()).to_bytes();
+    let err = s1
+        .state
+        .db
+        .process_lock_freeze(
+            &s1.state.config,
+            LockFreezeRequest::Veto { veto: cos0_veto },
+            now,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, DbError::Http { status: 401, .. }),
+        "co-signing cosigner self-veto must fail with 401, got {err:?}"
+    );
+
+    let mut cos1_veto = MigrationVeto {
+        anchor_id,
+        from_rev: 1,
+        proposal_hash: prop_hash,
+        vetoer_pub: cos1_pk,
+        vetoed_at: now + 1,
+        sig: [0; 64],
+    };
+    cos1_veto.sig = cos1_sk.sign(&cos1_veto.digest()).to_bytes();
+    let (c_ok, _) = s1
+        .state
+        .db
+        .process_lock_freeze(
+            &s1.state.config,
+            LockFreezeRequest::Veto { veto: cos1_veto },
+            now + 1,
+        )
+        .unwrap();
+    assert_eq!(c_ok, 200);
+}

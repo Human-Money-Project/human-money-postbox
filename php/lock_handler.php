@@ -946,6 +946,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                     }
                 }
             }
+            // DESIGN INTENT (#14): cross-slot conflicts stay unindexed; prevented by resolve_import_union + causal parent binding.
             $distinctRivalBlocks = false;
             if ($matchedParentHashHex !== null && $matchedParent !== null) {
                 $distinctRivals = [];

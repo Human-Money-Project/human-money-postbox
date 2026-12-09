@@ -985,7 +985,7 @@ impl SyncDb {
                         ));
                     }
 
-                    veto.verify(&rot.active_manifest, &vp.proposal.initiator)
+                    veto.verify(&rot.active_manifest, &vp.proposal)
                         .map_err(|e| {
                             DbError::http(401, format!("Veto verification failed: {e}"))
                         })?;

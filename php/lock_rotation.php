@@ -601,6 +601,13 @@ function lock_handle_freeze(string $method, array $cfg, array $keys, string $dat
             }
             $pInit = $vp['proposal']['initiator'];
             if (($pInit['kind'] === 'creator' && $isC) || ($pInit['kind'] === 'cosigner' && $gIdx === $pInit['cosigner_index'])) lock_fail(401, 'Cannot veto own proposal');
+            if (!$isC) {
+                foreach (($vp['proposal']['cosigner_cosigs'] ?? []) as $cs) {
+                    if (($cs['cosigner_index'] ?? -1) === $gIdx) {
+                        lock_fail(401, 'Cosigner cannot veto a proposal it co-signed');
+                    }
+                }
+            }
             if (!lock_verify_sig($vp32, $sig, hash('sha256', 'HUMOCO_MIGRATION_VETO_V1' . $a32 . pack('P', $v['from_rev']) . $ph32 . $vp32 . pack('P', $v['vetoed_at']), true))) lock_fail(401, 'Invalid veto signature');
             if ($isC) $r['last_creator_activity_secs'] = max((int)$r['last_creator_activity_secs'], $now);
             unset($r['voted_proposals_by_rev'][$revKey]);
