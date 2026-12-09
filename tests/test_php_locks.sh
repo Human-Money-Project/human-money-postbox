@@ -4005,7 +4005,7 @@ B23_OUT="$(php -r '
   [$pSv, $pSvDig] = $mkProp($aidSv, 1, 2, 2, [$s1, $s2], $q, $now - 2, ["kind" => "creator"], $cSk, [[0, $g0Sk]]);
   [$pSvCode, ] = $post("$u1/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pSv]));
   $vSv0Dig = hash("sha256", "HUMOCO_MIGRATION_VETO_V1" . hex2bin($aidSv) . pack("P", 1) . $pSvDig . hex2bin($g0Hex) . pack("P", $now), true);
-  [$cosigSelfVetoCode, ] = $post("$u1/sync.php?lock_freeze", json_encode(["action" => "veto", "veto" => ["anchor_id" => $aidSv, "from_rev" => 1, "proposal_hash" => bin2hex($pSvDig), "vetoer_pub" => $g0Hex, "vetoed_at" => $now, "sig" => bin2hex(sodium_crypto_sign_detached($vSv0Dig, $g0Sk))]]));
+  [$cosigSelfVetoCode, $cosigSelfVetoBody] = $post("$u1/sync.php?lock_freeze", json_encode(["action" => "veto", "veto" => ["anchor_id" => $aidSv, "from_rev" => 1, "proposal_hash" => bin2hex($pSvDig), "vetoer_pub" => $g0Hex, "vetoed_at" => $now, "sig" => bin2hex(sodium_crypto_sign_detached($vSv0Dig, $g0Sk))]]));
   $vSv1Dig = hash("sha256", "HUMOCO_MIGRATION_VETO_V1" . hex2bin($aidSv) . pack("P", 1) . $pSvDig . hex2bin($g1Hex) . pack("P", $now + 1), true);
   [$cosigOtherVetoCode, ] = $post("$u1/sync.php?lock_freeze", json_encode(["action" => "veto", "veto" => ["anchor_id" => $aidSv, "from_rev" => 1, "proposal_hash" => bin2hex($pSvDig), "vetoer_pub" => $g1Hex, "vetoed_at" => $now + 1, "sig" => bin2hex(sodium_crypto_sign_detached($vSv1Dig, $g1Sk))]]));
 
@@ -4065,7 +4065,7 @@ B23_OUT="$(php -r '
 
   echo json_encode([
     "b10b" => [$p23Code, $removedVetoCode, $activeVetoCode],
-    "cosig_self_veto" => [$pSvCode, $cosigSelfVetoCode, $cosigOtherVetoCode],
+    "cosig_self_veto" => [$pSvCode, $cosigSelfVetoCode, stripos((string)($cosigSelfVetoBody["error"] ?? ""), "co-signed") !== false, $cosigOtherVetoCode],
     "b3" => [$cPhp23, $cRust23, $cFin23, $ish23 !== "" && $ish23 === ($vRust23["import_ack"]["imported_state_hash"] ?? ""), count($b4Json23["slots"] ?? []), count($b4Json23["conflicts"] ?? [])],
   ]);
 ' "$B23_PORT1" "$B23_S1_SK" "$B23_S1_PK" "$B23_PORT2" "$B23_S2_SK" "$B23_S2_PK" "$B23_PORT3" "$B23_S3_SK" "$B23_S3_PK" "$B23_PORT4" "$B23_S4_SK" "$B23_S4_PK" "$B23_RUST_PORT" "$B23_RS_SK" "$B23_RS_PK" "$TMP_DIR")"
@@ -4075,7 +4075,7 @@ for b23_pid in "$B23_PID1" "$B23_PID2" "$B23_PID3" "$B23_PID4" "$B23_PID_RUST"; 
   fi
 done
 assert_contains "$B23_OUT" '"b10b":[200,401,200]' "B10b PHP: removed 0-seat cosigner veto rejected (401), active cosigner veto accepted (200)"
-assert_contains "$B23_OUT" '"cosig_self_veto":[200,401,200]' "#3 PHP: co-signing cosigner veto rejected (401), non-signing active cosigner veto accepted (200)"
+assert_contains "$B23_OUT" '"cosig_self_veto":[200,401,true,200]' "#3 PHP: co-signing cosigner veto rejected (401 co-signed), non-signing active cosigner veto accepted (200)"
 assert_contains "$B23_OUT" '"b3":[200,200,200,true,5,0]' "B3 PHP<->Rust: 2-of-3 FixedOrderStat & Stage 2b heal carried Rev-1 + branch conflicts despite 1 Byz server & ignore Byz DualQcLocked (5 slots, 0 conflicts)"
 
 echo ""

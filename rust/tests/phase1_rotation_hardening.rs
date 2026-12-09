@@ -1717,7 +1717,9 @@ async fn setup_rev2_with_removed_cosigner() -> RemovedCosignerRev2Fixture {
     let cos1_sk = SigningKey::from_bytes(&[23u8; 32]);
     let cos1_pk = cos1_sk.verifying_key().to_bytes();
     let owner_sk = SigningKey::from_bytes(&[24u8; 32]);
-    let rcv_pk = SigningKey::from_bytes(&[25u8; 32]).verifying_key().to_bytes();
+    let rcv_pk = SigningKey::from_bytes(&[25u8; 32])
+        .verifying_key()
+        .to_bytes();
     let now = unix_now();
     let quarter = encode_quarter(2031, 4).unwrap();
 
@@ -1909,7 +1911,9 @@ async fn b_03_rust_server_rejects_cosigner_self_veto() {
     let cos1_sk = SigningKey::from_bytes(&[33u8; 32]);
     let cos1_pk = cos1_sk.verifying_key().to_bytes();
     let owner_sk = SigningKey::from_bytes(&[34u8; 32]);
-    let rcv_pk = SigningKey::from_bytes(&[35u8; 32]).verifying_key().to_bytes();
+    let rcv_pk = SigningKey::from_bytes(&[35u8; 32])
+        .verifying_key()
+        .to_bytes();
     let now = unix_now();
     let quarter = encode_quarter(2031, 4).unwrap();
 
@@ -1966,7 +1970,10 @@ async fn b_03_rust_server_rejects_cosigner_self_veto() {
         anchor_id,
         1,
         2,
-        vec![e1, server_entry_for_test(&s2, &a2_sk, NominatedBy::Cosigner(0))],
+        vec![
+            e1,
+            server_entry_for_test(&s2, &a2_sk, NominatedBy::Cosigner(0)),
+        ],
         vec![],
         quarter,
         now - 2,
@@ -2008,8 +2015,14 @@ async fn b_03_rust_server_rejects_cosigner_self_veto() {
         )
         .unwrap_err();
     assert!(
-        matches!(err, DbError::Http { status: 401, .. }),
-        "co-signing cosigner self-veto must fail with 401, got {err:?}"
+        matches!(
+            err,
+            DbError::Http {
+                status: 401,
+                ref message
+            } if message.to_lowercase().contains("co-signed")
+        ),
+        "co-signing cosigner self-veto must fail with 401 co-signed rejection, got {err:?}"
     );
 
     let mut cos1_veto = MigrationVeto {

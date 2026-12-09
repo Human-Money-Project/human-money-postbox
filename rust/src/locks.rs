@@ -1998,7 +1998,8 @@ impl SyncDb {
                             conflict = Some(Box::new(make_rival_pending(&lead_re)?));
                             break;
                         }
-                    } else if inc_qc_rev.is_none() { // DESIGN INTENT (#14): cross-slot conflicts stay unindexed; prevented by resolve_import_union + causal parent binding.
+                    } else if inc_qc_rev.is_none() {
+                        // DESIGN INTENT (#14): cross-slot conflicts stay unindexed; prevented by resolve_import_union + causal parent binding.
                         if !slot_already_exists {
                             return Ok(LockBatchTxOutcome::OutputBranchClaimed {
                                 parent_slot: parent_slot_hex,
