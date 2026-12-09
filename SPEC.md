@@ -386,7 +386,8 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
 ### 6.4 Pro-Hop AEAD Payload & Canonical `LockEntry` Wire Layout (Fixed `701` Bytes)
 
 1. **Pro-Hop AEAD (`XChaCha20-Poly1305`):**
-   - Key: `hop_aead_key = SHA-256(b"HUMOCO_HOP_AEAD_KEY_V1" || anchor_id (32B) || ds_tag_bytes (32B) || sender_pubkey (32B))`
+   - Key: `hop_aead_key = SHA-256(b"HUMOCO_HOP_AEAD_KEY_V1" || anchor_id (32B) || voucher_secret (32B) || ds_tag_bytes (32B) || sender_pubkey (32B))`
+     *(where `voucher_secret` is the 32-byte L1-only decoded `voucher.transactions[0].prev_hash` (`SHA3-256(voucher_id_bytes || voucher_nonce_bytes)`), known to all holders `0..=k` of the voucher and never transmitted to sync servers — guaranteeing 100% zero-knowledge across every hop including `depth == 0` where `ds_tag_bytes == init.t_id == child_lock`.)*
    - Deterministic 24-byte nonce (guarantees identical ciphertext when two honest terminals lock the exact same L1 transaction, without `(key, nonce)` reuse across distinct `child_lock`s):
      `hop_aead_nonce = SHA-256(b"HUMOCO_HOP_AEAD_NONCE_V1" || anchor_id (32B) || ds_tag_bytes (32B) || child_lock (32B) || layer2_signature (64B))[0..24]`
    - AAD (96 bytes): `slot (32B) || child_lock (32B) || sender_pubkey (32B)`

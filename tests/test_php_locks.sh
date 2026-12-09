@@ -4063,10 +4063,62 @@ B23_OUT="$(php -r '
   $b4Hex23 = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aid3) . hex2bin($s4["lock_pub"]));
   $b4Json23 = json_decode((string)@file_get_contents("$tmp/b23_doc4/humoco_sync_data/.locks_meta/buckets/{$b4Hex23}.json"), true) ?: [];
 
+  // --- Case DiffParity: deterministic Rust <-> PHP HTTP status + error code parity matrix ---
+  [$aidDp, $mDp] = $mkMan([$s4, $sR], 2, [$g0Hex], ($now - 60) * 1000, $q, $cHex);
+  $eDpRoot = $mkEntry($aidDp, str_repeat("\x71", 32), str_repeat("\0", 32), 0, 0, str_repeat("\x81", 32), $o0Sk, $o0Pk, $hPk($o1Pk), $cSk);
+  $eDpMissingPar = $mkEntry($aidDp, str_repeat("\x72", 32), str_repeat("\x79", 32), 0, 1, str_repeat("\x82", 32), $o1Sk, $o1Pk, $hPk($o2Pk), null);
+  $bDpPhp = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidDp) . hex2bin($s4["lock_pub"]));
+  $bDpRust = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidDp) . hex2bin($sR["lock_pub"]));
+  $tDpPhp = $issueT($u4, $sk4, $pk4, $aidDp, $q, bin2hex($eDpRoot["slot"]));
+  $tDpRust = $issueT($ur, $skr, $pkr, $aidDp, $q, bin2hex($eDpRoot["slot"]));
+  $sendLock = static function (string $url, string $bkt, array $tkt, array $entries, array $manifest) use ($post, $aidDp): array {
+    return $post("$url/sync.php?lock", json_encode([
+      "anchor_id" => $aidDp, "bucket" => $bkt, "recipient_nonce" => bin2hex(random_bytes(32)),
+      "entries" => $entries, "manifest" => $manifest, "genesis_ticket" => $tkt, "known_head_receipt" => null,
+    ]));
+  };
+  // Mutate 1 byte inside B1 encrypted_payload (offset 664..1402 hex -> byte offset 332..692)
+  $tamperedBin = hex2bin($eDpRoot["hex"]);
+  $tamperedBin[340] = chr(ord($tamperedBin[340]) ^ 0xFF);
+  $tamperedHex = bin2hex($tamperedBin);
+  [$pDpBad, ] = $mkProp($aidDp, 1, 2, 2, [$s4, $sR], $q, $now - 10, ["kind" => "creator"], $cSk, [[0, $g0Sk]]);
+  $pDpBad["proposer_sig"] = str_repeat("00", 64);
+  [$pDpSameRev, ] = $mkProp($aidDp, 1, 1, 2, [$s4, $sR], $q, $now - 10, ["kind" => "creator"], $cSk, [[0, $g0Sk]]);
+  [$pDpGood, ] = $mkProp($aidDp, 1, 2, 2, [$s4, $sR], $q, $now - 10, ["kind" => "creator"], $cSk, [[0, $g0Sk]]);
+  $mDpBadQ = $mDp; $mDpBadQ["retain_until_quarter"] = 0;
+
+  $aidDpBad = str_repeat("fe", 32);
+  $bDpBadPhp = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidDpBad) . hex2bin($s4["lock_pub"]));
+  $bDpBadRust = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidDpBad) . hex2bin($sR["lock_pub"]));
+  $tDpBadPhp = $issueT($u4, $sk4, $pk4, $aidDpBad, $q, bin2hex($eDpRoot["slot"]));
+  $tDpBadRust = $issueT($ur, $skr, $pkr, $aidDpBad, $q, bin2hex($eDpRoot["slot"]));
+
+  $diffCases = [
+    "ok_genesis" => [$sendLock($u4, $bDpPhp, $tDpPhp, [$eDpRoot["hex"]], $mDp), $sendLock($ur, $bDpRust, $tDpRust, [$eDpRoot["hex"]], $mDp), 200],
+    "idempotent_replay" => [$sendLock($u4, $bDpPhp, $tDpPhp, [$eDpRoot["hex"]], $mDp), $sendLock($ur, $bDpRust, $tDpRust, [$eDpRoot["hex"]], $mDp), 200],
+    "b1_tampered_payload" => [$sendLock($u4, $bDpPhp, $tDpPhp, [$tamperedHex], $mDp), $sendLock($ur, $bDpRust, $tDpRust, [$tamperedHex], $mDp), 422],
+    "missing_parent_422" => [$sendLock($u4, $bDpPhp, $tDpPhp, [$eDpMissingPar["hex"]], $mDp), $sendLock($ur, $bDpRust, $tDpRust, [$eDpMissingPar["hex"]], $mDp), 422],
+    "wrong_bucket" => [$sendLock($u4, str_repeat("00", 32), $tDpPhp, [$eDpRoot["hex"]], $mDp), $sendLock($ur, str_repeat("00", 32), $tDpRust, [$eDpRoot["hex"]], $mDp), 400],
+    "bad_quarter_unadmitted" => [$post("$u4/sync.php?lock", json_encode(["anchor_id" => $aidDpBad, "bucket" => $bDpBadPhp, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$eDpRoot["hex"]], "manifest" => $mDpBadQ, "genesis_ticket" => $tDpBadPhp, "known_head_receipt" => null])), $post("$ur/sync.php?lock", json_encode(["anchor_id" => $aidDpBad, "bucket" => $bDpBadRust, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$eDpRoot["hex"]], "manifest" => $mDpBadQ, "genesis_ticket" => $tDpBadRust, "known_head_receipt" => null])), 400],
+    "prop_bad_sig" => [$post("$u4/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpBad])), $post("$ur/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpBad])), 400],
+    "prop_stale_rev" => [$post("$u4/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpSameRev])), $post("$ur/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpSameRev])), 400],
+    "prop_valid" => [$post("$u4/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpGood])), $post("$ur/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpGood])), 200],
+    "veto_malformed_hex" => [$post("$u4/sync.php?lock_freeze", json_encode(["action" => "veto", "veto" => ["anchor_id" => $aidDp, "from_rev" => 1, "proposal_hash" => "not-hex", "vetoer_pub" => $g0Hex, "vetoed_at" => $now, "sig" => str_repeat("00", 64)]])), $post("$ur/sync.php?lock_freeze", json_encode(["action" => "veto", "veto" => ["anchor_id" => $aidDp, "from_rev" => 1, "proposal_hash" => "not-hex", "vetoer_pub" => $g0Hex, "vetoed_at" => $now, "sig" => str_repeat("00", 64)]])), 400],
+  ];
+  $diffMismatches = [];
+  foreach ($diffCases as $name => [[$cP, $bP], [$cR, $bR], $expCode]) {
+    $eP = $bP["error"] ?? null; $eR = $bR["error"] ?? null;
+    $errOk = ($expCode === 200) ? ($eP === null && $eR === null) : (!empty($eP) && !empty($eR));
+    if ($cP !== $expCode || $cR !== $expCode || !$errOk) {
+      $diffMismatches[$name] = ["php" => [$cP, $eP], "rust" => [$cR, $eR], "expected" => $expCode];
+    }
+  }
+
   echo json_encode([
     "b10b" => [$p23Code, $removedVetoCode, $activeVetoCode],
     "cosig_self_veto" => [$pSvCode, $cosigSelfVetoCode, stripos((string)($cosigSelfVetoBody["error"] ?? ""), "co-signed") !== false, $cosigOtherVetoCode],
     "b3" => [$cPhp23, $cRust23, $cFin23, $ish23 !== "" && $ish23 === ($vRust23["import_ack"]["imported_state_hash"] ?? ""), count($b4Json23["slots"] ?? []), count($b4Json23["conflicts"] ?? [])],
+    "diff_parity" => [count($diffCases), $diffMismatches],
   ]);
 ' "$B23_PORT1" "$B23_S1_SK" "$B23_S1_PK" "$B23_PORT2" "$B23_S2_SK" "$B23_S2_PK" "$B23_PORT3" "$B23_S3_SK" "$B23_S3_PK" "$B23_PORT4" "$B23_S4_SK" "$B23_S4_PK" "$B23_RUST_PORT" "$B23_RS_SK" "$B23_RS_PK" "$TMP_DIR")"
 for b23_pid in "$B23_PID1" "$B23_PID2" "$B23_PID3" "$B23_PID4" "$B23_PID_RUST"; do
@@ -4077,6 +4129,7 @@ done
 assert_contains "$B23_OUT" '"b10b":[200,401,200]' "B10b PHP: removed 0-seat cosigner veto rejected (401), active cosigner veto accepted (200)"
 assert_contains "$B23_OUT" '"cosig_self_veto":[200,401,true,200]' "#3 PHP: co-signing cosigner veto rejected (401 co-signed), non-signing active cosigner veto accepted (200)"
 assert_contains "$B23_OUT" '"b3":[200,200,200,true,5,0]' "B3 PHP<->Rust: 2-of-3 FixedOrderStat & Stage 2b heal carried Rev-1 + branch conflicts despite 1 Byz server & ignore Byz DualQcLocked (5 slots, 0 conflicts)"
+assert_contains "$B23_OUT" '"diff_parity":[10,[]]' "DiffParity PHP<->Rust: all 10 mutated lock/B1/proposal/veto cases match status & error code"
 
 echo ""
 echo "All PHP lock concurrency, rollback, quota & GC tests passed! (${PASS} assertions)"

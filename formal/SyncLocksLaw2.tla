@@ -30,6 +30,7 @@ CONSTANTS
     Law2_CheckRetention,         \* TRUE = enforce retention_covers on checkout
     B1_CausalSigCoversPayload,   \* TRUE = causal_sig binds SHA-256(encrypted_payload) (blocks 3rd-party poison!)
     Law2_PerServerExclusion,     \* TRUE = exclude misbehaving server per-server instead of global Red abort (#1)
+    Law2_RevScopedFinality,      \* TRUE = Rev-1 offline sidecars cannot clobber local Rev-2 Online-Green (#5)
     AllowCreatorTrustInRev1,     \* FALSE = LUECKE-03 stranger trust {"g1","g2"}; TRUE = trusts Byzantine "c" (boundary test)
     Scenario                     \* "AdversarialSafety" | "AdversarialLiveness"
 
@@ -79,7 +80,8 @@ VARIABLES
     greenM2,           \* "NONE" | "Hop1" | "Hop2"
     greenM2Rev,        \* 0 | 1 | 2
     greenM2LocalRevAt, \* 0 | 1 | 2
-    byzFaultsM1        \* SUBSET {"WrongQuarter", "ForgedTargetConflict", "SelfEquivocation", "SelfContradiction"}
+    byzFaultsM1,       \* SUBSET {"WrongQuarter", "ForgedTargetConflict", "SelfEquivocation", "SelfContradiction"}
+    wasGreenRev2M1     \* BOOLEAN latch: TRUE once M1 achieved Rev-2 Online-Green (#5)
 
 vars == <<
     storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed,
@@ -87,7 +89,7 @@ vars == <<
     clientConflictM1, clientConflictM2,
     greenM1, greenM1Rev, greenM1LocalRevAt,
     greenM2, greenM2Rev, greenM2LocalRevAt,
-    byzFaultsM1
+    byzFaultsM1, wasGreenRev2M1
 >>
 
 \* --- HELPERS ---
@@ -148,6 +150,7 @@ Init ==
     /\ greenM2Rev = 0
     /\ greenM2LocalRevAt = 0
     /\ byzFaultsM1 = {}
+    /\ wasGreenRev2M1 = FALSE
 
 TypeOK ==
     /\ retentionOk \in BOOLEAN
@@ -164,6 +167,7 @@ TypeOK ==
     /\ greenM2Rev \in {0, 1, 2}
     /\ greenM2LocalRevAt \in {0, 1, 2}
     /\ byzFaultsM1 \subseteq {"WrongQuarter", "ForgedTargetConflict", "SelfEquivocation", "SelfContradiction"}
+    /\ wasGreenRev2M1 \in BOOLEAN
 
 \* --- ADVERSARIAL ACTIONS ---
 
@@ -183,7 +187,7 @@ ThirdPartyPoisonS1(rev, s) ==
                    localRevM1, localRevM2, fwM1, fwM2, rawConflictM1, rawConflictM2,
                    clientConflictM1, clientConflictM2,
                    greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
-                   byzFaultsM1>>
+                   byzFaultsM1, wasGreenRev2M1>>
 
 \* Byzantine single-server DoS malice (#1a/1b/1c):
 \* Untrusted server "c" in Rev 1 emits wrong retain_until_quarter, forged/unverified
@@ -201,7 +205,7 @@ ByzMaliceM1(fault) ==
     /\ UNCHANGED <<storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed,
                    localRevM1, localRevM2, fwM1, fwM2, rawConflictM1, rawConflictM2,
                    clientConflictM2, greenM1, greenM1Rev, greenM1LocalRevAt,
-                   greenM2, greenM2Rev, greenM2LocalRevAt>>
+                   greenM2, greenM2Rev, greenM2LocalRevAt, wasGreenRev2M1>>
 
 \* Malicious Sender Poison Attack (only in AdversarialSafety, where sender itself cheats!):
 \* Even with B1 = TRUE, a cheating sender holding sender_ephemeral_sk can sign PoisonS1A or PoisonS1B!
@@ -217,7 +221,7 @@ MaliciousSenderPoisonS1(s, tx) ==
                    localRevM1, localRevM2, fwM1, fwM2, rawConflictM1, rawConflictM2,
                    clientConflictM1, clientConflictM2,
                    greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
-                   byzFaultsM1>>
+                   byzFaultsM1, wasGreenRev2M1>>
 
 \* --- LOCK REQUESTS (Write-Once Honest Servers, Arbitrary Byzantine "c") ---
 
@@ -265,7 +269,7 @@ LockS1_M1(rev, s) ==
     /\ UNCHANGED <<resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed,
                    localRevM1, localRevM2, fwM2, rawConflictM2, clientConflictM2,
                    greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
-                   byzFaultsM1>>
+                   byzFaultsM1, wasGreenRev2M1>>
 
 LockS1_M2(rev, s) ==
     /\ Scenario = "AdversarialSafety"
@@ -295,7 +299,7 @@ LockS1_M2(rev, s) ==
     /\ UNCHANGED <<resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed,
                    localRevM1, localRevM2, fwM1, rawConflictM1, clientConflictM1,
                    greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
-                   byzFaultsM1>>
+                   byzFaultsM1, wasGreenRev2M1>>
 
 LockS2a_M1(rev, s) ==
     /\ (rev = 1 \/ rotated)
@@ -320,7 +324,7 @@ LockS2a_M1(rev, s) ==
     /\ UNCHANGED <<storeS1, storeS2b, retentionOk, rotated, crashed, localRevM1, localRevM2,
                    fwM2, rawConflictM1, rawConflictM2, clientConflictM1, clientConflictM2,
                    greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
-                   byzFaultsM1>>
+                   byzFaultsM1, wasGreenRev2M1>>
 
 LockS2b_M2(rev, s) ==
     /\ Scenario = "AdversarialSafety"
@@ -346,7 +350,7 @@ LockS2b_M2(rev, s) ==
     /\ UNCHANGED <<storeS1, storeS2a, retentionOk, rotated, crashed, localRevM1, localRevM2,
                    fwM1, rawConflictM1, rawConflictM2, clientConflictM1, clientConflictM2,
                    greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
-                   byzFaultsM1>>
+                   byzFaultsM1, wasGreenRev2M1>>
 
 \* --- B4-1: ARBITRARY Q-OF-N ROTATION SNAPSHOTS (INCLUDING LYING BYZANTINE "c"!) ---
 
@@ -363,7 +367,7 @@ RotateToRev2(snapSet) ==
     /\ UNCHANGED <<resolvedS1, storeS2a, storeS2b, retentionOk, crashed, localRevM1, localRevM2,
                    fwM1, fwM2, rawConflictM1, rawConflictM2, clientConflictM1, clientConflictM2,
                    greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
-                   byzFaultsM1>>
+                   byzFaultsM1, wasGreenRev2M1>>
 
 LearnRev2_M1 ==
     /\ rotated /\ localRevM1 = 1
@@ -371,7 +375,7 @@ LearnRev2_M1 ==
     /\ UNCHANGED <<storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed, localRevM2,
                    fwM1, fwM2, rawConflictM1, rawConflictM2, clientConflictM1, clientConflictM2,
                    greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
-                   byzFaultsM1>>
+                   byzFaultsM1, wasGreenRev2M1>>
 
 LearnRev2_M2 ==
     /\ Scenario = "AdversarialSafety"
@@ -380,7 +384,7 @@ LearnRev2_M2 ==
     /\ UNCHANGED <<storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed, localRevM1,
                    fwM1, fwM2, rawConflictM1, rawConflictM2, clientConflictM1, clientConflictM2,
                    greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
-                   byzFaultsM1>>
+                   byzFaultsM1, wasGreenRev2M1>>
 
 \* Transient crash/recovery in AdversarialLiveness (at most 1 honest server down at a time)
 CrashHonest(s) ==
@@ -391,7 +395,7 @@ CrashHonest(s) ==
     /\ UNCHANGED <<storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, localRevM1, localRevM2,
                    fwM1, fwM2, rawConflictM1, rawConflictM2, clientConflictM1, clientConflictM2,
                    greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
-                   byzFaultsM1>>
+                   byzFaultsM1, wasGreenRev2M1>>
 
 RecoverHonest(s) ==
     /\ s \in crashed
@@ -399,7 +403,7 @@ RecoverHonest(s) ==
     /\ UNCHANGED <<storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, localRevM1, localRevM2,
                    fwM1, fwM2, rawConflictM1, rawConflictM2, clientConflictM1, clientConflictM2,
                    greenM1, greenM1Rev, greenM1LocalRevAt, greenM2, greenM2Rev, greenM2LocalRevAt,
-                   byzFaultsM1>>
+                   byzFaultsM1, wasGreenRev2M1>>
 
 \* --- MERCHANT CHECKOUT (B2: ACTIVE REVISION ONLY FOR UNFINALIZED ANCESTORS!) ---
 
@@ -414,6 +418,7 @@ CheckoutHop1_M1(rev) ==
     /\ greenM1' = "Hop1"
     /\ greenM1Rev' = rev
     /\ greenM1LocalRevAt' = localRevM1
+    /\ wasGreenRev2M1' = (wasGreenRev2M1 \/ rev = 2)
     /\ UNCHANGED <<storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed,
                    localRevM1, localRevM2, fwM1, fwM2, rawConflictM1, rawConflictM2,
                    clientConflictM1, clientConflictM2, greenM2, greenM2Rev, greenM2LocalRevAt,
@@ -432,10 +437,31 @@ CheckoutHop2_M1(rev) ==
     /\ greenM1' = "Hop2"
     /\ greenM1Rev' = rev
     /\ greenM1LocalRevAt' = localRevM1
+    /\ wasGreenRev2M1' = (wasGreenRev2M1 \/ rev = 2)
     /\ UNCHANGED <<storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed,
                    localRevM1, localRevM2, fwM1, fwM2, rawConflictM1, rawConflictM2,
                    clientConflictM1, clientConflictM2, greenM2, greenM2Rev, greenM2LocalRevAt,
                    byzFaultsM1>>
+
+\* #5: Rotated-out Rev 1 servers still hold their old keys and can sign a rival Rev-1 QC in an
+\* offline bundle after M1 already finalized Rev-2 Online-Green.
+\* - When Law2_RevScopedFinality = FALSE (old bug), cross-revision taint deletes Rev-2 finality!
+\* - When Law2_RevScopedFinality = TRUE (Law 5), Rev-1 offline taint never clobbers Rev-2 Green.
+ReceiveOfflineRev1Taint_M1 ==
+    /\ Scenario = "AdversarialSafety"
+    /\ rotated
+    /\ greenM1 \in {"Hop1", "Hop2"}
+    /\ greenM1Rev = 2
+    /\ IF ~Law2_RevScopedFinality
+       THEN /\ greenM1' = "NONE"
+            /\ greenM1Rev' = 0
+            /\ greenM1LocalRevAt' = 0
+            /\ clientConflictM1' = TRUE
+       ELSE UNCHANGED <<greenM1, greenM1Rev, greenM1LocalRevAt, clientConflictM1>>
+    /\ UNCHANGED <<storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed,
+                   localRevM1, localRevM2, fwM1, fwM2, rawConflictM1, rawConflictM2,
+                   clientConflictM2, greenM2, greenM2Rev, greenM2LocalRevAt,
+                   byzFaultsM1, wasGreenRev2M1>>
 
 CheckoutHop2_M2(rev) ==
     /\ Scenario = "AdversarialSafety"
@@ -453,7 +479,7 @@ CheckoutHop2_M2(rev) ==
     /\ UNCHANGED <<storeS1, resolvedS1, storeS2a, storeS2b, retentionOk, rotated, crashed,
                    localRevM1, localRevM2, fwM1, fwM2, rawConflictM1, rawConflictM2,
                    clientConflictM1, clientConflictM2, greenM1, greenM1Rev, greenM1LocalRevAt,
-                   byzFaultsM1>>
+                   byzFaultsM1, wasGreenRev2M1>>
 
 Next ==
     \/ \E rev \in {1, 2}, s \in AllServers : ThirdPartyPoisonS1(rev, s)
@@ -472,6 +498,7 @@ Next ==
     \/ \E rev \in {1, 2} : CheckoutHop1_M1(rev)
     \/ \E rev \in {1, 2} : CheckoutHop2_M1(rev)
     \/ \E rev \in {1, 2} : CheckoutHop2_M2(rev)
+    \/ ReceiveOfflineRev1Taint_M1
 
 Spec == Init /\ [][Next]_vars
 
@@ -506,6 +533,11 @@ HonestConflictAlwaysCaught ==
 NoCheckoutBelowKnownRevision ==
     /\ (greenM1 /= "NONE" => greenM1Rev >= greenM1LocalRevAt)
     /\ (greenM2 /= "NONE" => greenM2Rev >= greenM2LocalRevAt)
+
+\* 5. Revision-scoped finality monotonicity (#5): Once M1 finalizes Rev-2 Online-Green,
+\*    stale Rev-1 offline sidecars can never erase or roll back that Rev-2 Online-Green state.
+Rev2GreenNeverClobberedByRev1Sidecar ==
+    wasGreenRev2M1 => (greenM1 /= "NONE" /\ greenM1Rev = 2)
 
 \* --- ADVERSARIAL LIVENESS (WITH BYZANTINE "c", CRASHES, AND ROTATION!) ---
 \* Under B1 = TRUE, an honest 2-hop voucher ALWAYS reaches Green (in Rev 1 or after rotation in Rev 2)
