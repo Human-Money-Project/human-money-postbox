@@ -224,6 +224,8 @@ enum RotationTestCmd {
         quarter: u16,
         #[arg(long)]
         anchor_tag: Option<String>,
+        #[arg(long, default_value_t = false)]
+        active_cosigner: bool,
     },
     MakePreFreeze {
         #[arg(long)]
@@ -1163,6 +1165,7 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
             s2_url,
             quarter,
             anchor_tag,
+            active_cosigner,
         } => {
             let s1_lp = humoco_proto::decode_hex_fixed::<32>(s1_lock_pub.trim())?;
             let s1_ap = humoco_proto::decode_hex_fixed::<32>(s1_admin_pub.trim())?;
@@ -1217,18 +1220,51 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
                 locator_sig: s2_sig,
                 nominated_by: NominatedBy::Creator,
             };
+            let mut servers = vec![ServerEntry {
+                write_url: s1_wu,
+                read_url: s1_ru,
+                admin_pub: s1_ap,
+                lock_pub: s1_lp,
+                locator_issued_at,
+                locator_sig: s1_sig,
+                nominated_by: NominatedBy::Creator,
+            }];
+            let mut threshold = 1u8;
+            if active_cosigner {
+                let syn_admin_sk = ed25519_dalek::SigningKey::from_bytes(&[0xC1u8; 32]);
+                let syn_admin_pub = syn_admin_sk.verifying_key().to_bytes();
+                let syn_lock_pub = ed25519_dalek::SigningKey::from_bytes(&[0xC2u8; 32])
+                    .verifying_key()
+                    .to_bytes();
+                let syn_wu = "http://127.0.0.1:19/sync.php".to_string();
+                let syn_ru = "http://127.0.0.1:19/d".to_string();
+                let syn_sig = syn_admin_sk
+                    .sign(
+                        humoco_proto::format_lock_delegate_message(
+                            &syn_admin_pub,
+                            &syn_lock_pub,
+                            &syn_wu,
+                            &syn_ru,
+                            locator_issued_at,
+                        )
+                        .as_bytes(),
+                    )
+                    .to_bytes();
+                servers.push(ServerEntry {
+                    write_url: syn_wu,
+                    read_url: syn_ru,
+                    admin_pub: syn_admin_pub,
+                    lock_pub: syn_lock_pub,
+                    locator_issued_at,
+                    locator_sig: syn_sig,
+                    nominated_by: NominatedBy::Cosigner(0),
+                });
+                threshold = 2;
+            }
             let manifest = AnchorManifest {
                 revision: 1,
-                threshold: 1,
-                servers: vec![ServerEntry {
-                    write_url: s1_wu,
-                    read_url: s1_ru,
-                    admin_pub: s1_ap,
-                    lock_pub: s1_lp,
-                    locator_issued_at,
-                    locator_sig: s1_sig,
-                    nominated_by: NominatedBy::Creator,
-                }],
+                threshold,
+                servers,
                 authority: AnchorAuthority {
                     creator_mig_pub: c_sk.verifying_key().to_bytes(),
                     cosigner_mig_pubs: vec![g_sk.verifying_key().to_bytes()],
@@ -1276,6 +1312,12 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
             )
             .map_err(|e| e.to_string())?;
             let anchor_id = manifest.rev1_anchor_id()?;
+            let mut new_servers = vec![target_server];
+            for s in &manifest.servers {
+                if matches!(s.nominated_by, NominatedBy::Cosigner(_)) {
+                    new_servers.push(s.clone());
+                }
+            }
             let mut prop = MigrationProposal {
                 anchor_id,
                 from_rev: manifest.revision,
@@ -1283,8 +1325,8 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
                     .revision
                     .checked_add(1)
                     .ok_or("Manifest revision overflow")?,
-                new_threshold: 1,
-                new_servers: vec![target_server],
+                new_threshold: manifest.threshold,
+                new_servers,
                 retain_until_quarter: manifest.retain_until_quarter,
                 proposed_at: ts,
                 initiator: ProposalInitiator::Creator,

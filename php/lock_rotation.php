@@ -596,6 +596,9 @@ function lock_handle_freeze(string $method, array $cfg, array $keys, string $dat
             $auth = $r['active_manifest']['authority'];
             $isC = ($v['vetoer_pub'] === $auth['creator_mig_pub']); $gIdx = array_search($v['vetoer_pub'], $auth['cosigner_mig_pubs'], true);
             if (!$isC && $gIdx === false) lock_fail(401, 'Vetoer is not an authority in manifest');
+            if (!$isC && !in_array($gIdx, lock_active_cosigner_indices($r['active_manifest']), true)) {
+                lock_fail(401, 'Inactive cosigner with zero seats cannot veto');
+            }
             $pInit = $vp['proposal']['initiator'];
             if (($pInit['kind'] === 'creator' && $isC) || ($pInit['kind'] === 'cosigner' && $gIdx === $pInit['cosigner_index'])) lock_fail(401, 'Cannot veto own proposal');
             if (!lock_verify_sig($vp32, $sig, hash('sha256', 'HUMOCO_MIGRATION_VETO_V1' . $a32 . pack('P', $v['from_rev']) . $ph32 . $vp32 . pack('P', $v['vetoed_at']), true))) lock_fail(401, 'Invalid veto signature');
@@ -761,6 +764,8 @@ function lock_resolve_import_union(
     $q = (int)$prop['retain_until_quarter']; $activeRev = (int)$m['revision'];
     $oldN = count($oldC['members']); $oldQ = (int)$oldC['threshold'];
     $fBoth = min(max(0, 2 * $oldQ - $oldN - 1), max(0, $oldN - $oldQ));
+    $orderIdx = min(max(0, $oldQ - 1), max(0, count($exportOrigins) - 1 - $fBoth));
+    $dualQcMinVotes = $orderIdx + 1;
     $slotOriginRevs = []; $inheritedDualQcSlots = [];
     foreach (array_keys($verified) as $slot32) {
         $votes = []; $dualVotes = 0;
@@ -769,8 +774,8 @@ function lock_resolve_import_union(
             if (!empty($exportDualQc[$idx][$slot32])) $dualVotes++;
         }
         sort($votes, SORT_NUMERIC);
-        $slotOriginRevs[$slot32] = $votes[max(0, count($votes) - 1 - $fBoth)];
-        if ($dualVotes > $fBoth) $inheritedDualQcSlots[$slot32] = true;
+        $slotOriginRevs[$slot32] = $votes[$orderIdx];
+        if ($dualVotes >= $dualQcMinVotes) $inheritedDualQcSlots[$slot32] = true;
     }
     $entryHasQcAtRev = static function (array $e, int $rev) use ($histComms, $qcs, $a32, $q, $activeRev): bool {
         $commR = $histComms[$rev - 1] ?? null;
@@ -807,6 +812,18 @@ function lock_resolve_import_union(
 
     usort($postQc, static fn($a, $b) => ($a['depth'] <=> $b['depth']) ?: strcmp($a['slot'], $b['slot']) ?: strcmp($a['entryHash'], $b['entryHash']));
 
+    $branchOriginRevs = [];
+    foreach ($postQc as $e) {
+        if ($e['depth'] === 0) continue;
+        $parentsForE = $matchedParents[$e['entryHash']] ?? [];
+        $sRev = $slotOriginRevs[$e['slot']] ?? $activeRev;
+        foreach ($parentsForE as $candPar) {
+            $qcK = $candPar . ':' . $e['ob'];
+            if (!isset($branchOriginRevs[$qcK]) || $sRev < $branchOriginRevs[$qcK]) {
+                $branchOriginRevs[$qcK] = $sRev;
+            }
+        }
+    }
     $branchHasInheritedDualQc = [];
     $qcBranchCandidates = [];
     foreach ($postQc as $e) {
@@ -817,14 +834,14 @@ function lock_resolve_import_union(
                 $branchHasInheritedDualQc[$candPar . ':' . $e['ob']] = true;
             }
         }
-        $oRev = $slotOriginRevs[$e['slot']] ?? $activeRev;
-        $bestQcRev = null;
-        for ($r = $activeRev; $r >= $oRev; $r--) {
-            if ($entryHasQcAtRev($e, $r)) { $bestQcRev = $r; break; }
-        }
-        if ($bestQcRev !== null) {
-            foreach ($parentsForE as $candPar) {
-                $qcK = $candPar . ':' . $e['ob'];
+        foreach ($parentsForE as $candPar) {
+            $qcK = $candPar . ':' . $e['ob'];
+            $branchOrigin = $branchOriginRevs[$qcK] ?? $activeRev;
+            $bestQcRev = null;
+            for ($r = $activeRev; $r >= $branchOrigin; $r--) {
+                if ($entryHasQcAtRev($e, $r)) { $bestQcRev = $r; break; }
+            }
+            if ($bestQcRev !== null) {
                 if (!isset($qcBranchCandidates[$qcK]) || $bestQcRev > $qcBranchCandidates[$qcK][0]) {
                     $qcBranchCandidates[$qcK] = [$bestQcRev, [$e['slot'] => true]];
                 } elseif ($bestQcRev === $qcBranchCandidates[$qcK][0]) {

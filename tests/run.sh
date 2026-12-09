@@ -433,7 +433,7 @@ run_blackbox_protocol_suite() {
     "${endpoint}?status")"
   assert_contains "$st_json" "\"admin_pubkey\":\"$admin_pk\"" "GET ?status returns server telemetry"
   assert_contains "$st_json" "\"protocol_version\":1" "GET ?status includes protocol_version=1"
-  assert_contains "$st_json" "\"server_version\":\"0.3.0\"" "GET ?status includes server_version"
+  assert_contains "$st_json" "\"server_version\":\"0.3.1\"" "GET ?status includes server_version"
   assert_contains "$st_json" "\"runtime\":\"$label\"" "GET ?status includes runtime=$label"
   assert_contains "$st_json" "\"max_members\":" "GET ?status includes max_members"
   assert_contains "$st_json" "\"max_user_bytes\":" "GET ?status includes max_user_bytes"
@@ -1380,7 +1380,7 @@ run_blackbox_protocol_suite() {
   "$helper_bin" sign-test rotation make-manifest \
     --s1-lock-pub "$lock_pub_bb" --s1-admin-pub "$admin_pk" --s1-admin-sk "$admin_sk" --s1-url "$base_url" \
     --s2-lock-pub "$s2_dum_pk" --s2-admin-pub "$s2_dum_pk" --s2-admin-sk "$s2_dum_sk" --s2-url "http://127.0.0.1:1" \
-    --quarter "$bb_quarter" --anchor-tag "${label}-g11" > "$TMP_ROOT/g11_manifest_${label}.json"
+    --quarter "$bb_quarter" --anchor-tag "${label}-g11" --active-cosigner > "$TMP_ROOT/g11_manifest_${label}.json"
   anchor_g11="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --variant anchor_id)"
   root_g11="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --variant root_slot_seq:0)"
   printf '{"anchor_id":"%s","retain_until_quarter":%s,"bound_root_slot":"%s","pow_timestamp":null,"pow_nonce":null}' "$anchor_g11" "$bb_quarter" "$root_g11" > "$TMP_ROOT/g11_treq.json"

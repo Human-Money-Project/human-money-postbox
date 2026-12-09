@@ -1689,3 +1689,210 @@ async fn test_three_way_distinct_slot_rival_does_not_stop_at_unqcd_first_rival()
     assert_eq!(body_after["status"], "conflict");
     assert_eq!(body_after["conflict"]["receipt"]["kind"], "conflict_seen");
 }
+
+struct RemovedCosignerRev2Fixture {
+    s3: TestServer,
+    a4_sk: SigningKey,
+    s4: TestServer,
+    e3: humoco_proto::ServerEntry,
+    creator_sk: SigningKey,
+    cos0_sk: SigningKey,
+    cos0_pk: [u8; 32],
+    cos1_sk: SigningKey,
+    cos1_pk: [u8; 32],
+    anchor_id: [u8; 32],
+    quarter: u16,
+    now: u64,
+}
+
+async fn setup_rev2_with_removed_cosigner() -> RemovedCosignerRev2Fixture {
+    let (a1_sk, _, s1) = start_lock_test_server(true, Some(259_200)).await;
+    let (a2_sk, _, s2) = start_lock_test_server(true, Some(259_200)).await;
+    let (a3_sk, _, s3) = start_lock_test_server(true, Some(259_200)).await;
+    let (a4_sk, _, s4) = start_lock_test_server(true, Some(259_200)).await;
+    let creator_sk = SigningKey::from_bytes(&[21u8; 32]);
+    let creator_pk = creator_sk.verifying_key().to_bytes();
+    let cos0_sk = SigningKey::from_bytes(&[22u8; 32]);
+    let cos0_pk = cos0_sk.verifying_key().to_bytes();
+    let cos1_sk = SigningKey::from_bytes(&[23u8; 32]);
+    let cos1_pk = cos1_sk.verifying_key().to_bytes();
+    let owner_sk = SigningKey::from_bytes(&[24u8; 32]);
+    let rcv_pk = SigningKey::from_bytes(&[25u8; 32]).verifying_key().to_bytes();
+    let now = unix_now();
+    let quarter = encode_quarter(2031, 4).unwrap();
+
+    let e1 = server_entry_for_test(&s1, &a1_sk, NominatedBy::Creator);
+    let e2 = server_entry_for_test(&s2, &a2_sk, NominatedBy::Cosigner(0));
+    let e3 = server_entry_for_test(&s3, &a3_sk, NominatedBy::Cosigner(1));
+    let rev1 = build_multi_server_manifest(
+        vec![e1.clone(), e2, e3.clone()],
+        Vec::new(),
+        2,
+        creator_pk,
+        vec![cos0_pk, cos1_pk],
+        now.saturating_sub(120) * 1_000,
+        quarter,
+    );
+    let anchor_id = rev1.rev1_anchor_id().unwrap();
+    let root = sign_lock_entry_helper(
+        anchor_id,
+        [0x71; 32],
+        [0; 32],
+        0,
+        0,
+        [0x81; 32],
+        &owner_sk,
+        hash_pubkey_sha3(&rcv_pk),
+        Some(hash_pubkey_sha3(&owner_sk.verifying_key().to_bytes())),
+        Some(&creator_sk),
+        0,
+    );
+    for (srv, se) in [(&s1, &e1), (&s3, &e3)] {
+        let tkt = issue_bound_ticket_for_test(srv, anchor_id, quarter, now, Some(root.slot));
+        let bkt = derive_bucket(&anchor_id, &se.lock_pub);
+        let (code, _) = srv
+            .state
+            .db
+            .process_lock_batch(
+                &srv.state.config,
+                LockBatchRequest {
+                    anchor_id,
+                    bucket: bkt,
+                    recipient_nonce: [0x11; 32],
+                    entries: vec![root.to_wire_hex().unwrap()],
+                    manifest: Some(rev1.clone()),
+                    genesis_ticket: Some(tkt),
+                    known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(code, 200);
+    }
+
+    let prop12 = build_signed_proposal(
+        anchor_id,
+        1,
+        2,
+        vec![e1.clone(), e3.clone()],
+        vec![],
+        quarter,
+        now - 10,
+        ProposalInitiator::Creator,
+        Some(&creator_sk),
+        vec![(&cos0_sk, 0), (&cos1_sk, 1)],
+    );
+    let snaps12 = propose_servers(&[&s1, &s3], &rev1, &prop12, now - 9);
+    let (ish12, acks12) = import_targets(&[&s1, &s3], &rev1, &prop12, &snaps12, &[], now - 8);
+    let rev2 = sign_commit_and_build_rev2(&[&s1, &s3], &rev1, &prop12, ish12, acks12, now - 7);
+    for srv in [&s1, &s3] {
+        let (code, _) = srv
+            .state
+            .db
+            .process_lock_commit(
+                &srv.state.config,
+                LockCommitRequest::Finalize {
+                    anchor_id,
+                    new_manifest: rev2.clone(),
+                    import_snapshots: snaps12.clone(),
+                    import_quorum_certificates: Vec::new(),
+                },
+                now - 6,
+            )
+            .unwrap();
+        assert_eq!(code, 200);
+    }
+    RemovedCosignerRev2Fixture {
+        s3,
+        a4_sk,
+        s4,
+        e3,
+        creator_sk,
+        cos0_sk,
+        cos0_pk,
+        cos1_sk,
+        cos1_pk,
+        anchor_id,
+        quarter,
+        now,
+    }
+}
+
+#[tokio::test]
+async fn b_10b_rust_server_rejects_removed_zero_seat_cosigner_veto() {
+    let fx = setup_rev2_with_removed_cosigner().await;
+    let e4 = server_entry_for_test(&fx.s4, &fx.a4_sk, NominatedBy::Creator);
+    let prop23 = build_signed_proposal(
+        fx.anchor_id,
+        2,
+        2,
+        vec![e4, fx.e3],
+        vec![],
+        fx.quarter,
+        fx.now - 2,
+        ProposalInitiator::Creator,
+        Some(&fx.creator_sk),
+        vec![],
+    );
+    let (c_p23, _) = fx
+        .s3
+        .state
+        .db
+        .process_lock_freeze(
+            &fx.s3.state.config,
+            LockFreezeRequest::Propose {
+                proposal: prop23.clone(),
+                current_manifest: None,
+            },
+            fx.now - 1,
+        )
+        .unwrap();
+    assert_eq!(c_p23, 200);
+
+    let prop23_hash = prop23.core_digest().unwrap();
+    let mut removed_veto = MigrationVeto {
+        anchor_id: fx.anchor_id,
+        from_rev: 2,
+        proposal_hash: prop23_hash,
+        vetoer_pub: fx.cos0_pk,
+        vetoed_at: fx.now,
+        sig: [0; 64],
+    };
+    removed_veto.sig = fx.cos0_sk.sign(&removed_veto.digest()).to_bytes();
+    let err = fx
+        .s3
+        .state
+        .db
+        .process_lock_freeze(
+            &fx.s3.state.config,
+            LockFreezeRequest::Veto { veto: removed_veto },
+            fx.now,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, DbError::Http { status: 401, .. }),
+        "removed zero-seat cosigner veto must fail with 401, got {err:?}"
+    );
+
+    let mut active_veto = MigrationVeto {
+        anchor_id: fx.anchor_id,
+        from_rev: 2,
+        proposal_hash: prop23_hash,
+        vetoer_pub: fx.cos1_pk,
+        vetoed_at: fx.now + 1,
+        sig: [0; 64],
+    };
+    active_veto.sig = fx.cos1_sk.sign(&active_veto.digest()).to_bytes();
+    let (c_veto, _) = fx
+        .s3
+        .state
+        .db
+        .process_lock_freeze(
+            &fx.s3.state.config,
+            LockFreezeRequest::Veto { veto: active_veto },
+            fx.now + 1,
+        )
+        .unwrap();
+    assert_eq!(c_veto, 200);
+}

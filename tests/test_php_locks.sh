@@ -441,7 +441,7 @@ trap cleanup_with_rot EXIT
 "$SERVER_BIN" sign-test rotation make-manifest \
   --s1-lock-pub "$R1_LP" --s1-admin-pub "$R1_ADMIN_PK" --s1-admin-sk "$R1_ADMIN_SK" --s1-url "$R1_URL" \
   --s2-lock-pub "$R2_LP" --s2-admin-pub "$R2_ADMIN_PK" --s2-admin-sk "$R2_ADMIN_SK" --s2-url "$R2_URL" \
-  --quarter "$QTR" --anchor-tag "sf-veto" > "$TMP_DIR/sfv_m.json"
+  --quarter "$QTR" --anchor-tag "sf-veto" --active-cosigner > "$TMP_DIR/sfv_m.json"
 SFV_ANCHOR="$(sed -n 's/.*"anchor_id":"\([0-9a-f]\{64\}\)".*/\1/p' "$TMP_DIR/sfv_m.json")"
 SFV_ROOT="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$R1_LP" --admin-pub "$R1_ADMIN_PK" --quarter "$QTR" --manifest-json "$TMP_DIR/sfv_m.json" --variant root_slot_seq:0)"
 issue_ticket "$R1_URL" "$R1_ADMIN_SK" "$R1_ADMIN_PK" "$SFV_ANCHOR" "$QTR" "$TMP_DIR/sfv_t.json" "$SFV_ROOT" >/dev/null
@@ -3809,6 +3809,260 @@ done
 assert_contains "$RV_OUT" '"parity12":[200,200,true,true,true]' "Parity PHP<->Rust Rev1->Rev2: conflict-union imported_state_hash, singleton non-forging & DualQcLocked match"
 assert_contains "$RV_OUT" '"parity23":[200,200,true]' "Parity PHP<->Rust Rev2->Rev3: inherited DualQcLocked branch exclusion matches"
 assert_contains "$RV_OUT" '"threeway":[200,"conflict","conflict_seen",true,200,"conflict"]' "3-way PHP: un-QC'\''d rival ca does not mask cb QC tie against cc"
+
+echo "--- Test B10b & B3: inactive zero-seat cosigner veto (401) & 2-of-3 FixedOrderStat / Stage 2b parity ---"
+read -r B23_S1_SK B23_S1_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+read -r B23_S2_SK B23_S2_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+read -r B23_S3_SK B23_S3_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+read -r B23_S4_SK B23_S4_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+read -r B23_RS_SK B23_RS_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+B23_PORT1="$(pick_free_port)"; start_php_server "$TMP_DIR/b23_doc1" "$B23_S1_PK" 50000 8 "$B23_PORT1" "$TMP_DIR/b23_php1.log" 259200; B23_PID1="$PHP_PID"; PHP_PID=""
+B23_PORT2="$(pick_free_port)"; start_php_server "$TMP_DIR/b23_doc2" "$B23_S2_PK" 50000 8 "$B23_PORT2" "$TMP_DIR/b23_php2.log" 259200; B23_PID2="$PHP_PID"; PHP_PID=""
+B23_PORT3="$(pick_free_port)"; start_php_server "$TMP_DIR/b23_doc3" "$B23_S3_PK" 50000 8 "$B23_PORT3" "$TMP_DIR/b23_php3.log" 259200; B23_PID3="$PHP_PID"; PHP_PID=""
+B23_PORT4="$(pick_free_port)"; start_php_server "$TMP_DIR/b23_doc4" "$B23_S4_PK" 50000 8 "$B23_PORT4" "$TMP_DIR/b23_php4.log" 0; B23_PID4="$PHP_PID"; PHP_PID=""
+
+B23_RUST_PORT="$(pick_free_port)"
+mkdir -p "$TMP_DIR/b23_rust"
+cat > "$TMP_DIR/b23_rust/config.toml" <<EOF
+[server]
+bind = "127.0.0.1:${B23_RUST_PORT}"
+public_base_url = "http://127.0.0.1:${B23_RUST_PORT}"
+data_dir = "humoco_sync_data"
+db_path = "${TMP_DIR}/b23_rust/db.redb"
+admin_pubkey = "${B23_RS_PK}"
+trusted_proxy_hops = 0
+[security]
+ip_requests_per_minute = 5000
+pubkey_requests_per_minute = 5000
+[lock]
+enabled = true
+proposal_timelock_secs = 0
+EOF
+"$SERVER_BIN" serve --config "$TMP_DIR/b23_rust/config.toml" > "$TMP_DIR/b23_rust.log" 2>&1 &
+B23_PID_RUST="$!"
+b23_rust_up=0
+for _ in $(seq 1 40); do
+  if curl -sf "http://127.0.0.1:${B23_RUST_PORT}/sync.php?lock_selftest" >/dev/null 2>&1; then
+    b23_rust_up=1
+    break
+  fi
+  sleep 0.1
+done
+[[ "$b23_rust_up" -eq 1 ]] || { if [[ -f "$TMP_DIR/b23_rust.log" ]]; then cat "$TMP_DIR/b23_rust.log" >&2; fi; fail "Rust B23 server failed to start"; }
+
+B23_OUT="$(php -r '
+  [$p1, $sk1, $pk1, $p2, $sk2, $pk2, $p3, $sk3, $pk3, $p4, $sk4, $pk4, $pr, $skr, $pkr, $tmp] = array_slice($argv, 1);
+  $u1 = "http://127.0.0.1:$p1"; $u2 = "http://127.0.0.1:$p2"; $u3 = "http://127.0.0.1:$p3";
+  $u4 = "http://127.0.0.1:$p4"; $ur = "http://127.0.0.1:$pr";
+  $req = static function (string $m, string $u, ?string $b = null, array $h = []): array {
+    $ch = curl_init($u);
+    curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_CUSTOMREQUEST => $m, CURLOPT_HTTPHEADER => $h, CURLOPT_TIMEOUT => 15]);
+    if ($b !== null) curl_setopt($ch, CURLOPT_POSTFIELDS, $b);
+    $r = curl_exec($ch); $c = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE); curl_close($ch);
+    return [$c, json_decode((string)$r, true)];
+  };
+  $post = static fn(string $u, string $b) => $req("POST", $u, $b, ["Content-Type: application/json"]);
+  $kp = static function (string $seed): array {
+    $kp = sodium_crypto_sign_seed_keypair(hash("sha256", $seed, true));
+    return [sodium_crypto_sign_secretkey($kp), sodium_crypto_sign_publickey($kp), bin2hex(sodium_crypto_sign_publickey($kp))];
+  };
+  $mkSrv = static function (string $u, string $ask, string $apk, mixed $nom = null) use ($req): array {
+    [, $info] = $req("GET", "$u/sync.php?lock_selftest");
+    $lp = $info["lock_pub"]; $ia = time() - 30; $wu = "$u/sync.php"; $ru = "$u/d";
+    $sig = bin2hex(sodium_crypto_sign_detached("HUMOCO-LOCK-DELEGATE-V1\n{$apk}\n{$lp}\n{$wu}\n{$ru}\n{$ia}", hex2bin($ask) . hex2bin($apk)));
+    $s = ["write_url" => $wu, "read_url" => $ru, "admin_pub" => $apk, "lock_pub" => $lp, "locator_issued_at" => $ia, "locator_sig" => $sig];
+    if ($nom !== null) $s["nominated_by"] = $nom;
+    return $s;
+  };
+  $mkSyn = static function (string $seed, mixed $nom): array {
+    $a = sodium_crypto_sign_seed_keypair(hash("sha256", "$seed-A", true));
+    $l = sodium_crypto_sign_seed_keypair(hash("sha256", "$seed-L", true));
+    $ap = bin2hex(sodium_crypto_sign_publickey($a)); $lp = bin2hex(sodium_crypto_sign_publickey($l));
+    $ia = time() - 30; $wu = "http://127.0.0.1:19/sync.php"; $ru = "http://127.0.0.1:19/d";
+    $sig = bin2hex(sodium_crypto_sign_detached("HUMOCO-LOCK-DELEGATE-V1\n{$ap}\n{$lp}\n{$wu}\n{$ru}\n{$ia}", sodium_crypto_sign_secretkey($a)));
+    return ["srv" => ["write_url" => $wu, "read_url" => $ru, "admin_pub" => $ap, "lock_pub" => $lp, "locator_issued_at" => $ia, "locator_sig" => $sig, "nominated_by" => $nom], "lp" => $lp, "sk" => sodium_crypto_sign_secretkey($l)];
+  };
+  $encSrv = static function (array $s): string {
+    $nom = "\x00";
+    if (is_array($s["nominated_by"] ?? null) && isset($s["nominated_by"]["cosigner"])) $nom = "\x01" . chr((int)$s["nominated_by"]["cosigner"]);
+    return hex2bin($s["admin_pub"]) . hex2bin($s["lock_pub"]) . $nom;
+  };
+  $mkMan = static function (array $srvs, int $thr, array $cos, int $ms, int $q, $cHex) use ($encSrv): array {
+    $pre = "HUMOCO_ANCHOR_MANIFEST_V1\x00" . pack("P", 1) . chr($thr) . chr(count($srvs));
+    foreach ($srvs as $s) $pre .= $encSrv($s);
+    $pre .= hex2bin($cHex) . chr(count($cos));
+    foreach ($cos as $g) $pre .= hex2bin($g);
+    $pre .= pack("P", $ms) . pack("v", $q);
+    return [bin2hex(hash("sha256", $pre, true)), ["revision" => 1, "threshold" => $thr, "servers" => $srvs, "authority" => ["creator_mig_pub" => $cHex, "cosigner_mig_pubs" => $cos], "migration_chain" => [], "issued_at_ms" => $ms, "retain_until_quarter" => $q]];
+  };
+  $mkProp = static function (string $aidHex, int $fromR, int $toR, int $thr, array $srvs, int $q, int $ts, array $init, $initSk, array $cosigPairs = []) use ($encSrv): array {
+    $it = ($init["kind"] === "creator") ? "\x00" : ("\x01" . chr((int)$init["cosigner_index"]));
+    $dig = hash("sha256", "HUMOCO_MIGRATION_PROP_V1" . hex2bin($aidHex) . pack("P", $fromR) . pack("P", $toR) . chr($thr) . chr(count($srvs)) . implode("", array_map($encSrv, $srvs)) . pack("v", $q) . pack("P", $ts) . $it, true);
+    $cs = [];
+    foreach ($cosigPairs as [$ci, $gSk]) $cs[] = ["cosigner_index" => $ci, "sig" => bin2hex(sodium_crypto_sign_detached($dig, $gSk))];
+    return [["anchor_id" => $aidHex, "from_rev" => $fromR, "to_rev" => $toR, "new_threshold" => $thr, "new_servers" => $srvs, "retain_until_quarter" => $q, "proposed_at" => $ts, "initiator" => $init, "proposer_sig" => bin2hex(sodium_crypto_sign_detached($dig, $initSk)), "cosigner_cosigs" => $cs], $dig];
+  };
+  $mkEntry = static function (string $aidHex, string $slotSeed, string $par32, int $ob, int $depth, string $cLock, $sSk, $sPk, string $rH32, ?string $cMigSk, ?string $cH32 = null): array {
+    $a32 = hex2bin($aidHex); $sl32 = hash("sha256", "HUMOCO_SYNC_SLOT_V1" . $a32 . $slotSeed, true);
+    $pad = str_repeat(chr(0x21 + $depth), 361);
+    $cFlag = $cH32 !== null ? ("\x01" . $cH32) : ("\x00" . str_repeat("\0", 32));
+    $cd = hash("sha256", "HUMOCO_CAUSAL_OUTPUT_V1" . $a32 . $sl32 . $par32 . chr($ob) . pack("V", $depth) . $cLock . $sPk . $rH32 . $cFlag . hash("sha256", $pad, true), true);
+    $rm = $cMigSk !== null ? "\x01" . sodium_crypto_sign_detached(hash("sha256", "HUMOCO_ROOT_MIG_AUTH_V1" . $a32 . $sl32 . $sPk, true), $cMigSk) : ("\x00" . str_repeat("\0", 64));
+    $w = "HMLK\x01" . $sl32 . $par32 . chr($ob) . pack("V", $depth) . $cLock . $sPk . $rH32 . $cFlag . sodium_crypto_sign_detached($cd, $sSk) . $rm . $pad . pack("P", 0);
+    return ["hex" => bin2hex($w), "slot" => $sl32, "cl" => $cLock, "eh" => hash("sha256", "HUMOCO_LOCK_ENTRY_V1" . substr($w, 0, 693), true), "depth" => $depth, "ob" => $ob];
+  };
+  $issueT = static function (string $u, string $ask, string $apk, string $aidHex, int $q, ?string $brs = null) use ($req): array {
+    $tb = json_encode(["anchor_id" => $aidHex, "retain_until_quarter" => $q, "bound_root_slot" => $brs, "pow_timestamp" => null, "pow_nonce" => null]);
+    $ts = time(); $n = bin2hex(random_bytes(16));
+    $sg = bin2hex(sodium_crypto_sign_detached("HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n{$ts}\n{$n}\n" . hash("sha256", $tb), hex2bin($ask) . hex2bin($apk)));
+    [, $r] = $req("POST", "$u/sync.php?lock_ticket", $tb, ["Content-Type: application/json", "X-Drop-Pubkey: $apk", "X-Drop-Timestamp: $ts", "X-Drop-Nonce: $n", "X-Drop-Signature: $sg"]);
+    return $r["ticket"];
+  };
+  $mkSynRcpt = static function (array $syn, string $aidHex, int $q, int $rev, array $entry): array {
+    $a32 = hex2bin($aidHex); $lp = hex2bin($syn["lp"]); $bk = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . $a32 . $lp, true);
+    $rn = random_bytes(32); $bh = random_bytes(32);
+    $dig = hash("sha256", "HUMOCO_LOCK_RECEIPT_V1\x00" . $lp . $bk . $entry["slot"] . $entry["cl"] . $entry["eh"] . pack("v", $q) . pack("P", $rev) . pack("P", 2) . $bh . $rn, true);
+    return ["kind" => "first_write", "lock_pub" => $syn["lp"], "bucket" => bin2hex($bk), "slot" => bin2hex($entry["slot"]), "child_lock" => bin2hex($entry["cl"]), "entry_hash" => bin2hex($entry["eh"]), "retain_until_quarter" => $q, "manifest_revision" => $rev, "write_seq" => 2, "bucket_head" => bin2hex($bh), "recipient_nonce" => bin2hex($rn), "sig" => bin2hex(sodium_crypto_sign_detached($dig, $syn["sk"]))];
+  };
+  $mkSynSnap = static function (array $syn, string $aidHex, int $fromRev, int $q, string $propHex, ?string $brsHex, int $frozenAt, array $entries, array $confs) : array {
+    $a32 = hex2bin($aidHex); $lp = hex2bin($syn["lp"]); $bk = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . $a32 . $lp, true);
+    $sItems = [];
+    foreach ($entries as $e) $sItems[] = [$e["slot"], $e["eh"]];
+    usort($sItems, static fn($a, $b) => strcmp($a[0], $b[0]) ?: strcmp($a[1], $b[1]));
+    $cItems = [];
+    foreach ($confs as $cg) {
+      $pt = match($cg["provenance"]) { "root_conflict" => "\x01", "descendant_quarantine" => "\x02", "dual_qc_locked" => "\x03" };
+      $hs = array_map(static fn($e) => $e["eh"], $cg["entries"]);
+      sort($hs, SORT_STRING);
+      $cItems[] = [$cg["entries"][0]["slot"], $cg["origin_rev"], $pt, array_values(array_unique($hs))];
+    }
+    usort($cItems, static fn($a, $b) => strcmp($a[0], $b[0]) ?: ($a[1] <=> $b[1]));
+    $pre = "HUMOCO_FREEZE_STATE_V1" . $a32 . pack("P", $fromRev) . pack("P", count($sItems));
+    foreach ($sItems as [$s, $eh]) $pre .= $s . $eh;
+    $pre .= pack("P", count($cItems));
+    foreach ($cItems as [$s, $oRev, $pt, $hs]) {
+      $pre .= $s . pack("P", $oRev) . $pt . pack("P", count($hs));
+      foreach ($hs as $h) $pre .= $h;
+    }
+    $stHash = hash("sha256", $pre, true);
+    $bh = str_repeat("\x11", 32);
+    $brsB = $brsHex !== null ? ("\x01" . hex2bin($brsHex)) : "\x00";
+    $phB = "\x01" . hex2bin($propHex);
+    $snapPre = "HUMOCO_FREEZE_SNAP_V1" . $a32 . $bk . pack("P", $fromRev) . pack("v", $q) . pack("P", 1) . $bh . $stHash . $brsB . "\x01" . $phB . pack("P", $frozenAt) . pack("P", 0) . $lp;
+    $expConfs = array_map(static fn($cg) => ["origin_rev" => $cg["origin_rev"], "provenance" => $cg["provenance"], "entries" => array_map(static fn($e) => $e["hex"], $cg["entries"])], $confs);
+    return [
+      "snapshot" => ["anchor_id" => $aidHex, "bucket" => bin2hex($bk), "from_rev" => $fromRev, "retain_until_quarter" => $q, "write_seq" => 1, "bucket_head" => bin2hex($bh), "state_hash" => bin2hex($stHash), "bound_root_slot" => $brsHex, "permanent" => true, "proposal_hash" => $propHex, "frozen_at" => $frozenAt, "expires_at" => null, "lock_pub" => $syn["lp"], "sig" => bin2hex(sodium_crypto_sign_detached(hash("sha256", $snapPre, true), $syn["sk"]))],
+      "entries" => array_map(static fn($e) => $e["hex"], $entries),
+      "conflicts" => $expConfs,
+    ];
+  };
+
+  $q = (int)gmdate("Y") * 4 + intdiv((int)gmdate("n") - 1, 3) + 8; $now = time();
+  [$cSk, $cPk, $cHex] = $kp("B23_C");
+  [$g0Sk, , $g0Hex] = $kp("B23_G0"); [$g1Sk, , $g1Hex] = $kp("B23_G1");
+  [$o0Sk, $o0Pk] = $kp("B23_O0"); [$o1Sk, $o1Pk] = $kp("B23_O1"); [$o2Sk, $o2Pk] = $kp("B23_O2");
+  $hPk = static fn(string $pk) => hash("sha3-256", $pk, true);
+  $s1 = $mkSrv($u1, $sk1, $pk1, "creator");
+  $s2 = $mkSrv($u2, $sk2, $pk2, ["cosigner" => 0]);
+  $s3 = $mkSrv($u3, $sk3, $pk3, ["cosigner" => 1]);
+  $s4 = $mkSrv($u4, $sk4, $pk4, "creator");
+  $sR = $mkSrv($ur, $skr, $pkr, "creator");
+
+  // --- Case #10b: Removed 0-seat cosigner CANNOT veto Rev 2 -> Rev 3 proposal on PHP ---
+  [$aid10, $m10_1] = $mkMan([$s1, $s2, $s3], 2, [$g0Hex, $g1Hex], ($now - 60) * 1000, $q, $cHex);
+  $e10Root = $mkEntry($aid10, str_repeat("\x11", 32), str_repeat("\0", 32), 0, 0, str_repeat("\x21", 32), $o0Sk, $o0Pk, $hPk($o1Pk), $cSk);
+  $b10_1 = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aid10) . hex2bin($s1["lock_pub"]));
+  $b10_3 = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aid10) . hex2bin($s3["lock_pub"]));
+  $post("$u1/sync.php?lock", json_encode(["anchor_id" => $aid10, "bucket" => $b10_1, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$e10Root["hex"]], "manifest" => $m10_1, "genesis_ticket" => $issueT($u1, $sk1, $pk1, $aid10, $q, bin2hex($e10Root["slot"])), "known_head_receipt" => null]));
+  $post("$u3/sync.php?lock", json_encode(["anchor_id" => $aid10, "bucket" => $b10_3, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$e10Root["hex"]], "manifest" => $m10_1, "genesis_ticket" => $issueT($u3, $sk3, $pk3, $aid10, $q, bin2hex($e10Root["slot"])), "known_head_receipt" => null]));
+  // Migrate Rev 1 -> Rev 2 dropping s2 (cosigner 0 now has 0 seats!) with unanimous [0, 1] cosigs
+  [$p12, $p12Dig] = $mkProp($aid10, 1, 2, 2, [$s1, $s3], $q, $now - 10, ["kind" => "creator"], $cSk, [[0, $g0Sk], [1, $g1Sk]]);
+  [, $fz10_1] = $post("$u1/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $p12]));
+  [, $fz10_3] = $post("$u3/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $p12]));
+  $snaps10_12 = [$fz10_1["snapshot_export"], $fz10_3["snapshot_export"]];
+  [, $imp10_1] = $post("$u1/sync.php?lock_import", json_encode(["anchor_id" => $aid10, "active_manifest" => $m10_1, "proposal" => $p12, "snapshots" => $snaps10_12, "quorum_certificates" => []]));
+  [, $imp10_3] = $post("$u3/sync.php?lock_import", json_encode(["anchor_id" => $aid10, "active_manifest" => $m10_1, "proposal" => $p12, "snapshots" => $snaps10_12, "quorum_certificates" => []]));
+  $ish10 = $imp10_1["import_ack"]["imported_state_hash"];
+  $acks10 = [$imp10_1["import_ack"], $imp10_3["import_ack"]];
+  [, $sc10_1] = $post("$u1/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aid10, "proposal" => $p12, "imported_state_hash" => $ish10, "import_acks" => $acks10]));
+  [, $sc10_3] = $post("$u3/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aid10, "proposal" => $p12, "imported_state_hash" => $ish10, "import_acks" => $acks10]));
+  $m10_2 = ["revision" => 2, "threshold" => 2, "servers" => [$s1, $s3], "authority" => $m10_1["authority"], "migration_chain" => [["anchor_id" => $aid10, "genesis_manifest" => $m10_1, "proposal" => $p12, "imported_state_hash" => $ish10, "import_acks" => $acks10, "commit_sigs" => [$sc10_1["committee_signature"], $sc10_3["committee_signature"]]]], "issued_at_ms" => $p12["proposed_at"] * 1000, "retain_until_quarter" => $q];
+  $post("$u1/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid10, "new_manifest" => $m10_2, "import_snapshots" => $snaps10_12, "import_quorum_certificates" => []]));
+  $post("$u3/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid10, "new_manifest" => $m10_2, "import_snapshots" => $snaps10_12, "import_quorum_certificates" => []]));
+  // Creator proposes Rev 2 -> Rev 3 replacing s1 with s4 (partial cosigs = 72h timelock)
+  [$p23, $p23Dig] = $mkProp($aid10, 2, 3, 2, [$s4, $s3], $q, $now - 2, ["kind" => "creator"], $cSk, []);
+  [$p23Code, ] = $post("$u3/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $p23]));
+  $v0Dig = hash("sha256", "HUMOCO_MIGRATION_VETO_V1" . hex2bin($aid10) . pack("P", 2) . $p23Dig . hex2bin($g0Hex) . pack("P", $now), true);
+  [$removedVetoCode, ] = $post("$u3/sync.php?lock_freeze", json_encode(["action" => "veto", "veto" => ["anchor_id" => $aid10, "from_rev" => 2, "proposal_hash" => bin2hex($p23Dig), "vetoer_pub" => $g0Hex, "vetoed_at" => $now, "sig" => bin2hex(sodium_crypto_sign_detached($v0Dig, $g0Sk))]]));
+  $v1Dig = hash("sha256", "HUMOCO_MIGRATION_VETO_V1" . hex2bin($aid10) . pack("P", 2) . $p23Dig . hex2bin($g1Hex) . pack("P", $now + 1), true);
+  [$activeVetoCode, ] = $post("$u3/sync.php?lock_freeze", json_encode(["action" => "veto", "veto" => ["anchor_id" => $aid10, "from_rev" => 2, "proposal_hash" => bin2hex($p23Dig), "vetoer_pub" => $g1Hex, "vetoed_at" => $now + 1, "sig" => bin2hex(sodium_crypto_sign_detached($v1Dig, $g1Sk))]]));
+
+  // --- Case #3: 2-of-3 FixedOrderStat & Stage 2b parity (PHP <-> Rust) ---
+  $synH1 = $mkSyn("B3_H1", "creator");
+  $synH2 = $mkSyn("B3_H2", "creator");
+  $synByz = $mkSyn("B3_BYZ", "creator");
+  $rev1Srvs3 = [$synH1["srv"], $synH2["srv"], $synByz["srv"]];
+  [$aid3, $m3_1] = $mkMan($rev1Srvs3, 2, [], ($now - 120) * 1000, $q, $cHex);
+  $root3A = $mkEntry($aid3, str_repeat("\x51", 32), str_repeat("\0", 32), 0, 0, str_repeat("\x61", 32), $o0Sk, $o0Pk, $hPk($o1Pk), $cSk, $hPk($o1Pk));
+  $root3B = $mkEntry($aid3, str_repeat("\x59", 32), str_repeat("\0", 32), 0, 0, str_repeat("\x69", 32), $o0Sk, $o0Pk, $hPk($o1Pk), $cSk);
+  $carriedWin = $mkEntry($aid3, str_repeat("\x52", 32), $root3A["slot"], 0, 1, str_repeat("\x62", 32), $o1Sk, $o1Pk, $hPk($o2Pk), null);
+  $carriedLose = $mkEntry($aid3, str_repeat("\x52", 32), $root3A["slot"], 0, 1, str_repeat("\x63", 32), $o1Sk, $o1Pk, $hPk($o2Pk), null);
+  $cleanSlot = $mkEntry($aid3, str_repeat("\x53", 32), $root3A["slot"], 1, 1, str_repeat("\x64", 32), $o1Sk, $o1Pk, $hPk($o2Pk), null);
+  // Stage 2b branch pair sharing (root3B, ob=0): carol healed to Single, mallory carried Conflict(origin=1)
+  $carol = $mkEntry($aid3, str_repeat("\x54", 32), $root3B["slot"], 0, 1, str_repeat("\x65", 32), $o1Sk, $o1Pk, $hPk($o2Pk), null);
+  $mallory = $mkEntry($aid3, str_repeat("\x55", 32), $root3B["slot"], 0, 1, str_repeat("\x66", 32), $o1Sk, $o1Pk, $hPk($o2Pk), null);
+  $malloryAlt = $mkEntry($aid3, str_repeat("\x55", 32), $root3B["slot"], 0, 1, str_repeat("\x67", 32), $o1Sk, $o1Pk, $hPk($o2Pk), null);
+  $qcCarriedRev1 = ["slot" => bin2hex($carriedWin["slot"]), "child_lock" => bin2hex($carriedWin["cl"]), "receipts" => [$mkSynRcpt($synH1, $aid3, $q, 1, $carriedWin), $mkSynRcpt($synH2, $aid3, $q, 1, $carriedWin)]];
+  $qcCarolRev1 = ["slot" => bin2hex($carol["slot"]), "child_lock" => bin2hex($carol["cl"]), "receipts" => [$mkSynRcpt($synH1, $aid3, $q, 1, $carol), $mkSynRcpt($synH2, $aid3, $q, 1, $carol)]];
+
+  // Build valid Rev 1 -> Rev 2 manifest in-place on the same 2-of-3 committee (synthetic certs directly over ish3_12)
+  [$p3_12, $p3_12Dig] = $mkProp($aid3, 1, 2, 2, $rev1Srvs3, $q, $now - 60, ["kind" => "creator"], $cSk);
+  $ish3_12 = str_repeat("ab", 32);
+  $mkAck = static function (array $syn, string $aidHex, string $propHex, int $toR, string $ishHex, int $q, int $ts): array {
+    $dig = hash("sha256", "HUMOCO_IMPORT_ACK_V1" . hex2bin($aidHex) . hex2bin($propHex) . pack("P", $toR) . hex2bin($ishHex) . pack("v", $q) . hex2bin($syn["lp"]) . pack("P", $ts), true);
+    return ["anchor_id" => $aidHex, "proposal_hash" => $propHex, "to_rev" => $toR, "imported_state_hash" => $ishHex, "retain_until_quarter" => $q, "lock_pub" => $syn["lp"], "acked_at" => $ts, "sig" => bin2hex(sodium_crypto_sign_detached($dig, $syn["sk"]))];
+  };
+  $mkCs = static function (array $syn, string $aidHex, string $propHex, int $toR, string $ishHex, int $ts): array {
+    $dig = hash("sha256", "HUMOCO_MIGRATION_CERT_V1" . hex2bin($aidHex) . hex2bin($propHex) . pack("P", $toR) . hex2bin($ishHex), true);
+    return ["lock_pub" => $syn["lp"], "committed_at" => $ts, "sig" => bin2hex(sodium_crypto_sign_detached($dig, $syn["sk"]))];
+  };
+  $acks3_12 = [$mkAck($synH1, $aid3, bin2hex($p3_12Dig), 2, $ish3_12, $q, $now - 58), $mkAck($synH2, $aid3, bin2hex($p3_12Dig), 2, $ish3_12, $q, $now - 58), $mkAck($synByz, $aid3, bin2hex($p3_12Dig), 2, $ish3_12, $q, $now - 58)];
+  $cs3_12 = [$mkCs($synH1, $aid3, bin2hex($p3_12Dig), 2, $ish3_12, $now - 57), $mkCs($synH2, $aid3, bin2hex($p3_12Dig), 2, $ish3_12, $now - 57)];
+  $m3_2 = ["revision" => 2, "threshold" => 2, "servers" => $rev1Srvs3, "authority" => $m3_1["authority"], "migration_chain" => [["anchor_id" => $aid3, "genesis_manifest" => $m3_1, "proposal" => $p3_12, "imported_state_hash" => $ish3_12, "import_acks" => $acks3_12, "commit_sigs" => $cs3_12]], "issued_at_ms" => $p3_12["proposed_at"] * 1000, "retain_until_quarter" => $q];
+
+  // Rev 2 -> Rev 3 import into target servers [s4, sR]:
+  // - H1, H2 report carried Conflict(origin=1), carol Single, mallory Conflict(origin=1), cleanSlot Single
+  // - Byz reports carriedWin Single (omits conflict!), mallory Single, AND dual_qc_locked on cleanSlot!
+  // Submitting QC_rev1 for carriedWin + carol MUST heal carriedWin to Single, keep carol Single (Stage 2b branch_origin=1), and NOT dual_qc_locked cleanSlot!
+  [$p3_23, $p3_23Dig] = $mkProp($aid3, 2, 3, 2, [$s4, $sR], $q, $now - 10, ["kind" => "creator"], $cSk);
+  $confCarried1 = ["origin_rev" => 1, "provenance" => "root_conflict", "entries" => [$carriedWin, $carriedLose]];
+  $confBranch1 = ["origin_rev" => 1, "provenance" => "root_conflict", "entries" => [$mallory, $malloryAlt]];
+  $snap23_H1 = $mkSynSnap($synH1, $aid3, 2, $q, bin2hex($p3_23Dig), null, $now - 9, [$root3A, $root3B, $cleanSlot, $carol], [$confCarried1, $confBranch1]);
+  $snap23_H2 = $mkSynSnap($synH2, $aid3, 2, $q, bin2hex($p3_23Dig), null, $now - 9, [$root3A, $root3B, $cleanSlot, $carol], [$confCarried1, $confBranch1]);
+  $confByzDual = ["origin_rev" => 2, "provenance" => "dual_qc_locked", "entries" => [$cleanSlot]];
+  $snap23_Byz = $mkSynSnap($synByz, $aid3, 2, $q, bin2hex($p3_23Dig), null, $now - 9, [$root3A, $root3B, $carriedWin, $carol, $mallory], [$confByzDual]);
+
+  $imp23Req = json_encode(["anchor_id" => $aid3, "active_manifest" => $m3_2, "proposal" => $p3_23, "snapshots" => [$snap23_H1, $snap23_H2, $snap23_Byz], "quorum_certificates" => [$qcCarriedRev1, $qcCarolRev1]]);
+  [$cPhp23, $vPhp23] = $post("$u4/sync.php?lock_import", $imp23Req);
+  [$cRust23, $vRust23] = $post("$ur/sync.php?lock_import", $imp23Req);
+  $ish23 = $vPhp23["import_ack"]["imported_state_hash"] ?? "";
+  $m3_3 = ["revision" => 3, "threshold" => 2, "servers" => [$s4, $sR], "authority" => $m3_2["authority"], "migration_chain" => array_merge($m3_2["migration_chain"], [["anchor_id" => $aid3, "genesis_manifest" => null, "proposal" => $p3_23, "imported_state_hash" => $ish23, "import_acks" => [$vPhp23["import_ack"], $vRust23["import_ack"]], "commit_sigs" => [$mkCs($synH1, $aid3, bin2hex($p3_23Dig), 3, $ish23, $now - 5), $mkCs($synH2, $aid3, bin2hex($p3_23Dig), 3, $ish23, $now - 5)]]]), "issued_at_ms" => $p3_23["proposed_at"] * 1000, "retain_until_quarter" => $q];
+  [$cFin23, ] = $post("$u4/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid3, "new_manifest" => $m3_3, "import_snapshots" => [$snap23_H1, $snap23_H2, $snap23_Byz], "import_quorum_certificates" => [$qcCarriedRev1, $qcCarolRev1]]));
+  $b4Hex23 = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aid3) . hex2bin($s4["lock_pub"]));
+  $b4Json23 = json_decode((string)@file_get_contents("$tmp/b23_doc4/humoco_sync_data/.locks_meta/buckets/{$b4Hex23}.json"), true) ?: [];
+
+  echo json_encode([
+    "b10b" => [$p23Code, $removedVetoCode, $activeVetoCode],
+    "b3" => [$cPhp23, $cRust23, $cFin23, $ish23 !== "" && $ish23 === ($vRust23["import_ack"]["imported_state_hash"] ?? ""), count($b4Json23["slots"] ?? []), count($b4Json23["conflicts"] ?? [])],
+  ]);
+' "$B23_PORT1" "$B23_S1_SK" "$B23_S1_PK" "$B23_PORT2" "$B23_S2_SK" "$B23_S2_PK" "$B23_PORT3" "$B23_S3_SK" "$B23_S3_PK" "$B23_PORT4" "$B23_S4_SK" "$B23_S4_PK" "$B23_RUST_PORT" "$B23_RS_SK" "$B23_RS_PK" "$TMP_DIR")"
+for b23_pid in "$B23_PID1" "$B23_PID2" "$B23_PID3" "$B23_PID4" "$B23_PID_RUST"; do
+  if kill -0 "$b23_pid" 2>/dev/null; then
+    kill "$b23_pid"
+  fi
+done
+assert_contains "$B23_OUT" '"b10b":[200,401,200]' "B10b PHP: removed 0-seat cosigner veto rejected (401), active cosigner veto accepted (200)"
+assert_contains "$B23_OUT" '"b3":[200,200,200,true,5,0]' "B3 PHP<->Rust: 2-of-3 FixedOrderStat & Stage 2b heal carried Rev-1 + branch conflicts despite 1 Byz server & ignore Byz DualQcLocked (5 slots, 0 conflicts)"
 
 echo ""
 echo "All PHP lock concurrency, rollback, quota & GC tests passed! (${PASS} assertions)"
