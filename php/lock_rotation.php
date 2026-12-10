@@ -412,6 +412,7 @@ function lock_bootstrap_anchor(array $cfg, array $keys, array $p, string $aHex, 
     if (!is_array($m)) lock_fail(404, 'Anchor bucket not initialized on this server');
     $comms = lock_verify_manifest_chain($m, hex2bin($aHex));
     if ($comms === null) lock_fail(400, 'Invalid current_manifest');
+    lock_check_manifest_not_future($m, $now);
     if (!in_array($keys['pkHex'], $comms[count($comms) - 1]['members'], true)) lock_fail(400, 'Server lock_pub is not a member of active manifest');
     $q = (int)$m['retain_until_quarter'];
     if (lock_is_retention_expired($q, $now)) lock_fail(410, 'retention_expired');
@@ -514,6 +515,7 @@ function lock_handle_freeze(string $method, array $cfg, array $keys, string $dat
                 if (!is_array($m)) lock_fail(404, 'Anchor bucket not initialized on this server');
                 $comms = lock_verify_manifest_chain($m, $a32);
                 if ($comms === null) lock_fail(400, 'Invalid current_manifest');
+                lock_check_manifest_not_future($m, $now);
                 if (!in_array($keys['pkHex'], $comms[count($comms) - 1]['members'], true)) lock_fail(400, 'Server lock_pub is not a member of active manifest');
                 if ((int)$m['retain_until_quarter'] > $cfg['max_retention_quarter']) lock_fail(422, 'Manifest retain_until_quarter exceeds server limit');
                 if (!lock_verify_sig(hex2bin($m['authority']['creator_mig_pub']), $sig, hash('sha256', 'HUMOCO_CREATOR_HB_V1' . $a32 . pack('P', $ts), true))) lock_fail(401, 'Invalid CreatorHeartbeat signature');
@@ -540,6 +542,7 @@ function lock_handle_freeze(string $method, array $cfg, array $keys, string $dat
                 if (!is_array($m)) lock_fail(404, 'Anchor bucket not initialized on this server');
                 $comms = lock_verify_manifest_chain($m, $a32);
                 if ($comms === null) lock_fail(400, 'Invalid current_manifest');
+                lock_check_manifest_not_future($m, $now);
                 if (!in_array($keys['pkHex'], $comms[count($comms) - 1]['members'], true)) lock_fail(400, 'Server lock_pub is not a member of active manifest');
                 if ((int)$m['retain_until_quarter'] > $cfg['max_retention_quarter']) lock_fail(422, 'Manifest retain_until_quarter exceeds server limit');
                 if ((int)$prop['from_rev'] !== (int)$m['revision']) lock_fail(409, 'Manifest revision mismatch');
@@ -1175,6 +1178,7 @@ function lock_handle_commit(array $cfg, array $keys, string $dataDir, int $now):
         $impQcs = $req['import_quorum_certificates'] ?? [];
         if (!is_array($impSnaps) || !array_is_list($impSnaps) || !is_array($impQcs) || !array_is_list($impQcs)) lock_fail(400, 'Invalid import_snapshots or import_quorum_certificates');
         $comms = lock_verify_manifest_chain($nm, $a32) ?? lock_fail(400, 'Invalid new_manifest chain');
+        lock_check_manifest_not_future($nm, $now);
         $inChain = false;
         foreach ($comms as $hc) { if (in_array($keys['pkHex'], $hc['members'], true)) { $inChain = true; break; } }
         if (!$inChain) lock_fail(400, 'Server lock_pub is not a member of manifest chain');
@@ -1198,7 +1202,9 @@ function lock_handle_commit(array $cfg, array $keys, string $dataDir, int $now):
                     if ($existingB !== null) return $existingB['freeze_state'];
                 }
                 $r = $existingR;
-                $r['last_creator_activity_secs'] = max((int)($r['last_creator_activity_secs'] ?? 0), $incomingAct);
+                if (($latest['proposal']['initiator']['kind'] ?? '') === 'creator') {
+                    $r['last_creator_activity_secs'] = max((int)($r['last_creator_activity_secs'] ?? 0), $incomingAct);
+                }
             } else {
                 $r = ['active_manifest' => $nm, 'last_creator_activity_secs' => $incomingAct, 'voted_proposals_by_rev' => [], 'vetoed_proposal_hashes' => []];
             }

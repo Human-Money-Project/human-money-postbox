@@ -9,7 +9,21 @@ const LOCK_ENTRY_WIRE_LEN = 701;
 const LOCK_ENTRY_ID_LEN = 693;
 const LOCK_MAX_CHAIN_LEN = 64;
 const LOCK_MAX_POW_BITS = 16;
+const LOCK_MAX_MANIFEST_FUTURE_SKEW_SECS = 7200;
 const LOCK_SHA3_ABC_KAT = '3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532';
+
+function lock_check_manifest_not_future(array $m, int $now): void {
+    $maxMs = ($now + LOCK_MAX_MANIFEST_FUTURE_SKEW_SECS) * 1000;
+    if (((int)($m['issued_at_ms'] ?? 0)) > $maxMs) {
+        lock_fail(400, 'Manifest issued_at_ms too far in future');
+    }
+    if (((int)($m['revision'] ?? 1)) > 1) {
+        $gen = $m['migration_chain'][0]['genesis_manifest'] ?? null;
+        if (!is_array($gen) || ((int)($gen['issued_at_ms'] ?? 0)) > $maxMs) {
+            lock_fail(400, 'Manifest genesis issued_at_ms too far in future');
+        }
+    }
+}
 
 final class LockAbort extends \RuntimeException {
     public function __construct(public readonly int $status, string $msg, public readonly array $extra = []) { parent::__construct($msg); }
@@ -701,7 +715,7 @@ function lock_handle_ticket(array $cfg, array $keys, string $configFile, string 
     lock_ok(200, ['ticket' => ['anchor_id' => $req['anchor_id'], 'retain_until_quarter' => $q, 'issued_at' => $now, 'lock_pub' => $keys['pkHex'], 'bound_root_slot' => $brsHex, 'sig' => bin2hex(lock_sign($keys['sk64'], $dig))]]);
 }
 
-function lock_admit_bucket_manifest_and_ticket(array $cfg, array $keys, array $req, string $a32, string $aHex, ?int $expectedQuarter, bool $allowMigrated = false): array {
+function lock_admit_bucket_manifest_and_ticket(array $cfg, array $keys, array $req, string $a32, string $aHex, ?int $expectedQuarter, int $now, bool $allowMigrated = false): array {
     $m = $req['manifest'] ?? null; $t = $req['genesis_ticket'] ?? null;
     if (!is_array($m) || !is_array($t)) lock_fail(400, 'Missing AnchorManifest or GenesisTicket for bucket admission');
     if ($allowMigrated) {
@@ -714,6 +728,7 @@ function lock_admit_bucket_manifest_and_ticket(array $cfg, array $keys, array $r
         $comm = lock_validate_committee($m['servers'], (int)$m['threshold']);
     }
     if ($comm === null || !in_array($keys['pkHex'], $comm['members'], true)) lock_fail(400, 'This server lock_pub is not in manifest committee');
+    lock_check_manifest_not_future($m, $now);
     $q = (int)$m['retain_until_quarter'];
     if ($expectedQuarter !== null && $q !== $expectedQuarter) lock_fail(401, 'Invalid or mismatched GenesisTicket');
     $tSig = lock_hex_bytes($t['sig'] ?? null, 64); $tIss = $t['issued_at'] ?? null;
@@ -787,7 +802,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
             }
             if ($changed) lock_write_json($bFile, $b);
             if (empty($b['ticket_admitted'])) {
-                [$m, , $tBrsHex] = lock_admit_bucket_manifest_and_ticket($cfg, $keys, $req, $a32, $aHex, (int)$b['retain_until_quarter'], true);
+                [$m, , $tBrsHex] = lock_admit_bucket_manifest_and_ticket($cfg, $keys, $req, $a32, $aHex, (int)$b['retain_until_quarter'], $now, true);
                 $rExist = lock_read_json($rFile);
                 if ($rExist !== null && isset($rExist['active_manifest'])) {
                     require_once __DIR__ . '/lock_rotation.php';
@@ -803,7 +818,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                 $newManifest = $m;
             }
         } else {
-            [$m, $q, $tBrsHex] = lock_admit_bucket_manifest_and_ticket($cfg, $keys, $req, $a32, $aHex, null);
+            [$m, $q, $tBrsHex] = lock_admit_bucket_manifest_and_ticket($cfg, $keys, $req, $a32, $aHex, null, $now);
             if (lock_is_retention_expired($q, $now)) return ['code' => 410, 'body' => ['error' => 'retention_expired']];
             if ($q > $cfg['max_retention_quarter']) lock_fail(422, 'Manifest retain_until_quarter exceeds server limit');
             if (lock_bucket_count($p) >= $cfg['max_buckets']) lock_fail(507, 'Lock bucket budget exhausted');

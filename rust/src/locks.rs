@@ -36,6 +36,33 @@ const LOCK_SELFTEST_PROBE_META: &str = "lock_selftest_probe";
 const TICKET_POW_WINDOW_SECS: u64 = 300;
 const TICKET_POW_REPLAY_TTL_SECS: u64 = 600;
 const MAX_LOCK_BATCH_ENTRIES: usize = 64;
+const MAX_MANIFEST_FUTURE_SKEW_SECS: u64 = 7200;
+
+pub(crate) fn check_manifest_not_future(
+    manifest: &AnchorManifest,
+    now_secs: u64,
+) -> Result<(), DbError> {
+    let max_ms = now_secs
+        .saturating_add(MAX_MANIFEST_FUTURE_SKEW_SECS)
+        .saturating_mul(1_000);
+    if manifest.issued_at_ms > max_ms {
+        return Err(DbError::http(400, "Manifest issued_at_ms too far in future"));
+    }
+    if manifest.revision > 1 {
+        let genesis = manifest
+            .migration_chain
+            .first()
+            .and_then(|c| c.genesis_manifest.as_deref())
+            .ok_or_else(|| DbError::http(400, "Multi-revision manifest missing genesis_manifest"))?;
+        if genesis.issued_at_ms > max_ms {
+            return Err(DbError::http(
+                400,
+                "Manifest genesis issued_at_ms too far in future",
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// FIPS 202 `SHA3-256(b"abc")` KAT digest used by `?lock_selftest`.
 const SHA3_256_ABC_KAT_HEX: &str =
@@ -1267,6 +1294,7 @@ impl SyncDb {
                             let verified = manifest
                                 .verify_anchor_id(&req.anchor_id)
                                 .map_err(|e| DbError::http(400, e))?;
+                            check_manifest_not_future(manifest, now_secs)?;
                             if let Some(rot_g) = rotations_tbl.get(anchor_hex.as_str())? {
                                 let rot: AnchorRotationRecord =
                                     serde_json::from_slice(rot_g.value())?;
@@ -1352,6 +1380,7 @@ impl SyncDb {
                 if aid != req.anchor_id {
                     return Err(DbError::http(400, "Manifest rev1_anchor_id mismatch"));
                 }
+                check_manifest_not_future(manifest, now_secs)?;
                 let committee = manifest.committee().map_err(|e| DbError::http(400, e))?;
                 if !committee.contains(&lock_pub) {
                     return Err(DbError::http(

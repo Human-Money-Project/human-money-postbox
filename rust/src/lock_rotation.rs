@@ -18,9 +18,10 @@ use crate::db::{
     LOCK_OUTPUT_CLAIMS, LOCK_QUARTER_INDEX, LOCK_ROTATIONS, SERVER_META,
 };
 use crate::locks::{
-    bucket_entry_prefix, bucket_slot_key, file_index_key, is_quarter_retention_expired,
-    load_lock_signing_key_read, output_claim_key, quarter_index_key, read_used_inodes,
-    remove_keys_with_prefix, BucketFreezeState, LockBucketRecord, LOCK_USED_INODES_META,
+    bucket_entry_prefix, bucket_slot_key, check_manifest_not_future, file_index_key,
+    is_quarter_retention_expired, load_lock_signing_key_read, output_claim_key, quarter_index_key,
+    read_used_inodes, remove_keys_with_prefix, BucketFreezeState, LockBucketRecord,
+    LOCK_USED_INODES_META,
 };
 
 pub(crate) fn effective_proposal_timelock_secs(
@@ -420,6 +421,7 @@ fn bootstrap_bucket_and_rotation_if_supplied(
     manifest
         .verify_anchor_id(&anchor_id)
         .map_err(|e| DbError::http(400, format!("Invalid current_manifest: {e}")))?;
+    check_manifest_not_future(manifest, now_secs)?;
     let committee = manifest.committee().map_err(|e| DbError::http(400, e))?;
     if !committee.contains(&lock_pub) {
         return Err(DbError::http(
@@ -1563,6 +1565,7 @@ impl SyncDb {
                         "Finalize requires migrated manifest revision >= 2",
                     ));
                 }
+                check_manifest_not_future(&new_manifest, now_secs)?;
                 if is_quarter_retention_expired(new_manifest.retain_until_quarter, now_secs) {
                     return Err(DbError::http(410, "retention_expired"));
                 }
@@ -1632,9 +1635,11 @@ impl SyncDb {
                                     ));
                                 }
                             }
-                            existing.last_creator_activity_secs = existing
-                                .last_creator_activity_secs
-                                .max(incoming_creator_activity);
+                            if matches!(latest_cert.proposal.initiator, ProposalInitiator::Creator) {
+                                existing.last_creator_activity_secs = existing
+                                    .last_creator_activity_secs
+                                    .max(incoming_creator_activity);
+                            }
                             existing
                         }
                         None => AnchorRotationRecord::new(

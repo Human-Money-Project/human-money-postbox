@@ -5495,7 +5495,8 @@ async fn test_s09_f3_cold_self_frozen_pre_freeze_no_leak_and_schema_400_parity()
         serde_json::from_value(cold2_ok["receipts"][0].clone()).unwrap();
     let past_q = humoco_proto::encode_quarter(2025, 1).unwrap();
     let t_past_active = 1_740_000_000u64;
-    let past_man = build_single_server_manifest(&admin_sk, cold2_pub, creator_mig_pub, past_q);
+    let mut past_man = build_single_server_manifest(&admin_sk, cold2_pub, creator_mig_pub, past_q);
+    past_man.issued_at_ms = t_past_active * 1_000;
     let past_aid = past_man.rev1_anchor_id().unwrap();
     let past_bkt = humoco_proto::derive_bucket(&past_aid, &cold2_pub);
     let past_tkt = issue_pow_ticket_db(&cold2, past_aid, past_q, t_past_active);
@@ -6570,6 +6571,7 @@ async fn seed_and_import_non_qc_branch(
     assert_eq!(fc, 200);
     imported_slots
 }
+
 
 #[tokio::test]
 async fn test_7a_import_preserves_competing_non_qc_child_slots_and_allows_retry_and_conflict_on_both(
@@ -7929,4 +7931,311 @@ async fn seed_and_import_non_qc_branch_snaps(
         .unwrap();
     assert_eq!(fc, 200);
     imported_slots
+}
+
+#[tokio::test]
+async fn test_w4_06_rejects_future_manifest_issued_at_on_admission_and_cold_propose() {
+    let (a1_sk, _, s1) = start_lock_test_server(true, Some(0)).await;
+    let creator_mig_sk = SigningKey::from_bytes(&[191u8; 32]);
+    let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
+    let g_sk = SigningKey::from_bytes(&[192u8; 32]);
+    let r1_hash = humoco_proto::hash_pubkey_sha3(&[193u8; 32]);
+    let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
+    let now = unix_now();
+    let e_s1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
+    let s1_pub = e_s1.lock_pub;
+
+    let future_man = build_multi_server_manifest(
+        vec![e_s1.clone()],
+        Vec::new(),
+        1,
+        creator_mig_pub,
+        Vec::new(),
+        now.saturating_add(7_201).saturating_mul(1_000),
+        quarter,
+    );
+    let future_aid = future_man.rev1_anchor_id().unwrap();
+    let future_bkt = humoco_proto::derive_bucket(&future_aid, &s1_pub);
+    let future_tkt = issue_pow_ticket_db(&s1, future_aid, quarter, now);
+    let future_e0 = sign_lock_entry_helper(
+        future_aid,
+        [0xE1; 32],
+        [0u8; 32],
+        0,
+        0,
+        [0xE2; 32],
+        &g_sk,
+        r1_hash,
+        None,
+        Some(&creator_mig_sk),
+        8,
+    );
+
+    let err_batch = s1
+        .state
+        .db
+        .process_lock_batch(
+            &s1.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: future_aid,
+                bucket: future_bkt,
+                recipient_nonce: [0xE3; 32],
+                entries: vec![future_e0.to_wire_hex().unwrap()],
+                manifest: Some(future_man.clone()),
+                genesis_ticket: Some(future_tkt),
+                known_head_receipt: None,
+                quorum_certificates: Vec::new(),
+            },
+            now,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_batch,
+        humoco_sync_server::db::DbError::Http { status: 400, .. }
+    ));
+    assert!(err_batch.to_string().contains("too far in future"));
+
+    let prop_cold = build_signed_proposal(
+        future_aid,
+        1,
+        2,
+        vec![e_s1.clone()],
+        Vec::new(),
+        quarter,
+        now,
+        humoco_proto::ProposalInitiator::Creator,
+        Some(&creator_mig_sk),
+        Vec::new(),
+    );
+    let err_cold = s1
+        .state
+        .db
+        .process_lock_freeze(
+            &s1.state.config,
+            humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+                proposal: prop_cold,
+                current_manifest: Some(future_man),
+            },
+            now,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_cold,
+        humoco_sync_server::db::DbError::Http { status: 400, .. }
+    ));
+    assert!(err_cold.to_string().contains("too far in future"));
+
+    // Positive control: within +7200s boundary succeeds
+    let ok_man = build_multi_server_manifest(
+        vec![e_s1],
+        Vec::new(),
+        1,
+        creator_mig_pub,
+        Vec::new(),
+        now.saturating_add(7_200).saturating_mul(1_000),
+        quarter,
+    );
+    let ok_aid = ok_man.rev1_anchor_id().unwrap();
+    let ok_bkt = humoco_proto::derive_bucket(&ok_aid, &s1_pub);
+    let ok_tkt = issue_pow_ticket_db(&s1, ok_aid, quarter, now);
+    let ok_e0 = sign_lock_entry_helper(
+        ok_aid,
+        [0xE4; 32],
+        [0u8; 32],
+        0,
+        0,
+        [0xE5; 32],
+        &g_sk,
+        r1_hash,
+        None,
+        Some(&creator_mig_sk),
+        8,
+    );
+    let (ok_code, _) = s1
+        .state
+        .db
+        .process_lock_batch(
+            &s1.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: ok_aid,
+                bucket: ok_bkt,
+                recipient_nonce: [0xE6; 32],
+                entries: vec![ok_e0.to_wire_hex().unwrap()],
+                manifest: Some(ok_man),
+                genesis_ticket: Some(ok_tkt),
+                known_head_receipt: None,
+                quorum_certificates: Vec::new(),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(ok_code, 200);
+}
+
+#[tokio::test]
+async fn test_w4_06_cosigner_takeover_finalize_does_not_bump_existing_creator_activity() {
+    let (a1_sk, _, s1) = start_lock_test_server(true, Some(0)).await;
+    let (a2_sk, _, s2) = start_lock_test_server(true, Some(0)).await;
+    let (a3_sk, _, s3) = start_lock_test_server(true, Some(0)).await;
+    let creator_mig_sk = SigningKey::from_bytes(&[194u8; 32]);
+    let cosigner_sk = SigningKey::from_bytes(&[195u8; 32]);
+    let g_sk = SigningKey::from_bytes(&[196u8; 32]);
+    let r1_hash = humoco_proto::hash_pubkey_sha3(&[197u8; 32]);
+    let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
+    let t_init = unix_now().saturating_sub(32 * 86_400);
+
+    let e_s1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
+    let e_s2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Cosigner(0));
+    let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Cosigner(0));
+    // Slightly ahead within allowed +7200s window at t_init so existing activity is clamped to t_init
+    let rev1 = build_multi_server_manifest(
+        vec![e_s1.clone(), e_s2.clone()],
+        Vec::new(),
+        2,
+        creator_mig_sk.verifying_key().to_bytes(),
+        vec![cosigner_sk.verifying_key().to_bytes()],
+        t_init.saturating_add(3_600).saturating_mul(1_000),
+        quarter,
+    );
+    let aid = rev1.rev1_anchor_id().unwrap();
+    let slot_root = humoco_proto::derive_slot(&aid, &[0xF1; 32]);
+    let e0 = sign_lock_entry_helper(
+        aid,
+        [0xF1; 32],
+        [0u8; 32],
+        0,
+        0,
+        [0xF2; 32],
+        &g_sk,
+        r1_hash,
+        None,
+        Some(&creator_mig_sk),
+        8,
+    );
+    for (srv, entry) in [(&s1, &e_s1), (&s2, &e_s2)] {
+        let tkt = issue_bound_ticket_for_test(srv, aid, quarter, t_init, Some(slot_root));
+        srv.state
+            .db
+            .process_lock_batch(
+                &srv.state.config,
+                humoco_sync_server::locks::LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: humoco_proto::derive_bucket(&aid, &entry.lock_pub),
+                    recipient_nonce: [0xF3; 32],
+                    entries: vec![e0.to_wire_hex().unwrap()],
+                    manifest: Some(rev1.clone()),
+                    genesis_ticket: Some(tkt),
+                    known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
+                },
+                t_init,
+            )
+            .unwrap();
+    }
+
+    let t_takeover = t_init + 30 * 86_400 + 10;
+    let mut prop = humoco_proto::MigrationProposal {
+        anchor_id: aid,
+        from_rev: 1,
+        to_rev: 2,
+        new_threshold: 2,
+        new_servers: vec![e_s2.clone(), e_s3.clone()],
+        retain_until_quarter: quarter,
+        proposed_at: t_takeover,
+        initiator: humoco_proto::ProposalInitiator::Cosigner { cosigner_index: 0 },
+        proposer_sig: [0u8; 64],
+        cosigner_cosigs: Vec::new(),
+    };
+    prop.proposer_sig = cosigner_sk.sign(&prop.core_digest().unwrap()).to_bytes();
+    let mut snaps = Vec::new();
+    for srv in [&s1, &s2] {
+        let (_, fv) = srv
+            .state
+            .db
+            .process_lock_freeze(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+                    proposal: prop.clone(),
+                    current_manifest: None,
+                },
+                t_takeover,
+            )
+            .unwrap();
+        snaps.push(serde_json::from_value(fv["snapshot_export"].clone()).unwrap());
+    }
+    let t_mat = t_takeover + 259_201;
+    let mut acks = Vec::new();
+    let mut ish = [0u8; 32];
+    for srv in [&s2, &s3] {
+        let (_, iv) = srv
+            .state
+            .db
+            .process_lock_import(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockImportRequest {
+                    anchor_id: aid,
+                    active_manifest: rev1.clone(),
+                    proposal: prop.clone(),
+                    snapshots: snaps.clone(),
+                    quorum_certificates: Vec::new(),
+                },
+                t_mat,
+            )
+            .unwrap();
+        let ack: humoco_proto::ImportAck = serde_json::from_value(iv["import_ack"].clone()).unwrap();
+        ish = ack.imported_state_hash;
+        acks.push(ack);
+    }
+    let mut csigs = Vec::new();
+    for srv in [&s1, &s2] {
+        let (_, cv) = srv
+            .state
+            .db
+            .process_lock_commit(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockCommitRequest::SignCommit {
+                    anchor_id: aid,
+                    proposal: prop.clone(),
+                    imported_state_hash: ish,
+                    import_acks: acks.clone(),
+                },
+                t_mat,
+            )
+            .unwrap();
+        csigs.push(serde_json::from_value(cv["committee_signature"].clone()).unwrap());
+    }
+    let cert = humoco_proto::MigrationCert {
+        anchor_id: aid,
+        genesis_manifest: Some(Box::new(rev1.clone())),
+        proposal: prop,
+        imported_state_hash: ish,
+        import_acks: acks,
+        commit_sigs: csigs,
+    };
+    let (rev2, _) = cert.verify_step(&aid, &rev1).unwrap();
+    let (fc, _) = s2
+        .state
+        .db
+        .process_lock_commit(
+            &s2.state.config,
+            humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
+                anchor_id: aid,
+                new_manifest: rev2,
+                import_snapshots: snaps,
+                import_quorum_certificates: Vec::new(),
+            },
+            t_mat,
+        )
+        .unwrap();
+    assert_eq!(fc, 200);
+    let st = s2
+        .state
+        .db
+        .get_lock_freeze_status(&s2.state.config, aid, t_mat)
+        .unwrap();
+    assert_eq!(
+        st["last_creator_activity_secs"].as_u64(),
+        Some(t_init),
+        "#6: Cosigner takeover Finalize on existing bucket must not advance last_creator_activity_secs"
+    );
 }
