@@ -1499,6 +1499,7 @@ impl SyncDb {
         } else if let Some(ref m) = req.manifest {
             m.verify_anchor_id(&bucket.anchor_id)
                 .map_err(|e| DbError::http(400, e))?;
+            check_manifest_not_future(m, now_secs)?;
             let comm = m.committee().map_err(|e| DbError::http(400, e))?;
             (m.revision, Some(comm), Some(m.clone()))
         } else {
