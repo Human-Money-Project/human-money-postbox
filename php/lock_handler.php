@@ -13,9 +13,15 @@ const LOCK_MAX_MANIFEST_FUTURE_SKEW_SECS = 7200;
 const LOCK_SHA3_ABC_KAT = '3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532';
 
 function lock_check_manifest_not_future(array $m, int $now): void {
-    $maxMs = ($now + LOCK_MAX_MANIFEST_FUTURE_SKEW_SECS) * 1000;
+    $maxSecs = $now + LOCK_MAX_MANIFEST_FUTURE_SKEW_SECS;
+    $maxMs = $maxSecs * 1000;
     if (((int)($m['issued_at_ms'] ?? 0)) > $maxMs) {
         lock_fail(400, 'Manifest issued_at_ms too far in future');
+    }
+    foreach (($m['migration_chain'] ?? []) as $cert) {
+        if (((int)($cert['proposal']['proposed_at'] ?? 0)) > $maxSecs) {
+            lock_fail(400, 'Manifest migration_chain proposed_at too far in future');
+        }
     }
     if (((int)($m['revision'] ?? 1)) > 1) {
         $gen = $m['migration_chain'][0]['genesis_manifest'] ?? null;

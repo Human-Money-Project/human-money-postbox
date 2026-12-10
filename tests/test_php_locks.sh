@@ -4104,7 +4104,7 @@ B23_OUT="$(php -r '
     "missing_parent_422" => [$sendLock($u4, $bDpPhp, $tDpPhp, [$eDpMissingPar["hex"]], $mDp), $sendLock($ur, $bDpRust, $tDpRust, [$eDpMissingPar["hex"]], $mDp), 422, ["error" => "missing_parent"]],
     "wrong_bucket" => [$sendLock($u4, str_repeat("00", 32), $tDpPhp, [$eDpRoot["hex"]], $mDp), $sendLock($ur, str_repeat("00", 32), $tDpRust, [$eDpRoot["hex"]], $mDp), 400, []],
     "bad_quarter_unadmitted" => [$post("$u4/sync.php?lock", json_encode(["anchor_id" => $aidDpBad, "bucket" => $bDpBadPhp, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$eDpRoot["hex"]], "manifest" => $mDpBadQ, "genesis_ticket" => $tDpBadPhp, "known_head_receipt" => null])), $post("$ur/sync.php?lock", json_encode(["anchor_id" => $aidDpBad, "bucket" => $bDpBadRust, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$eDpRoot["hex"]], "manifest" => $mDpBadQ, "genesis_ticket" => $tDpBadRust, "known_head_receipt" => null])), 400, ["rust_substr" => "quarter"]],
-    "future_manifest_400" => [$post("$u4/sync.php?lock", json_encode(["anchor_id" => $aidDpFut, "bucket" => $bDpFutPhp, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$eDpFutRoot["hex"]], "manifest" => $mDpFut, "genesis_ticket" => $tDpFutPhp, "known_head_receipt" => null])), $post("$ur/sync.php?lock", json_encode(["anchor_id" => $aidDpFut, "bucket" => $bDpFutRust, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$eDpFutRoot["hex"]], "manifest" => $mDpFut, "genesis_ticket" => $tDpFutRust, "known_head_receipt" => null])), 400, ["rust_substr" => "future"]],
+    "future_manifest_400" => [$post("$u4/sync.php?lock", json_encode(["anchor_id" => $aidDpFut, "bucket" => $bDpFutPhp, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$eDpFutRoot["hex"]], "manifest" => $mDpFut, "genesis_ticket" => $tDpFutPhp, "known_head_receipt" => null])), $post("$ur/sync.php?lock", json_encode(["anchor_id" => $aidDpFut, "bucket" => $bDpFutRust, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$eDpFutRoot["hex"]], "manifest" => $mDpFut, "genesis_ticket" => $tDpFutRust, "known_head_receipt" => null])), 400, ["err_substr" => "future"]],
     "prop_bad_sig" => [$post("$u4/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpBad])), $post("$ur/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpBad])), 400, []],
     "prop_stale_rev" => [$post("$u4/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpSameRev])), $post("$ur/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpSameRev])), 400, []],
     "prop_valid" => [$post("$u4/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpGood])), $post("$ur/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpGood])), 200, ["status" => "proposed"]],
@@ -4122,6 +4122,11 @@ B23_OUT="$(php -r '
     }
     if (isset($expMeta["rust_substr"])) {
       $errOk = $errOk && (stripos((string)$eR, $expMeta["rust_substr"]) !== false);
+    }
+    if (isset($expMeta["err_substr"])) {
+      $errOk = $errOk
+        && (stripos((string)$eP, $expMeta["err_substr"]) !== false)
+        && (stripos((string)$eR, $expMeta["err_substr"]) !== false);
     }
     if ($cP !== $expCode || $cR !== $expCode || !$errOk) {
       $diffMismatches[$name] = ["php" => [$cP, $eP, $bP["status"] ?? null], "rust" => [$cR, $eR, $bR["status"] ?? null], "expected" => $expCode];

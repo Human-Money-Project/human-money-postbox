@@ -42,18 +42,30 @@ pub(crate) fn check_manifest_not_future(
     manifest: &AnchorManifest,
     now_secs: u64,
 ) -> Result<(), DbError> {
-    let max_ms = now_secs
-        .saturating_add(MAX_MANIFEST_FUTURE_SKEW_SECS)
-        .saturating_mul(1_000);
+    let max_secs = now_secs.saturating_add(MAX_MANIFEST_FUTURE_SKEW_SECS);
+    let max_ms = max_secs.saturating_mul(1_000);
     if manifest.issued_at_ms > max_ms {
-        return Err(DbError::http(400, "Manifest issued_at_ms too far in future"));
+        return Err(DbError::http(
+            400,
+            "Manifest issued_at_ms too far in future",
+        ));
+    }
+    for cert in &manifest.migration_chain {
+        if cert.proposal.proposed_at > max_secs {
+            return Err(DbError::http(
+                400,
+                "Manifest migration_chain proposed_at too far in future",
+            ));
+        }
     }
     if manifest.revision > 1 {
         let genesis = manifest
             .migration_chain
             .first()
             .and_then(|c| c.genesis_manifest.as_deref())
-            .ok_or_else(|| DbError::http(400, "Multi-revision manifest missing genesis_manifest"))?;
+            .ok_or_else(|| {
+                DbError::http(400, "Multi-revision manifest missing genesis_manifest")
+            })?;
         if genesis.issued_at_ms > max_ms {
             return Err(DbError::http(
                 400,

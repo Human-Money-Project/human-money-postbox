@@ -1043,6 +1043,7 @@ impl SyncDb {
         req.active_manifest
             .verify_anchor_id(&req.anchor_id)
             .map_err(|e| DbError::http(400, format!("Invalid active_manifest chain: {e}")))?;
+        crate::locks::check_manifest_not_future(&req.active_manifest, now_secs)?;
         let new_committee = req
             .proposal
             .new_committee()
@@ -1635,10 +1636,13 @@ impl SyncDb {
                                     ));
                                 }
                             }
-                            if matches!(latest_cert.proposal.initiator, ProposalInitiator::Creator) {
-                                existing.last_creator_activity_secs = existing
-                                    .last_creator_activity_secs
-                                    .max(incoming_creator_activity);
+                            let prev_len = existing.active_manifest.migration_chain.len();
+                            for cert in new_manifest.migration_chain.iter().skip(prev_len) {
+                                if matches!(cert.proposal.initiator, ProposalInitiator::Creator) {
+                                    existing.last_creator_activity_secs = existing
+                                        .last_creator_activity_secs
+                                        .max(cert.proposal.proposed_at.min(now_secs));
+                                }
                             }
                             existing
                         }

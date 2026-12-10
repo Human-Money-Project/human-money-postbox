@@ -1087,6 +1087,7 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
     $qcs = is_array($req) ? ($req['quorum_certificates'] ?? null) : null;
     if ($a32 === null || !is_array($m) || !is_array($prop) || !is_array($snaps) || !is_array($qcs) || !array_is_list($snaps) || !array_is_list($qcs)) lock_fail(400, 'Invalid lock_import JSON');
     lock_verify_manifest_chain($m, $a32) ?? lock_fail(400, 'Invalid active_manifest chain');
+    lock_check_manifest_not_future($m, $now);
     if (!lock_verify_proposal($prop, $a32, $m)) lock_fail(400, 'Invalid MigrationProposal');
     $newC = lock_validate_committee($prop['new_servers'], (int)$prop['new_threshold']);
     if ($newC === null || !in_array($keys['pkHex'], $newC['members'], true)) lock_fail(400, 'Target server lock_pub is not in proposal.new_servers');
@@ -1202,8 +1203,14 @@ function lock_handle_commit(array $cfg, array $keys, string $dataDir, int $now):
                     if ($existingB !== null) return $existingB['freeze_state'];
                 }
                 $r = $existingR;
-                if (($latest['proposal']['initiator']['kind'] ?? '') === 'creator') {
-                    $r['last_creator_activity_secs'] = max((int)($r['last_creator_activity_secs'] ?? 0), $incomingAct);
+                $prevLen = count($existingR['active_manifest']['migration_chain'] ?? []);
+                foreach (array_slice($nm['migration_chain'] ?? [], $prevLen) as $cert) {
+                    if (($cert['proposal']['initiator']['kind'] ?? '') === 'creator') {
+                        $r['last_creator_activity_secs'] = max(
+                            (int)($r['last_creator_activity_secs'] ?? 0),
+                            min($now, (int)($cert['proposal']['proposed_at'] ?? 0))
+                        );
+                    }
                 }
             } else {
                 $r = ['active_manifest' => $nm, 'last_creator_activity_secs' => $incomingAct, 'voted_proposals_by_rev' => [], 'vetoed_proposal_hashes' => []];
