@@ -4085,32 +4085,39 @@ B23_OUT="$(php -r '
   $pDpBad["proposer_sig"] = str_repeat("00", 64);
   [$pDpSameRev, ] = $mkProp($aidDp, 1, 1, 2, [$s4, $sR], $q, $now - 10, ["kind" => "creator"], $cSk, [[0, $g0Sk]]);
   [$pDpGood, ] = $mkProp($aidDp, 1, 2, 2, [$s4, $sR], $q, $now - 10, ["kind" => "creator"], $cSk, [[0, $g0Sk]]);
-  $mDpBadQ = $mDp; $mDpBadQ["retain_until_quarter"] = 0;
-
-  $aidDpBad = str_repeat("fe", 32);
+  [$aidDpBad, $mDpBadQ] = $mkMan([$s4, $sR], 2, [$g0Hex], ($now - 60) * 1000, 0, $cHex);
   $bDpBadPhp = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidDpBad) . hex2bin($s4["lock_pub"]));
   $bDpBadRust = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidDpBad) . hex2bin($sR["lock_pub"]));
   $tDpBadPhp = $issueT($u4, $sk4, $pk4, $aidDpBad, $q, bin2hex($eDpRoot["slot"]));
   $tDpBadRust = $issueT($ur, $skr, $pkr, $aidDpBad, $q, bin2hex($eDpRoot["slot"]));
 
   $diffCases = [
-    "ok_genesis" => [$sendLock($u4, $bDpPhp, $tDpPhp, [$eDpRoot["hex"]], $mDp), $sendLock($ur, $bDpRust, $tDpRust, [$eDpRoot["hex"]], $mDp), 200],
-    "idempotent_replay" => [$sendLock($u4, $bDpPhp, $tDpPhp, [$eDpRoot["hex"]], $mDp), $sendLock($ur, $bDpRust, $tDpRust, [$eDpRoot["hex"]], $mDp), 200],
-    "b1_tampered_payload" => [$sendLock($u4, $bDpPhp, $tDpPhp, [$tamperedHex], $mDp), $sendLock($ur, $bDpRust, $tDpRust, [$tamperedHex], $mDp), 422],
-    "missing_parent_422" => [$sendLock($u4, $bDpPhp, $tDpPhp, [$eDpMissingPar["hex"]], $mDp), $sendLock($ur, $bDpRust, $tDpRust, [$eDpMissingPar["hex"]], $mDp), 422],
-    "wrong_bucket" => [$sendLock($u4, str_repeat("00", 32), $tDpPhp, [$eDpRoot["hex"]], $mDp), $sendLock($ur, str_repeat("00", 32), $tDpRust, [$eDpRoot["hex"]], $mDp), 400],
-    "bad_quarter_unadmitted" => [$post("$u4/sync.php?lock", json_encode(["anchor_id" => $aidDpBad, "bucket" => $bDpBadPhp, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$eDpRoot["hex"]], "manifest" => $mDpBadQ, "genesis_ticket" => $tDpBadPhp, "known_head_receipt" => null])), $post("$ur/sync.php?lock", json_encode(["anchor_id" => $aidDpBad, "bucket" => $bDpBadRust, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$eDpRoot["hex"]], "manifest" => $mDpBadQ, "genesis_ticket" => $tDpBadRust, "known_head_receipt" => null])), 400],
-    "prop_bad_sig" => [$post("$u4/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpBad])), $post("$ur/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpBad])), 400],
-    "prop_stale_rev" => [$post("$u4/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpSameRev])), $post("$ur/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpSameRev])), 400],
-    "prop_valid" => [$post("$u4/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpGood])), $post("$ur/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpGood])), 200],
-    "veto_malformed_hex" => [$post("$u4/sync.php?lock_freeze", json_encode(["action" => "veto", "veto" => ["anchor_id" => $aidDp, "from_rev" => 1, "proposal_hash" => "not-hex", "vetoer_pub" => $g0Hex, "vetoed_at" => $now, "sig" => str_repeat("00", 64)]])), $post("$ur/sync.php?lock_freeze", json_encode(["action" => "veto", "veto" => ["anchor_id" => $aidDp, "from_rev" => 1, "proposal_hash" => "not-hex", "vetoer_pub" => $g0Hex, "vetoed_at" => $now, "sig" => str_repeat("00", 64)]])), 400],
+    "ok_genesis" => [$sendLock($u4, $bDpPhp, $tDpPhp, [$eDpRoot["hex"]], $mDp), $sendLock($ur, $bDpRust, $tDpRust, [$eDpRoot["hex"]], $mDp), 200, ["status" => "ok"]],
+    "idempotent_replay" => [$sendLock($u4, $bDpPhp, $tDpPhp, [$eDpRoot["hex"]], $mDp), $sendLock($ur, $bDpRust, $tDpRust, [$eDpRoot["hex"]], $mDp), 200, ["status" => "ok"]],
+    "b1_tampered_payload" => [$sendLock($u4, $bDpPhp, $tDpPhp, [$tamperedHex], $mDp), $sendLock($ur, $bDpRust, $tDpRust, [$tamperedHex], $mDp), 422, []],
+    "missing_parent_422" => [$sendLock($u4, $bDpPhp, $tDpPhp, [$eDpMissingPar["hex"]], $mDp), $sendLock($ur, $bDpRust, $tDpRust, [$eDpMissingPar["hex"]], $mDp), 422, ["error" => "missing_parent"]],
+    "wrong_bucket" => [$sendLock($u4, str_repeat("00", 32), $tDpPhp, [$eDpRoot["hex"]], $mDp), $sendLock($ur, str_repeat("00", 32), $tDpRust, [$eDpRoot["hex"]], $mDp), 400, []],
+    "bad_quarter_unadmitted" => [$post("$u4/sync.php?lock", json_encode(["anchor_id" => $aidDpBad, "bucket" => $bDpBadPhp, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$eDpRoot["hex"]], "manifest" => $mDpBadQ, "genesis_ticket" => $tDpBadPhp, "known_head_receipt" => null])), $post("$ur/sync.php?lock", json_encode(["anchor_id" => $aidDpBad, "bucket" => $bDpBadRust, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$eDpRoot["hex"]], "manifest" => $mDpBadQ, "genesis_ticket" => $tDpBadRust, "known_head_receipt" => null])), 400, ["rust_substr" => "quarter"]],
+    "prop_bad_sig" => [$post("$u4/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpBad])), $post("$ur/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpBad])), 400, []],
+    "prop_stale_rev" => [$post("$u4/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpSameRev])), $post("$ur/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpSameRev])), 400, []],
+    "prop_valid" => [$post("$u4/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpGood])), $post("$ur/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pDpGood])), 200, ["status" => "proposed"]],
+    "veto_malformed_hex" => [$post("$u4/sync.php?lock_freeze", json_encode(["action" => "veto", "veto" => ["anchor_id" => $aidDp, "from_rev" => 1, "proposal_hash" => "not-hex", "vetoer_pub" => $g0Hex, "vetoed_at" => $now, "sig" => str_repeat("00", 64)]])), $post("$ur/sync.php?lock_freeze", json_encode(["action" => "veto", "veto" => ["anchor_id" => $aidDp, "from_rev" => 1, "proposal_hash" => "not-hex", "vetoer_pub" => $g0Hex, "vetoed_at" => $now, "sig" => str_repeat("00", 64)]])), 400, []],
   ];
   $diffMismatches = [];
-  foreach ($diffCases as $name => [[$cP, $bP], [$cR, $bR], $expCode]) {
+  foreach ($diffCases as $name => [[$cP, $bP], [$cR, $bR], $expCode, $expMeta]) {
     $eP = $bP["error"] ?? null; $eR = $bR["error"] ?? null;
     $errOk = ($expCode === 200) ? ($eP === null && $eR === null) : (!empty($eP) && !empty($eR));
+    if (isset($expMeta["status"])) {
+      $errOk = $errOk && (($bP["status"] ?? null) === $expMeta["status"]) && (($bR["status"] ?? null) === $expMeta["status"]);
+    }
+    if (isset($expMeta["error"])) {
+      $errOk = $errOk && ($eP === $expMeta["error"]) && ($eR === $expMeta["error"]);
+    }
+    if (isset($expMeta["rust_substr"])) {
+      $errOk = $errOk && (stripos((string)$eR, $expMeta["rust_substr"]) !== false);
+    }
     if ($cP !== $expCode || $cR !== $expCode || !$errOk) {
-      $diffMismatches[$name] = ["php" => [$cP, $eP], "rust" => [$cR, $eR], "expected" => $expCode];
+      $diffMismatches[$name] = ["php" => [$cP, $eP, $bP["status"] ?? null], "rust" => [$cR, $eR, $bR["status"] ?? null], "expected" => $expCode];
     }
   }
 
