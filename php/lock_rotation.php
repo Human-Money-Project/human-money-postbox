@@ -397,6 +397,39 @@ function lock_manifests_share_chain_prefix(array $existing, array $incoming): bo
     return true;
 }
 
+function lock_merge_verified_manifests(array $base, array $other): array {
+    $base['servers'] = array_values($base['servers'] ?? []);
+    $otherServers = $other['servers'] ?? [];
+    foreach ($base['servers'] as $idx => $cur) {
+        foreach ($otherServers as $cand) {
+            if (($cand['admin_pub'] ?? null) === ($cur['admin_pub'] ?? null)
+                && ($cand['lock_pub'] ?? null) === ($cur['lock_pub'] ?? null)
+                && (int)($cand['locator_issued_at'] ?? 0) > (int)($cur['locator_issued_at'] ?? 0)) {
+                $base['servers'][$idx]['write_url'] = $cand['write_url'];
+                $base['servers'][$idx]['read_url'] = $cand['read_url'];
+                $base['servers'][$idx]['locator_issued_at'] = $cand['locator_issued_at'];
+                $base['servers'][$idx]['locator_sig'] = $cand['locator_sig'];
+                break;
+            }
+        }
+    }
+    $minLen = min(count($base['migration_chain'] ?? []), count($other['migration_chain'] ?? []));
+    for ($i = 0; $i < $minLen; $i++) {
+        $seen = [];
+        foreach (($base['migration_chain'][$i]['commit_sigs'] ?? []) as $cs) {
+            if (is_string($cs['lock_pub'] ?? null)) $seen[$cs['lock_pub']] = true;
+        }
+        foreach (($other['migration_chain'][$i]['commit_sigs'] ?? []) as $cs) {
+            $lp = $cs['lock_pub'] ?? null;
+            if (is_string($lp) && !isset($seen[$lp])) {
+                $base['migration_chain'][$i]['commit_sigs'][] = $cs;
+                $seen[$lp] = true;
+            }
+        }
+    }
+    return $base;
+}
+
 function lock_bootstrap_anchor(array $cfg, array $keys, array $p, string $aHex, string $bHex, mixed $m, int $now, bool $allowColdBootstrap = true, bool $writeAnchorMeta = true): array {
     if ($m !== null && !is_array($m)) lock_fail(400, 'Invalid current_manifest');
     $bFile = $p['meta'] . "/buckets/{$bHex}.json";
@@ -426,7 +459,7 @@ function lock_bootstrap_anchor(array $cfg, array $keys, array $p, string $aHex, 
         lock_fail(410, 'retention_expired');
     }
     if ($r === null) {
-        $r = ['active_manifest' => $m, 'last_creator_activity_secs' => min($now, lock_manifest_latest_creator_activity_secs($m)), 'voted_proposals_by_rev' => [], 'vetoed_proposal_hashes' => []];
+        $r = ['active_manifest' => $m, 'last_creator_activity_secs' => min($now, lock_manifest_latest_creator_activity_secs($m)), 'voted_proposals_by_rev' => [], 'vetoed_proposal_hashes' => [], 'cold_bootstrapped' => ((int)($m['revision'] ?? 1) >= 2)];
         if ($writeAnchorMeta) lock_write_json($rFile, $r);
     }
     if ($writeAnchorMeta && !file_exists($p['anchors'] . "/{$aHex}.bin")) lock_write_json($p['anchors'] . "/{$aHex}.bin", $m);
@@ -1194,17 +1227,28 @@ function lock_handle_commit(array $cfg, array $keys, string $dataDir, int $now):
             $bFile = $p['meta'] . "/buckets/{$bHex}.json"; $rFile = $p['meta'] . "/rotations/{$aHex}.json";
             $existingR = lock_read_json($rFile);
             $incomingAct = min($now, lock_manifest_latest_creator_activity_secs($nm));
+            $mergedNm = $nm;
             if ($existingR !== null) {
                 $exRev = (int)$existingR['active_manifest']['revision'];
                 if ((int)$nm['revision'] < $exRev) lock_fail(409, 'Cannot downgrade active manifest revision');
                 if (!lock_manifests_share_chain_prefix($existingR['active_manifest'], $nm)) lock_fail(409, 'Manifest migration_chain conflicts with finalized history on this server');
-                if ((int)$nm['revision'] === $exRev) {
+                $mergedNm = ((int)$nm['revision'] === $exRev)
+                    ? lock_merge_verified_manifests($existingR['active_manifest'], $nm)
+                    : lock_merge_verified_manifests($nm, $existingR['active_manifest']);
+                if ((int)$nm['revision'] === $exRev && empty($existingR['cold_bootstrapped'])) {
                     $existingB = lock_read_json($bFile);
-                    if ($existingB !== null) return $existingB['freeze_state'];
+                    if ($existingB !== null) {
+                        if ($mergedNm !== $existingR['active_manifest']) {
+                            $existingR['active_manifest'] = $mergedNm;
+                            lock_write_json($rFile, $existingR);
+                            lock_write_json($p['anchors'] . "/{$aHex}.bin", $mergedNm);
+                        }
+                        return $existingB['freeze_state'];
+                    }
                 }
                 $r = $existingR;
                 $prevLen = count($existingR['active_manifest']['migration_chain'] ?? []);
-                foreach (array_slice($nm['migration_chain'] ?? [], $prevLen) as $cert) {
+                foreach (array_slice($mergedNm['migration_chain'] ?? [], $prevLen) as $cert) {
                     if (($cert['proposal']['initiator']['kind'] ?? '') === 'creator') {
                         $r['last_creator_activity_secs'] = max(
                             (int)($r['last_creator_activity_secs'] ?? 0),
@@ -1213,23 +1257,24 @@ function lock_handle_commit(array $cfg, array $keys, string $dataDir, int $now):
                     }
                 }
             } else {
-                $r = ['active_manifest' => $nm, 'last_creator_activity_secs' => $incomingAct, 'voted_proposals_by_rev' => [], 'vetoed_proposal_hashes' => []];
+                $r = ['active_manifest' => $mergedNm, 'last_creator_activity_secs' => $incomingAct, 'voted_proposals_by_rev' => [], 'vetoed_proposal_hashes' => [], 'cold_bootstrapped' => false];
             }
 
             $union = null;
             if ($inNew) {
-                $prevM = lock_previous_manifest($nm) ?? lock_fail(400, 'Cannot reconstruct previous manifest from migration_chain');
+                $prevM = lock_previous_manifest($mergedNm) ?? lock_fail(400, 'Cannot reconstruct previous manifest from migration_chain');
                 $union = lock_resolve_import_union($cfg, $a32, $aHex, $prevM, $latest['proposal'], $impSnaps, $impQcs, $now, false, 409);
                 if (!hash_equals($union['impHashHex'], (string)$latest['imported_state_hash'])) {
                     lock_fail(409, 'Finalize import union hash does not match MigrationCert imported_state_hash');
                 }
             }
 
-            $r['active_manifest'] = $nm;
+            $r['active_manifest'] = $mergedNm;
+            $r['cold_bootstrapped'] = false;
             if ($union !== null) {
-                $newState = lock_apply_import_union_to_bucket($cfg, $keys, $p, $nm, $r, $union, $aHex, $b32, $bHex, $now);
+                $newState = lock_apply_import_union_to_bucket($cfg, $keys, $p, $mergedNm, $r, $union, $aHex, $b32, $bHex, $now);
                 lock_write_json($rFile, $r);
-                lock_write_json($p['anchors'] . "/{$aHex}.bin", $nm);
+                lock_write_json($p['anchors'] . "/{$aHex}.bin", $mergedNm);
                 return $newState;
             }
 
@@ -1237,8 +1282,8 @@ function lock_handle_commit(array $cfg, array $keys, string $dataDir, int $now):
             if ($existingB !== null && lock_is_retention_expired((int)$existingB['retain_until_quarter'], $now)) lock_fail(410, 'retention_expired');
             if ($existingB === null && lock_bucket_count($p) >= $cfg['max_buckets']) lock_fail(507, 'Lock bucket budget exhausted');
             lock_write_json($rFile, $r);
-            lock_write_json($p['anchors'] . "/{$aHex}.bin", $nm);
-            $b = $existingB ?? ['anchor_id' => $aHex, 'retain_until_quarter' => $q, 'creator_mig_pub' => $nm['authority']['creator_mig_pub'], 'write_seq' => 0, 'bucket_head' => hash('sha256', 'HUMOCO_BUCKET_INIT_V1' . $b32 . pack('v', $q)), 'bound_root_slot' => null, 'ticket_admitted' => false, 'freeze_state' => 'active', 'slots' => [], 'conflicts' => [], 'output_claims' => []];
+            lock_write_json($p['anchors'] . "/{$aHex}.bin", $mergedNm);
+            $b = $existingB ?? ['anchor_id' => $aHex, 'retain_until_quarter' => $q, 'creator_mig_pub' => $mergedNm['authority']['creator_mig_pub'], 'write_seq' => 0, 'bucket_head' => hash('sha256', 'HUMOCO_BUCKET_INIT_V1' . $b32 . pack('v', $q)), 'bound_root_slot' => null, 'ticket_admitted' => false, 'freeze_state' => 'active', 'slots' => [], 'conflicts' => [], 'output_claims' => []];
             $b['freeze_state'] = ['epoch_frozen' => ['committed_rev' => (int)$nm['revision'], 'frozen_at' => $now]];
             lock_write_json($bFile, $b);
             return $b['freeze_state'];

@@ -162,6 +162,8 @@ pub struct AnchorRotationRecord {
     pub vetoed_proposal_hashes: Vec<[u8; 32]>,
     #[serde(default)]
     pub self_frozen_origin: Option<SelfFrozenOrigin>,
+    #[serde(default)]
+    pub cold_bootstrapped: bool,
 }
 
 impl AnchorRotationRecord {
@@ -172,6 +174,7 @@ impl AnchorRotationRecord {
             voted_proposals_by_rev: BTreeMap::new(),
             vetoed_proposal_hashes: Vec::new(),
             self_frozen_origin: None,
+            cold_bootstrapped: false,
         }
     }
 }
@@ -485,7 +488,8 @@ fn bootstrap_bucket_and_rotation_if_supplied(
                 .latest_creator_activity_secs()
                 .map_err(|e| DbError::http(400, e))?
                 .min(now_secs);
-            let nr = AnchorRotationRecord::new(manifest.clone(), init_activity);
+            let mut nr = AnchorRotationRecord::new(manifest.clone(), init_activity);
+            nr.cold_bootstrapped = manifest.revision >= 2;
             let nr_bytes = serde_json::to_vec(&nr)?;
             rotations_tbl.insert(anchor_hex.as_str(), nr_bytes.as_slice())?;
             let m_bytes = serde_json::to_vec(manifest)?;
@@ -1591,6 +1595,8 @@ impl SyncDb {
                 let in_new_committee = new_committee.contains(&lock_pub);
 
                 let write_txn = self.raw_db().begin_write()?;
+                let mut merged_manifest = new_manifest.clone();
+                let mut early_finalized_resp: Option<(BucketFreezeState, bool)> = None;
                 let mut rot = {
                     let rotations_tbl = write_txn.open_table(LOCK_ROTATIONS)?;
                     let incoming_creator_activity = new_manifest
@@ -1619,29 +1625,40 @@ impl SyncDb {
                                     "Manifest migration_chain conflicts with finalized history on this server",
                                 ));
                             }
-                            if new_manifest.revision == existing.active_manifest.revision {
+                            merged_manifest = AnchorManifest::merge_verified_pair(
+                                &anchor_id,
+                                Some(&existing.active_manifest),
+                                Some(&new_manifest),
+                            )
+                            .map_err(|e| DbError::http(400, e))?
+                            .unwrap_or_else(|| new_manifest.clone());
+
+                            if new_manifest.revision == existing.active_manifest.revision
+                                && !existing.cold_bootstrapped
+                            {
                                 let buckets = write_txn.open_table(LOCK_BUCKETS)?;
                                 let bg_bytes = buckets
                                     .get(bucket_hex.as_str())?
                                     .map(|bg| bg.value().to_vec());
                                 if let Some(b_bytes) = bg_bytes {
                                     let b: LockBucketRecord = serde_json::from_slice(&b_bytes)?;
-                                    return Ok((
-                                        200,
-                                        serde_json::json!({
-                                            "status": "finalized",
-                                            "revision": new_manifest.revision,
-                                            "bucket_freeze_state": b.freeze_state,
-                                        }),
-                                    ));
+                                    let manifest_changed =
+                                        merged_manifest != existing.active_manifest;
+                                    if manifest_changed {
+                                        existing.active_manifest = merged_manifest.clone();
+                                    }
+                                    early_finalized_resp = Some((b.freeze_state, manifest_changed));
                                 }
                             }
-                            let prev_len = existing.active_manifest.migration_chain.len();
-                            for cert in new_manifest.migration_chain.iter().skip(prev_len) {
-                                if matches!(cert.proposal.initiator, ProposalInitiator::Creator) {
-                                    existing.last_creator_activity_secs = existing
-                                        .last_creator_activity_secs
-                                        .max(cert.proposal.proposed_at.min(now_secs));
+                            if early_finalized_resp.is_none() {
+                                let prev_len = existing.active_manifest.migration_chain.len();
+                                for cert in new_manifest.migration_chain.iter().skip(prev_len) {
+                                    if matches!(cert.proposal.initiator, ProposalInitiator::Creator)
+                                    {
+                                        existing.last_creator_activity_secs = existing
+                                            .last_creator_activity_secs
+                                            .max(cert.proposal.proposed_at.min(now_secs));
+                                    }
                                 }
                             }
                             existing
@@ -1653,8 +1670,34 @@ impl SyncDb {
                     }
                 };
 
+                if let Some((freeze_state, manifest_changed)) = early_finalized_resp {
+                    if manifest_changed {
+                        {
+                            let mut rotations_tbl = write_txn.open_table(LOCK_ROTATIONS)?;
+                            let mut anchors_tbl = write_txn.open_table(LOCK_ANCHORS)?;
+                            rotations_tbl.insert(
+                                anchor_hex.as_str(),
+                                serde_json::to_vec(&rot)?.as_slice(),
+                            )?;
+                            anchors_tbl.insert(
+                                anchor_hex.as_str(),
+                                serde_json::to_vec(&merged_manifest)?.as_slice(),
+                            )?;
+                        }
+                        write_txn.commit()?;
+                    }
+                    return Ok((
+                        200,
+                        serde_json::json!({
+                            "status": "finalized",
+                            "revision": merged_manifest.revision,
+                            "bucket_freeze_state": freeze_state,
+                        }),
+                    ));
+                }
+
                 let union_opt = if in_new_committee {
-                    let prev_manifest = new_manifest
+                    let prev_manifest = merged_manifest
                         .previous_manifest()
                         .map_err(|e| DbError::http(400, e))?;
                     let union = resolve_import_union(
@@ -1682,7 +1725,8 @@ impl SyncDb {
                     None
                 };
 
-                rot.active_manifest = new_manifest.clone();
+                rot.active_manifest = merged_manifest.clone();
+                rot.cold_bootstrapped = false;
                 {
                     let mut rotations_tbl = write_txn.open_table(LOCK_ROTATIONS)?;
                     let mut anchors_tbl = write_txn.open_table(LOCK_ANCHORS)?;
@@ -1690,7 +1734,7 @@ impl SyncDb {
                         .insert(anchor_hex.as_str(), serde_json::to_vec(&rot)?.as_slice())?;
                     anchors_tbl.insert(
                         anchor_hex.as_str(),
-                        serde_json::to_vec(&new_manifest)?.as_slice(),
+                        serde_json::to_vec(&merged_manifest)?.as_slice(),
                     )?;
                 }
 
@@ -1702,7 +1746,7 @@ impl SyncDb {
                         anchor_id,
                         bucket,
                         &bucket_hex,
-                        &new_manifest,
+                        &merged_manifest,
                         &rot,
                         &union,
                         now_secs,

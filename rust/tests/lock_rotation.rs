@@ -8595,3 +8595,415 @@ async fn test_review_finalize_rejects_intermediate_migration_chain_future_propos
         "expected intermediate migration_chain future error, got: {err_finalize}"
     );
 }
+
+async fn w6_setup_rev1_and_sign_rev2(
+    seed_base: u8,
+) -> (
+    SigningKey,
+    TestServer,
+    TestServer,
+    TestServer,
+    TestServer,
+    humoco_proto::AnchorManifest,
+    humoco_proto::LockEntry,
+    humoco_proto::MigrationProposal,
+    Vec<humoco_proto::SnapshotExport>,
+    humoco_proto::AnchorManifest,
+    humoco_proto::AnchorManifest,
+    u64,
+) {
+    let (a1_sk, _, s1) = start_lock_test_server(true, Some(0)).await;
+    let (a2_sk, _, s2) = start_lock_test_server(true, Some(0)).await;
+    let (a3_sk, _, s3) = start_lock_test_server(true, Some(0)).await;
+    let (a4_sk, _, s4) = start_lock_test_server(true, Some(0)).await;
+    let creator_mig_sk = SigningKey::from_bytes(&[seed_base; 32]);
+    let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
+    let now = unix_now();
+    let e1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
+    let e2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Creator);
+    let e3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Creator);
+    let e4 = server_entry_for_test(&s4, &a4_sk, humoco_proto::NominatedBy::Creator);
+    let rev1 = build_multi_server_manifest(
+        vec![e1.clone(), e2.clone(), e3],
+        Vec::new(),
+        2,
+        creator_mig_sk.verifying_key().to_bytes(),
+        Vec::new(),
+        (now - 60) * 1_000,
+        quarter,
+    );
+    let aid = rev1.rev1_anchor_id().unwrap();
+    let g_sk = SigningKey::from_bytes(&[seed_base.wrapping_add(1); 32]);
+    let r1_sk = SigningKey::from_bytes(&[seed_base.wrapping_add(2); 32]);
+    let e0 = sign_lock_entry_helper(
+        aid,
+        [seed_base.wrapping_add(10); 32],
+        [0u8; 32],
+        0,
+        0,
+        [seed_base.wrapping_add(20); 32],
+        &g_sk,
+        humoco_proto::hash_pubkey_sha3(&r1_sk.verifying_key().to_bytes()),
+        None,
+        Some(&creator_mig_sk),
+        8,
+    );
+    for srv in [&s1, &s2, &s3] {
+        let tkt = issue_bound_ticket_for_test(srv, aid, quarter, now, Some(e0.slot));
+        let bkt = humoco_proto::derive_bucket(&aid, &srv.state.db.lock_pubkey_bytes().unwrap());
+        srv.state
+            .db
+            .process_lock_batch(
+                &srv.state.config,
+                humoco_sync_server::locks::LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt,
+                    recipient_nonce: [seed_base; 32],
+                    entries: vec![e0.to_wire_hex().unwrap()],
+                    manifest: Some(rev1.clone()),
+                    genesis_ticket: Some(tkt),
+                    known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
+                },
+                now,
+            )
+            .unwrap();
+    }
+    let prop12 = build_signed_proposal(
+        aid,
+        1,
+        2,
+        vec![e1, e2, e4],
+        Vec::new(),
+        quarter,
+        now,
+        humoco_proto::ProposalInitiator::Creator,
+        Some(&creator_mig_sk),
+        Vec::new(),
+    );
+    let mut snaps12 = Vec::new();
+    for srv in [&s1, &s2, &s3] {
+        let (_, v) = srv
+            .state
+            .db
+            .process_lock_freeze(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+                    proposal: prop12.clone(),
+                    current_manifest: None,
+                },
+                now,
+            )
+            .unwrap();
+        snaps12.push(serde_json::from_value(v["snapshot_export"].clone()).unwrap());
+    }
+    let mut acks12 = Vec::new();
+    let mut ish12 = [0u8; 32];
+    for srv in [&s1, &s2, &s4] {
+        let (_, v) = srv
+            .state
+            .db
+            .process_lock_import(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockImportRequest {
+                    anchor_id: aid,
+                    active_manifest: rev1.clone(),
+                    proposal: prop12.clone(),
+                    snapshots: snaps12.clone(),
+                    quorum_certificates: Vec::new(),
+                },
+                now,
+            )
+            .unwrap();
+        let ack: humoco_proto::ImportAck = serde_json::from_value(v["import_ack"].clone()).unwrap();
+        ish12 = ack.imported_state_hash;
+        acks12.push(ack);
+    }
+    let mut cs12: Vec<humoco_proto::CommitteeSignature> = Vec::new();
+    for srv in [&s1, &s2, &s3] {
+        let (_, v) = srv
+            .state
+            .db
+            .process_lock_commit(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockCommitRequest::SignCommit {
+                    anchor_id: aid,
+                    proposal: prop12.clone(),
+                    imported_state_hash: ish12,
+                    import_acks: acks12.clone(),
+                },
+                now,
+            )
+            .unwrap();
+        cs12.push(serde_json::from_value(v["committee_signature"].clone()).unwrap());
+    }
+    let mk_rev2 = |sigs: Vec<humoco_proto::CommitteeSignature>| {
+        humoco_proto::MigrationCert {
+            anchor_id: aid,
+            genesis_manifest: Some(Box::new(rev1.clone())),
+            proposal: prop12.clone(),
+            imported_state_hash: ish12,
+            import_acks: acks12.clone(),
+            commit_sigs: sigs,
+        }
+        .verify_step(&aid, &rev1)
+        .unwrap()
+        .0
+    };
+    let rev2_s12 = mk_rev2(vec![cs12[0].clone(), cs12[1].clone()]);
+    let rev2_s23 = mk_rev2(vec![cs12[1].clone(), cs12[2].clone()]);
+    (
+        creator_mig_sk,
+        s1,
+        s2,
+        s3,
+        s4,
+        rev1,
+        e0,
+        prop12,
+        snaps12,
+        rev2_s12,
+        rev2_s23,
+        now,
+    )
+}
+
+async fn w6_finalize_rev3_with_stripped_step0_sigs(
+    creator_mig_sk: &SigningKey,
+    s1: &TestServer,
+    s2: &TestServer,
+    s4: &TestServer,
+    rev2_s12: &humoco_proto::AnchorManifest,
+    snaps12: &[humoco_proto::SnapshotExport],
+    now: u64,
+) -> humoco_proto::AnchorManifest {
+    let aid = rev2_s12.effective_anchor_id().unwrap();
+    for srv in [s1, s2] {
+        let (c, _) = srv
+            .state
+            .db
+            .process_lock_commit(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
+                    anchor_id: aid,
+                    new_manifest: rev2_s12.clone(),
+                    import_snapshots: snaps12.to_vec(),
+                    import_quorum_certificates: Vec::new(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(c, 200);
+    }
+    let prop23 = build_signed_proposal(
+        aid,
+        2,
+        3,
+        rev2_s12.servers.clone(),
+        Vec::new(),
+        rev2_s12.retain_until_quarter,
+        now + 10,
+        humoco_proto::ProposalInitiator::Creator,
+        Some(creator_mig_sk),
+        Vec::new(),
+    );
+    let mut snaps23 = Vec::new();
+    for srv in [s1, s2, s4] {
+        let (_, v) = srv
+            .state
+            .db
+            .process_lock_freeze(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+                    proposal: prop23.clone(),
+                    current_manifest: None,
+                },
+                now + 10,
+            )
+            .unwrap();
+        snaps23.push(serde_json::from_value(v["snapshot_export"].clone()).unwrap());
+    }
+    let mut acks23 = Vec::new();
+    let mut ish23 = [0u8; 32];
+    for srv in [s1, s2, s4] {
+        let (_, v) = srv
+            .state
+            .db
+            .process_lock_import(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockImportRequest {
+                    anchor_id: aid,
+                    active_manifest: rev2_s12.clone(),
+                    proposal: prop23.clone(),
+                    snapshots: snaps23.clone(),
+                    quorum_certificates: Vec::new(),
+                },
+                now + 11,
+            )
+            .unwrap();
+        let ack: humoco_proto::ImportAck = serde_json::from_value(v["import_ack"].clone()).unwrap();
+        ish23 = ack.imported_state_hash;
+        acks23.push(ack);
+    }
+    let mut cs23: Vec<humoco_proto::CommitteeSignature> = Vec::new();
+    for srv in [s1, s2] {
+        let (_, v) = srv
+            .state
+            .db
+            .process_lock_commit(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockCommitRequest::SignCommit {
+                    anchor_id: aid,
+                    proposal: prop23.clone(),
+                    imported_state_hash: ish23,
+                    import_acks: acks23.clone(),
+                },
+                now + 11,
+            )
+            .unwrap();
+        cs23.push(serde_json::from_value(v["committee_signature"].clone()).unwrap());
+    }
+    let (rev3_stripped, _) = humoco_proto::MigrationCert {
+        anchor_id: aid,
+        genesis_manifest: None,
+        proposal: prop23,
+        imported_state_hash: ish23,
+        import_acks: acks23,
+        commit_sigs: cs23,
+    }
+    .verify_step(&aid, rev2_s12)
+    .unwrap();
+    assert_eq!(rev3_stripped.migration_chain[0].commit_sigs.len(), 2);
+
+    let (c3, _) = s4
+        .state
+        .db
+        .process_lock_commit(
+            &s4.state.config,
+            humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
+                anchor_id: aid,
+                new_manifest: rev3_stripped,
+                import_snapshots: snaps23,
+                import_quorum_certificates: Vec::new(),
+            },
+            now + 12,
+        )
+        .unwrap();
+    assert_eq!(c3, 200);
+    serde_json::from_slice(
+        &s4.state
+            .db
+            .get_static_anchor_manifest(&hex::encode(aid))
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn w6_04_finalize_merges_commit_sigs_on_same_rev_and_preserves_across_rev3() {
+    let (creator_mig_sk, s1, s2, _s3, s4, rev1, _e0, _prop12, snaps12, rev2_s12, rev2_s23, now) =
+        w6_setup_rev1_and_sign_rev2(171).await;
+    let aid = rev1.rev1_anchor_id().unwrap();
+    let aid_hex = hex::encode(aid);
+
+    for (manifest_arg, snaps_arg) in [(rev2_s12.clone(), snaps12.clone()), (rev2_s23, Vec::new())] {
+        let (code, _) = s4
+            .state
+            .db
+            .process_lock_commit(
+                &s4.state.config,
+                humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
+                    anchor_id: aid,
+                    new_manifest: manifest_arg,
+                    import_snapshots: snaps_arg,
+                    import_quorum_certificates: Vec::new(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(code, 200);
+    }
+    let stored_rev2: humoco_proto::AnchorManifest = serde_json::from_slice(
+        &s4.state
+            .db
+            .get_static_anchor_manifest(&aid_hex)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        stored_rev2.migration_chain[0].commit_sigs.len(),
+        3,
+        "same-rev Finalize must merge additional commit_sigs into LOCK_ANCHORS"
+    );
+
+    let stored_rev3 = w6_finalize_rev3_with_stripped_step0_sigs(
+        &creator_mig_sk,
+        &s1,
+        &s2,
+        &s4,
+        &rev2_s12,
+        &snaps12,
+        now,
+    )
+    .await;
+    assert_eq!(stored_rev3.revision, 3);
+    assert_eq!(stored_rev3.migration_chain[0].commit_sigs.len(), 3);
+}
+
+#[tokio::test]
+async fn w6_04_finalize_cold_bootstrapped_rev2_server_still_imports_rev1_state() {
+    let (creator_mig_sk, _s1, _s2, _s3, s4, rev1, e0, _prop12, snaps12, rev2_s12, _rev2_s23, now) =
+        w6_setup_rev1_and_sign_rev2(181).await;
+    let aid = rev1.rev1_anchor_id().unwrap();
+
+    // Cold-bootstrap s4 on Rev 2 via Heartbeat before Finalize arrives
+    let mut hb = humoco_proto::CreatorHeartbeat {
+        anchor_id: aid,
+        timestamp_secs: now,
+        sig: [0u8; 64],
+    };
+    hb.sig = creator_mig_sk.sign(&hb.digest()).to_bytes();
+    let (hb_code, _) = s4
+        .state
+        .db
+        .process_lock_freeze(
+            &s4.state.config,
+            humoco_sync_server::lock_rotation::LockFreezeRequest::Heartbeat {
+                heartbeat: hb,
+                current_manifest: Some(rev2_s12.clone()),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(hb_code, 200);
+
+    // Finalize arriving afterwards MUST still run apply_import_union_to_bucket and import e0!
+    let (fin_code, _) = s4
+        .state
+        .db
+        .process_lock_commit(
+            &s4.state.config,
+            humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
+                anchor_id: aid,
+                new_manifest: rev2_s12,
+                import_snapshots: snaps12,
+                import_quorum_certificates: Vec::new(),
+            },
+            now + 1,
+        )
+        .unwrap();
+    assert_eq!(fin_code, 200);
+
+    let bkt_s4 = humoco_proto::derive_bucket(&aid, &s4.state.db.lock_pubkey_bytes().unwrap());
+    let entries = s4
+        .state
+        .db
+        .lock_entries_in_bucket(&hex::encode(bkt_s4))
+        .unwrap();
+    assert!(
+        entries.contains_key(&hex::encode(e0.slot)),
+        "cold-bootstrapped Rev-2 server must import Rev-1 slot entries on Finalize"
+    );
+}

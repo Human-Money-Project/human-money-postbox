@@ -4133,11 +4133,59 @@ B23_OUT="$(php -r '
     }
   }
 
+  // --- Wave-6 #4c Parity: same-rev Finalize merges commit_sigs + cold-bootstrapped Rev-2 imports Rev-1 entries ---
+  $synW1 = $mkSyn("W6_S1", "creator");
+  $synW2 = $mkSyn("W6_S2", "creator");
+  $synW3 = $mkSyn("W6_S3", "creator");
+  [$aidW6, $mW6_1] = $mkMan([$synW1["srv"], $synW2["srv"], $synW3["srv"]], 2, [], ($now - 60) * 1000, $q, $cHex);
+  $eW6 = $mkEntry($aidW6, str_repeat("\x76", 32), str_repeat("\0", 32), 0, 0, str_repeat("\x86", 32), $o0Sk, $o0Pk, $hPk($o1Pk), $cSk);
+  [$pW6, $pW6Dig] = $mkProp($aidW6, 1, 2, 2, [$s4, $sR], $q, $now - 10, ["kind" => "creator"], $cSk);
+  $snW6 = [
+    $mkSynSnap($synW1, $aidW6, 1, $q, bin2hex($pW6Dig), bin2hex($eW6["slot"]), $now - 9, [$eW6], []),
+    $mkSynSnap($synW2, $aidW6, 1, $q, bin2hex($pW6Dig), bin2hex($eW6["slot"]), $now - 9, [$eW6], []),
+    $mkSynSnap($synW3, $aidW6, 1, $q, bin2hex($pW6Dig), bin2hex($eW6["slot"]), $now - 9, [$eW6], []),
+  ];
+  $acksW6 = []; $ishW6 = "";
+  foreach ([$u4, $ur] as $u) {
+    [, $iv] = $post("$u/sync.php?lock_import", json_encode(["anchor_id" => $aidW6, "active_manifest" => $mW6_1, "proposal" => $pW6, "snapshots" => $snW6, "quorum_certificates" => []]));
+    $ishW6 = $iv["import_ack"]["imported_state_hash"];
+    $acksW6[] = $iv["import_ack"];
+  }
+  $csW6_12 = [$mkCs($synW1, $aidW6, bin2hex($pW6Dig), 2, $ishW6, $now - 5), $mkCs($synW2, $aidW6, bin2hex($pW6Dig), 2, $ishW6, $now - 5)];
+  $csW6_23 = [$csW6_12[1], $mkCs($synW3, $aidW6, bin2hex($pW6Dig), 2, $ishW6, $now - 5)];
+  $buildW6Rev2 = static fn(array $cs) => ["revision" => 2, "threshold" => 2, "servers" => [$s4, $sR], "authority" => $mW6_1["authority"], "migration_chain" => [["anchor_id" => $aidW6, "genesis_manifest" => $mW6_1, "proposal" => $pW6, "imported_state_hash" => $ishW6, "import_acks" => $acksW6, "commit_sigs" => $cs]], "issued_at_ms" => $pW6["proposed_at"] * 1000, "retain_until_quarter" => $q];
+  $mW6_2a = $buildW6Rev2($csW6_12);
+  $mW6_2b = $buildW6Rev2($csW6_23);
+
+  // Cold-bootstrap BOTH PHP ($s4) & Rust ($sR) with Heartbeat on Rev 2 before Finalize
+  $hbDigW6 = hash("sha256", "HUMOCO_CREATOR_HB_V1" . hex2bin($aidW6) . pack("P", $now), true);
+  $hbW6 = ["anchor_id" => $aidW6, "timestamp_secs" => $now, "sig" => bin2hex(sodium_crypto_sign_detached($hbDigW6, $cSk))];
+  [$hbP, ] = $post("$u4/sync.php?lock_freeze", json_encode(["action" => "heartbeat", "heartbeat" => $hbW6, "current_manifest" => $mW6_2a]));
+  [$hbR, ] = $post("$ur/sync.php?lock_freeze", json_encode(["action" => "heartbeat", "heartbeat" => $hbW6, "current_manifest" => $mW6_2a]));
+
+  // First Finalize with [s1, s2] MUST still import $eW6 despite prior cold-bootstrap!
+  [$fP1, ] = $post("$u4/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidW6, "new_manifest" => $mW6_2a, "import_snapshots" => $snW6, "import_quorum_certificates" => []]));
+  [$fR1, ] = $post("$ur/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidW6, "new_manifest" => $mW6_2a, "import_snapshots" => $snW6, "import_quorum_certificates" => []]));
+  $bktW6_P = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidW6) . hex2bin($s4["lock_pub"]));
+  $bktW6_R = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidW6) . hex2bin($sR["lock_pub"]));
+  $qStrW6 = sprintf("%04d-Q%d", intdiv($q, 4), ($q % 4) + 1);
+  $fIdW6_P = hash("sha256", "HUMOCO_SYNC_FILE_V1" . $eW6["slot"] . hex2bin($s4["lock_pub"]));
+  $fIdW6_R = hash("sha256", "HUMOCO_SYNC_FILE_V1" . $eW6["slot"] . hex2bin($sR["lock_pub"]));
+  $rawLockP = @file_get_contents("$u4/humoco_sync_data/locks/$qStrW6/$bktW6_P/$fIdW6_P.lock");
+  $rawLockR = @file_get_contents("$ur/humoco_sync_data/locks/$qStrW6/$bktW6_R/$fIdW6_R.lock");
+
+  // Second Finalize with [s2, s3] MUST merge commit_sigs to 3 on BOTH PHP & Rust /anchors/{$aidW6}.bin!
+  [$fP2, ] = $post("$u4/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidW6, "new_manifest" => $mW6_2b, "import_snapshots" => [], "import_quorum_certificates" => []]));
+  [$fR2, ] = $post("$ur/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidW6, "new_manifest" => $mW6_2b, "import_snapshots" => [], "import_quorum_certificates" => []]));
+  $aP = json_decode((string)@file_get_contents("$u4/anchors/$aidW6.bin"), true);
+  $aR = json_decode((string)@file_get_contents("$ur/anchors/$aidW6.bin"), true);
+
   echo json_encode([
     "b10b" => [$p23Code, $removedVetoCode, $activeVetoCode],
     "cosig_self_veto" => [$pSvCode, $cosigSelfVetoCode, stripos((string)($cosigSelfVetoBody["error"] ?? ""), "co-signed") !== false, $cosigOtherVetoCode],
     "b3" => [$cPhp23, $cRust23, $cFin23, $ish23 !== "" && $ish23 === ($vRust23["import_ack"]["imported_state_hash"] ?? ""), count($b4Json23["slots"] ?? []), count($b4Json23["conflicts"] ?? [])],
     "diff_parity" => [count($diffCases), $diffMismatches],
+    "w6_04" => [$hbP, $hbR, $fP1, $fR1, $rawLockP === hex2bin($eW6["hex"]), $rawLockR === hex2bin($eW6["hex"]), $fP2, $fR2, count($aP["migration_chain"][0]["commit_sigs"] ?? []), count($aR["migration_chain"][0]["commit_sigs"] ?? [])],
   ]);
 ' "$B23_PORT1" "$B23_S1_SK" "$B23_S1_PK" "$B23_PORT2" "$B23_S2_SK" "$B23_S2_PK" "$B23_PORT3" "$B23_S3_SK" "$B23_S3_PK" "$B23_PORT4" "$B23_S4_SK" "$B23_S4_PK" "$B23_RUST_PORT" "$B23_RS_SK" "$B23_RS_PK" "$TMP_DIR")"
 for b23_pid in "$B23_PID1" "$B23_PID2" "$B23_PID3" "$B23_PID4" "$B23_PID_RUST"; do
@@ -4149,6 +4197,7 @@ assert_contains "$B23_OUT" '"b10b":[200,401,200]' "B10b PHP: removed 0-seat cosi
 assert_contains "$B23_OUT" '"cosig_self_veto":[200,401,true,200]' "#3 PHP: co-signing cosigner veto rejected (401 co-signed), non-signing active cosigner veto accepted (200)"
 assert_contains "$B23_OUT" '"b3":[200,200,200,true,5,0]' "B3 PHP<->Rust: 2-of-3 FixedOrderStat & Stage 2b heal carried Rev-1 + branch conflicts despite 1 Byz server & ignore Byz DualQcLocked (5 slots, 0 conflicts)"
 assert_contains "$B23_OUT" '"diff_parity":[11,[]]' "DiffParity PHP<->Rust: all 11 mutated lock/B1/proposal/veto/future-manifest cases match status & error code"
+assert_contains "$B23_OUT" '"w6_04":[200,200,200,200,true,true,200,200,3,3]' "W6-04 PHP<->Rust: cold-bootstrap Rev-2 Finalize imports Rev-1 slots and re-Finalize merges commit_sigs to 3"
 
 echo ""
 echo "All PHP lock concurrency, rollback, quota & GC tests passed! (${PASS} assertions)"
