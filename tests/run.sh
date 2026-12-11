@@ -34,6 +34,8 @@ case "$TARGET" in
     ;;
 esac
 
+bash "${ROOT_DIR}/scripts/check-versions.sh"
+
 PASS_COUNT=0
 FAIL_COUNT=0
 SERVER_PID=""
@@ -433,7 +435,9 @@ run_blackbox_protocol_suite() {
     "${endpoint}?status")"
   assert_contains "$st_json" "\"admin_pubkey\":\"$admin_pk\"" "GET ?status returns server telemetry"
   assert_contains "$st_json" "\"protocol_version\":1" "GET ?status includes protocol_version=1"
-  assert_contains "$st_json" "\"server_version\":\"0.3.3\"" "GET ?status includes server_version"
+  local expected_version
+  expected_version="$(grep -m1 '^version = ' "$ROOT_DIR/rust/Cargo.toml" | cut -d'"' -f2)"
+  assert_contains "$st_json" "\"server_version\":\"$expected_version\"" "GET ?status includes server_version"
   assert_contains "$st_json" "\"runtime\":\"$label\"" "GET ?status includes runtime=$label"
   assert_contains "$st_json" "\"max_members\":" "GET ?status includes max_members"
   assert_contains "$st_json" "\"max_user_bytes\":" "GET ?status includes max_user_bytes"

@@ -9099,6 +9099,28 @@ async fn w6_review_cold_bootstrapped_rev2_rejects_lock_and_propose_allows_import
         "expected 409 not-finalized on Propose while cold-bootstrapped, got: {prop_err:?}"
     );
 
+    // 2b. PreFreeze on cold-bootstrapped Rev >= 2 server MUST also fail with 409.
+    let pre_err = s4
+        .state
+        .db
+        .process_lock_freeze(
+            &s4.state.config,
+            humoco_sync_server::lock_rotation::LockFreezeRequest::PreFreeze {
+                anchor_id: aid,
+                current_manifest: Some(rev2_s12.clone()),
+            },
+            now + 1,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            pre_err,
+            humoco_sync_server::db::DbError::Http { status: 409, ref message }
+                if message.contains("not been finalized")
+        ),
+        "expected 409 not-finalized on PreFreeze while cold-bootstrapped, got: {pre_err:?}"
+    );
+
     // 3. ?lock_import(Rev 1 -> Rev 2) on cold-bootstrapped Rev >= 2 MUST succeed (200).
     let (imp_code, imp_body) = s4
         .state

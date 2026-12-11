@@ -1292,11 +1292,8 @@ impl SyncDb {
                             .get(anchor_hex.as_str())?
                             .map(|g| serde_json::from_slice(g.value()))
                             .transpose()?;
-                        if rot_opt.as_ref().is_some_and(|r| r.cold_bootstrapped) {
-                            return Err(DbError::http(
-                                409,
-                                "Anchor rotation revision has not been finalized on this server yet",
-                            ));
+                        if let Some(ref rot) = rot_opt {
+                            rot.require_finalized()?;
                         }
                         if !b.ticket_admitted {
                             // Bucket was cold-bootstrapped (e.g. via ?lock_freeze) or empty-rotated

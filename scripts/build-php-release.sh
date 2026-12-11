@@ -4,6 +4,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PHP_DIR="${ROOT_DIR}/php"
 
+bash "${ROOT_DIR}/scripts/check-versions.sh" >/dev/null
+
 VERSION="$(sed -n "s/^define('HUMOCO_SYNC_SERVER_VERSION', '\([^']*\)');/\1/p" "${PHP_DIR}/sync.php" | head -n 1)"
 if [[ -z "$VERSION" ]]; then
   echo "Failed to detect HUMOCO_SYNC_SERVER_VERSION in php/sync.php" >&2

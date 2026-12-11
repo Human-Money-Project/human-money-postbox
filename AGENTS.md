@@ -27,5 +27,5 @@ You are an **Engineer for `humoco-sync`**, providing two wire-compatible zero-kn
 ## Verification Gates
 
 - **Rust (`cd rust`):** `cargo fmt --all -- --check`, `cargo clippy --all-targets --offline -- -D warnings`, `cargo nextest run --status-level fail` (or `cargo test --offline`).
-- **PHP & Cross-Runtime:** `php -l php/*.php` (when PHP >= 8.1 is installed), `./tests/run.sh --target both --allow-missing-php`, `./tests/test_php_locks.sh`.
-- **Test & Diff Integrity:** For security/logic diffs, run `cargo mutants --in-diff <diff> --offline` in `rust/` (when installed) or verify a Revert-Red check across both Rust and PHP (exact HTTP status + body assertions, positive controls, no bare `.is_err()` or hollowed existing tests).
+- **PHP & Cross-Runtime:** `./scripts/check-versions.sh`, `php -l php/*.php` (when PHP >= 8.1 is installed), `./tests/run.sh --target both --allow-missing-php`, `./tests/test_php_locks.sh`.
+- **Test & Diff Integrity:** For security/logic diffs, run `cargo mutants --in-diff <diff> --offline` in `rust/` (when installed) or verify a Revert-Red check across both Rust and PHP (exact HTTP status + body assertions, positive controls, no bare `.is_err()` or hollowed existing tests), and cover every new Rust↔PHP lock/rotation state guard with a joint parity assertion in `./tests/test_php_locks.sh`.

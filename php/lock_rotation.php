@@ -430,6 +430,12 @@ function lock_merge_verified_manifests(array $base, array $other): array {
     return $base;
 }
 
+function lock_require_finalized_rotation(?array $r): void {
+    if ($r !== null && !empty($r['cold_bootstrapped'])) {
+        lock_fail(409, 'Anchor rotation revision has not been finalized on this server yet');
+    }
+}
+
 function lock_bootstrap_anchor(array $cfg, array $keys, array $p, string $aHex, string $bHex, mixed $m, int $now, bool $allowColdBootstrap = true, bool $writeAnchorMeta = true): array {
     if ($m !== null && !is_array($m)) lock_fail(400, 'Invalid current_manifest');
     $bFile = $p['meta'] . "/buckets/{$bHex}.json";
@@ -509,6 +515,7 @@ function lock_handle_freeze(string $method, array $cfg, array $keys, string $dat
         $aHex = $req['anchor_id']; $bHex = hash('sha256', 'HUMOCO_SYNC_BUCKET_V1' . $a32 . $keys['pk32']);
         $res = lock_with_lock($p['meta'] . "/buckets/{$bHex}.lockdir", static function () use ($cfg, $keys, $p, $aHex, $bHex, $req, $now): array {
             [$b, $r] = lock_bootstrap_anchor($cfg, $keys, $p, $aHex, $bHex, $req['current_manifest'] ?? null, $now, false, false);
+            lock_require_finalized_rotation($r);
             $rev = (int)$r['active_manifest']['revision']; $fs = $b['freeze_state'];
             if (is_array($fs)) {
                 if (isset($fs['epoch_frozen'])) lock_fail(409, 'epoch_frozen');
@@ -586,7 +593,7 @@ function lock_handle_freeze(string $method, array $cfg, array $keys, string $dat
                 if ($prop['initiator']['kind'] === 'cosigner' && $now < ($initAct + $cfg['creator_inactivity_secs'])) lock_fail(403, 'Creator 30-day inactivity window has not elapsed yet');
             }
             [$b, $r] = lock_bootstrap_anchor($cfg, $keys, $p, $aHex, $bHex, $req['current_manifest'] ?? null, $now, true);
-            if (!empty($r['cold_bootstrapped'])) lock_fail(409, 'Anchor rotation revision has not been finalized on this server yet');
+            lock_require_finalized_rotation($r);
             if (is_array($b['freeze_state']) && isset($b['freeze_state']['epoch_frozen'])) lock_fail(409, 'epoch_frozen');
             if (in_array($pHashHex, $r['vetoed_proposal_hashes'] ?? [], true)) lock_fail(409, 'Proposal was previously vetoed');
             if ((int)$prop['from_rev'] !== (int)$r['active_manifest']['revision']) lock_fail(409, 'Manifest revision mismatch');

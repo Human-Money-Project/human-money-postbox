@@ -807,14 +807,12 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                 if (isset($fs['epoch_frozen'])) return ['code' => 409, 'body' => ['error' => 'epoch_frozen', 'bucket' => $bHex, 'current_revision' => $fs['epoch_frozen']['committed_rev'], 'latest_manifest' => lock_read_json($p['anchors'] . "/{$aHex}.bin")]];
             }
             if ($changed) lock_write_json($bFile, $b);
+            require_once __DIR__ . '/lock_rotation.php';
             $rExist = lock_read_json($rFile);
-            if ($rExist !== null && !empty($rExist['cold_bootstrapped'])) {
-                lock_fail(409, 'Anchor rotation revision has not been finalized on this server yet');
-            }
+            lock_require_finalized_rotation($rExist);
             if (empty($b['ticket_admitted'])) {
                 [$m, , $tBrsHex] = lock_admit_bucket_manifest_and_ticket($cfg, $keys, $req, $a32, $aHex, (int)$b['retain_until_quarter'], $now, true);
                 if ($rExist !== null && isset($rExist['active_manifest'])) {
-                    require_once __DIR__ . '/lock_rotation.php';
                     if ((int)$m['revision'] !== (int)$rExist['active_manifest']['revision'] || !lock_manifests_share_chain_prefix($rExist['active_manifest'], $m)) {
                         lock_fail(409, 'Admission manifest conflicts with finalized rotation history on this server');
                     }
