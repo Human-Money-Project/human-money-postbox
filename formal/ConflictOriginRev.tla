@@ -40,15 +40,15 @@ OriginUnderRule(rule, expFn, E) ==
                 cnt1c == Cardinality({s \in Econf : expFn[s] = "Conflict1"})
                 kc == Max2(1, Mc - FBoth)
             IN  IF Econf = {} THEN 2 ELSE IF cnt1c >= kc THEN 1 ELSE 2
-        ELSE \* "FixedOrderStat": k = Min(Q, M - FBoth) over ALL M snapshots
-            LET k == Min2(Q, Max2(1, M - FBoth))
+        ELSE \* "FixedOrderStat": k = Min(Q, Max(ByzTol + 1, M - ByzTol)) over ALL M snapshots
+            LET k == Min2(Q, Max2(ByzTol + 1, M - ByzTol))
             IN  IF cnt1 >= k THEN 1 ELSE 2
 
 InheritedDualQcUnderRule(rule, expFn, E) ==
     LET M == Cardinality(E)
         dualVotes == Cardinality({s \in E : expFn[s] = "DualQc"})
     IN  IF rule = "FixedOrderStat" THEN
-            LET k == Min2(Q, Max2(1, M - FBoth))
+            LET k == Min2(Q, Max2(ByzTol + 1, M - ByzTol))
             IN  dualVotes >= k
         ELSE
             dualVotes > FBoth
@@ -84,6 +84,9 @@ ExpMallory == [s \in Servers |-> IF s \in Byz THEN byzLie2[s] ELSE "Conflict1"]
 \* 4. S_clean_dualqc: Clean slot where honest servers hold SingleB (no DualQc).
 ExpDualQc == [s \in Servers |-> IF s \in Byz THEN byzLie1[s] ELSE "SingleB"]
 
+\* 5. S_carried_dualqc: Genuine DualQcLocked slot held by all honest servers.
+ExpCarriedDualQc == [s \in Servers |-> IF s \in Byz THEN byzLie1[s] ELSE "DualQc"]
+
 FreshOrigin == OriginUnderRule(Rule, ExpFresh, E)
 CarriedOrigin == OriginUnderRule(Rule, ExpCarried, E)
 CarolOrigin == OriginUnderRule(Rule, ExpCarol, E)
@@ -93,6 +96,7 @@ Stage2bCarolOrigin ==
     THEN Min2(CarolOrigin, MalloryOrigin)
     ELSE CarolOrigin
 DualQcBrick == InheritedDualQcUnderRule(Rule, ExpDualQc, E)
+CarriedDualQc == InheritedDualQcUnderRule(Rule, ExpCarriedDualQc, E)
 
 \* --- SAFETY & HEALING INVARIANTS ---
 
@@ -100,20 +104,25 @@ DualQcBrick == InheritedDualQcUnderRule(Rule, ExpDualQc, E)
 NoFreshRev2DowngradeSafety ==
     FreshOrigin = 2
 
-\* 2. Healing Liveness: With all N snapshots submitted (and FByz <= CrashTol),
+\* 2. Healing Liveness: With all N snapshots submitted (and FByz <= Max2(ByzTol, CrashTol)),
 \*    genuine carried Rev-1 conflicts preserve origin_rev = 1 so Rev-1 QCs stay valid.
 CarriedRev1HealsWithFullCommittee ==
-    (Cardinality(E) = N /\ FByz <= CrashTol) => (CarriedOrigin = 1)
+    (Cardinality(E) = N /\ FByz <= Max2(ByzTol, CrashTol)) => (CarriedOrigin = 1)
 
 \* 3. Healing Liveness (#3 Stage 2b): When honest servers healed one branch via
 \*    can_promote_single while the competing branch carries Conflict(origin=1),
 \*    Stage 2b keeps branch_origin = 1 instead of un-healing/re-quarantining it.
 PromotedBranchHeals ==
-    (Cardinality(E) = N /\ FByz <= CrashTol) => (Stage2bCarolOrigin = 1)
+    (Cardinality(E) = N /\ FByz <= Max2(ByzTol, CrashTol)) => (Stage2bCarolOrigin = 1)
 
 \* 4. Availability Safety: Fewer than Q Byzantine servers can NEVER brick a clean
-\*    slot into DualQcLocked (whenever FByz <= CrashTol, across ALL M >= Q subsets).
+\*    slot into DualQcLocked (whenever FByz <= Max2(ByzTol, CrashTol), across ALL M >= Q subsets).
 NoByzDualQcBrick ==
-    (FByz < Q /\ FByz <= CrashTol) => ~DualQcBrick
+    (FByz < Q /\ FByz <= Max2(ByzTol, CrashTol)) => ~DualQcBrick
+
+\* 5. Equivocation-Lock Liveness (#10b): With all N snapshots submitted (and FByz <= Max2(ByzTol, CrashTol)),
+\*    a genuine DualQcLocked slot held by all honest servers is always preserved across rotation.
+DualQcPreservedWithFullCommittee ==
+    (Cardinality(E) = N /\ FByz <= Max2(ByzTol, CrashTol)) => CarriedDualQc
 
 =============================================================================

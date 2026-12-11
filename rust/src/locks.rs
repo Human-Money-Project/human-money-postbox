@@ -266,20 +266,22 @@ struct ConflictQcScope<'a> {
 
 enum GroupQcResolution {
     StrictWinner(Box<LockEntry>),
-    EqualRevTie,
+    DualQc,
     NoQc,
 }
 
-fn max_valid_qc_rev_for_conflict(
+fn has_valid_qc_for_conflict(
     entry: &LockEntry,
     entry_hash: [u8; 32],
     qcs: &[QuorumCertificate],
     scope: &ConflictQcScope<'_>,
-) -> Option<u64> {
-    let manifest = scope.active_manifest?;
+) -> bool {
+    let Some(manifest) = scope.active_manifest else {
+        return false;
+    };
     let min_rev = scope.origin_rev.max(1);
     if min_rev > scope.current_revision {
-        return None;
+        return false;
     }
     for r in (min_rev..=scope.current_revision).rev() {
         let Ok(comm_r) = manifest.committee_for_revision(r) else {
@@ -302,10 +304,10 @@ fn max_valid_qc_rev_for_conflict(
                     .is_ok()
         });
         if matched {
-            return Some(r);
+            return true;
         }
     }
-    None
+    false
 }
 
 fn resolve_strict_qc_winner(
@@ -316,33 +318,17 @@ fn resolve_strict_qc_winner(
     if qcs.is_empty() {
         return GroupQcResolution::NoQc;
     }
-    let mut best_rev: Option<u64> = None;
-    let mut best_entries: Vec<LockEntry> = Vec::new();
+    let mut matched_entries: Vec<LockEntry> = Vec::new();
     for entry in entries {
         if let Ok(eh) = entry.entry_hash() {
-            if let Some(rev) = max_valid_qc_rev_for_conflict(entry, eh, qcs, scope) {
-                match best_rev {
-                    Some(cur) if rev > cur => {
-                        best_rev = Some(rev);
-                        best_entries = vec![entry.clone()];
-                    }
-                    Some(cur) if rev == cur => {
-                        best_entries.push(entry.clone());
-                    }
-                    None => {
-                        best_rev = Some(rev);
-                        best_entries = vec![entry.clone()];
-                    }
-                    _ => {}
-                }
+            if has_valid_qc_for_conflict(entry, eh, qcs, scope) {
+                matched_entries.push(entry.clone());
             }
         }
     }
-    match (best_rev, best_entries.len()) {
-        (Some(_), 1) => {
-            GroupQcResolution::StrictWinner(Box::new(best_entries.into_iter().next().unwrap()))
-        }
-        (Some(_), n) if n >= 2 => GroupQcResolution::EqualRevTie,
+    match matched_entries.len() {
+        1 => GroupQcResolution::StrictWinner(Box::new(matched_entries.into_iter().next().unwrap())),
+        n if n >= 2 => GroupQcResolution::DualQc,
         _ => GroupQcResolution::NoQc,
     }
 }
@@ -1606,9 +1592,7 @@ impl SyncDb {
                                         )),
                                     )]
                                 }
-                                GroupQcResolution::EqualRevTie | GroupQcResolution::NoQc => {
-                                    Vec::new()
-                                }
+                                GroupQcResolution::DualQc | GroupQcResolution::NoQc => Vec::new(),
                             }
                         } else {
                             Vec::new()
@@ -1695,8 +1679,7 @@ impl SyncDb {
                                         &ascope,
                                     ) {
                                         GroupQcResolution::StrictWinner(anc) => *anc,
-                                        GroupQcResolution::EqualRevTie
-                                        | GroupQcResolution::NoQc => {
+                                        GroupQcResolution::DualQc | GroupQcResolution::NoQc => {
                                             chain_ok = false;
                                             break;
                                         }
@@ -1817,24 +1800,128 @@ impl SyncDb {
                     };
                 if let Some(claimed_slot) = claimed_slot_opt {
                     if claimed_slot != entry.slot {
-                        if !slot_already_exists {
-                            return Ok(LockBatchTxOutcome::OutputBranchClaimed {
-                                parent_slot: parent_slot_hex,
-                                output_branch: entry.output_branch,
-                            });
-                        }
                         let c_key = bucket_slot_key(bucket_hex, &hex::encode(claimed_slot));
-                        let claimed_in_resolved_conflict =
-                            match conflicts_tbl.get(c_key.as_str())? {
-                                Some(cg) => LockEntryStorageExt::decode_conflict_group(cg.value())?
-                                    .resolved_winner
-                                    .is_some(),
-                                None => false,
+                        let claimed_in_conflicts = conflicts_tbl.get(c_key.as_str())?.is_some();
+                        let claimed_in_entries_raw =
+                            entries_tbl.get(c_key.as_str())?.map(|g| g.value().to_vec());
+                        if batch_accepted.contains_key(&claimed_slot) {
+                            rival_slot_in_entries = true;
+                        } else if let Some(stored_claimed_bytes) = claimed_in_entries_raw {
+                            let stored_claimed = LockEntry::from_wire_bytes(&stored_claimed_bytes)
+                                .map_err(|e| DbError::Backend(e.to_string()))?;
+                            let stored_claimed_hash = stored_claimed
+                                .entry_hash()
+                                .map_err(|e| DbError::Backend(e.to_string()))?;
+                            let inc_eh_tmp =
+                                entry.entry_hash().map_err(|e| DbError::http(400, e))?;
+                            let e_conflict_opt = conflicts_tbl
+                                .get(e_key.as_str())?
+                                .map(|g| g.value().to_vec());
+                            let promoted_seq_dual_qc = if let Some(ref cg_bytes) = e_conflict_opt {
+                                let edec = LockEntryStorageExt::decode_conflict_group(cg_bytes)?;
+                                let e_scope = ConflictQcScope {
+                                    active_manifest: active_manifest.as_ref(),
+                                    anchor_id: &bucket.anchor_id,
+                                    retain_until_quarter: bucket.retain_until_quarter,
+                                    origin_rev: edec.origin_rev,
+                                    current_revision,
+                                };
+                                has_valid_qc_for_conflict(
+                                    entry,
+                                    inc_eh_tmp,
+                                    &req.quorum_certificates,
+                                    &e_scope,
+                                )
+                            } else {
+                                false
                             };
-                        if batch_accepted.contains_key(&claimed_slot)
-                            || entries_tbl.get(c_key.as_str())?.is_some()
-                            || claimed_in_resolved_conflict
-                        {
+                            let clean_simul_dual_qc = !promoted_seq_dual_qc
+                                && has_valid_qc_for_entry(
+                                    &stored_claimed,
+                                    stored_claimed_hash,
+                                    &req.quorum_certificates,
+                                    active_committee.as_ref(),
+                                    &bucket.anchor_id,
+                                    bucket.retain_until_quarter,
+                                    current_revision,
+                                )
+                                && has_valid_qc_for_entry(
+                                    entry,
+                                    inc_eh_tmp,
+                                    &req.quorum_certificates,
+                                    active_committee.as_ref(),
+                                    &bucket.anchor_id,
+                                    bucket.retain_until_quarter,
+                                    current_revision,
+                                );
+                            if promoted_seq_dual_qc || clean_simul_dual_qc {
+                                entries_tbl.remove(c_key.as_str())?;
+                                let ck_encoded = LockEntryStorageExt::encode_conflict_group(
+                                    current_revision,
+                                    ConflictProvenance::DualQcLocked,
+                                    None,
+                                    std::slice::from_ref(&stored_claimed),
+                                )?;
+                                conflicts_tbl.insert(c_key.as_str(), ck_encoded.as_slice())?;
+                                let inc_wire_tmp =
+                                    entry.to_wire_bytes().map_err(|e| DbError::http(400, e))?;
+                                if let Some(existing_e) = e_conflict_opt {
+                                    let mut edec =
+                                        LockEntryStorageExt::decode_conflict_group(&existing_e)?;
+                                    if !edec.entries.iter().any(|st| {
+                                        st.to_wire_bytes()
+                                            .map(|w| {
+                                                w[..LOCK_ENTRY_IDENTITY_LEN]
+                                                    == inc_wire_tmp[..LOCK_ENTRY_IDENTITY_LEN]
+                                            })
+                                            .unwrap_or(false)
+                                    }) {
+                                        edec.entries.push(entry.clone());
+                                        edec.entries
+                                            .sort_by_key(|e| e.entry_hash().unwrap_or([0; 32]));
+                                    }
+                                    let ek_encoded = LockEntryStorageExt::encode_conflict_group(
+                                        edec.origin_rev,
+                                        ConflictProvenance::DualQcLocked,
+                                        None,
+                                        &edec.entries,
+                                    )?;
+                                    conflicts_tbl.insert(e_key.as_str(), ek_encoded.as_slice())?;
+                                } else if entries_tbl.get(e_key.as_str())?.is_none()
+                                    && bucket.entry_count < max_bucket_entries
+                                {
+                                    let ek_encoded = LockEntryStorageExt::encode_conflict_group(
+                                        current_revision,
+                                        ConflictProvenance::DualQcLocked,
+                                        None,
+                                        std::slice::from_ref(entry),
+                                    )?;
+                                    conflicts_tbl.insert(e_key.as_str(), ek_encoded.as_slice())?;
+                                    let file_hex =
+                                        hex::encode(derive_slot_file_id(&entry.slot, &lock_pub));
+                                    let f_key = file_index_key(&quarter_str, bucket_hex, &file_hex);
+                                    file_idx.insert(f_key.as_str(), e_key.as_bytes())?;
+                                    used_inodes = used_inodes.saturating_add(1);
+                                    bucket.entry_count = bucket.entry_count.saturating_add(1);
+                                }
+                                conflict = Some(Box::new(PendingConflict {
+                                    idx,
+                                    slot: entry.slot,
+                                    receipt: PendingReceipt {
+                                        kind: LockReceiptKind::ConflictSeen,
+                                        slot: stored_claimed.slot,
+                                        child_lock: stored_claimed.child_lock,
+                                        entry_hash: stored_claimed_hash,
+                                        write_seq: bucket.write_seq,
+                                        bucket_head: bucket.bucket_head,
+                                    },
+                                    stored_hex: hex::encode(&stored_claimed_bytes),
+                                }));
+                                break;
+                            } else {
+                                rival_slot_in_entries = true;
+                            }
+                        } else if !claimed_in_conflicts {
                             rival_slot_in_entries = true;
                         }
                     }
@@ -1890,15 +1977,6 @@ impl SyncDb {
                     }
                 }
                 if !distinct_rivals.is_empty() {
-                    if distinct_rivals
-                        .iter()
-                        .any(|(_, _, _, r_win, _, _)| r_win.is_some())
-                    {
-                        return Ok(LockBatchTxOutcome::OutputBranchClaimed {
-                            parent_slot: parent_slot_hex,
-                            output_branch: entry.output_branch,
-                        });
-                    }
                     let make_rival_pending = |re: &LockEntry| -> Result<PendingConflict, DbError> {
                         let re_wire = re
                             .to_wire_bytes()
@@ -1940,15 +2018,21 @@ impl SyncDb {
                         origin_rev: e_origin_rev,
                         current_revision,
                     };
-                    let inc_qc_rev = max_valid_qc_rev_for_conflict(
+                    let inc_has_qc = has_valid_qc_for_conflict(
                         entry,
                         incoming_entry_hash,
                         &req.quorum_certificates,
                         &e_scope,
                     );
-                    let mut max_riv_qc_rev: Option<u64> = None;
-                    let mut max_rival_indices: Vec<usize> = Vec::new();
-                    for (ri, (_, r_orig_rev, _, _, re, _)) in distinct_rivals.iter().enumerate() {
+                    let mut qc_rival_indices: Vec<usize> = Vec::new();
+                    let mut any_rival_resolved = false;
+                    for (ri, (_, r_orig_rev, _, r_win, re, _)) in distinct_rivals.iter().enumerate()
+                    {
+                        if r_win.is_some() {
+                            any_rival_resolved = true;
+                            qc_rival_indices.push(ri);
+                            continue;
+                        }
                         let re_hash = re
                             .entry_hash()
                             .map_err(|e| DbError::Backend(e.to_string()))?;
@@ -1959,93 +2043,97 @@ impl SyncDb {
                             origin_rev: *r_orig_rev,
                             current_revision,
                         };
-                        if let Some(rr) = max_valid_qc_rev_for_conflict(
+                        if has_valid_qc_for_conflict(
                             re,
                             re_hash,
                             &req.quorum_certificates,
                             &r_scope,
                         ) {
-                            match max_riv_qc_rev {
-                                None => {
-                                    max_riv_qc_rev = Some(rr);
-                                    max_rival_indices.push(ri);
-                                }
-                                Some(best) if rr > best => {
-                                    max_riv_qc_rev = Some(rr);
-                                    max_rival_indices.clear();
-                                    max_rival_indices.push(ri);
-                                }
-                                Some(best) if rr == best => {
-                                    max_rival_indices.push(ri);
-                                }
-                                Some(_) => {}
-                            }
+                            qc_rival_indices.push(ri);
                         }
                     }
-                    if let Some(max_rr) = max_riv_qc_rev {
-                        let lead_re = distinct_rivals[max_rival_indices[0]].4.clone();
-                        if inc_qc_rev == Some(max_rr) {
-                            for &ri in &max_rival_indices {
-                                let (ref rk, r_orig_rev, _, _, _, ref r_entries) =
-                                    distinct_rivals[ri];
-                                let rk_encoded = LockEntryStorageExt::encode_conflict_group(
-                                    r_orig_rev,
-                                    ConflictProvenance::DualQcLocked,
-                                    None,
-                                    r_entries,
-                                )?;
-                                conflicts_tbl.insert(rk.as_str(), rk_encoded.as_slice())?;
+                    if inc_has_qc && !qc_rival_indices.is_empty() {
+                        let lead_re = distinct_rivals[qc_rival_indices[0]].4.clone();
+                        for &ri in &qc_rival_indices {
+                            let (ref rk, r_orig_rev, _, _, _, ref r_entries) = distinct_rivals[ri];
+                            let rk_encoded = LockEntryStorageExt::encode_conflict_group(
+                                r_orig_rev,
+                                ConflictProvenance::DualQcLocked,
+                                None,
+                                r_entries,
+                            )?;
+                            conflicts_tbl.insert(rk.as_str(), rk_encoded.as_slice())?;
+                        }
+                        let existing_e_opt = conflicts_tbl
+                            .get(e_key.as_str())?
+                            .map(|g| g.value().to_vec());
+                        let stored_e_opt =
+                            entries_tbl.get(e_key.as_str())?.map(|g| g.value().to_vec());
+                        if let Some(existing_e) = existing_e_opt {
+                            let mut edec = LockEntryStorageExt::decode_conflict_group(&existing_e)?;
+                            if !edec.entries.iter().any(|st| {
+                                st.to_wire_bytes()
+                                    .map(|w| {
+                                        w[..LOCK_ENTRY_IDENTITY_LEN]
+                                            == incoming_wire[..LOCK_ENTRY_IDENTITY_LEN]
+                                    })
+                                    .unwrap_or(false)
+                            }) {
+                                edec.entries.push(entry.clone());
+                                edec.entries
+                                    .sort_by_key(|e| e.entry_hash().unwrap_or([0; 32]));
                             }
-                            let existing_e_opt = conflicts_tbl
-                                .get(e_key.as_str())?
-                                .map(|g| g.value().to_vec());
-                            if let Some(existing_e) = existing_e_opt {
-                                let mut edec =
-                                    LockEntryStorageExt::decode_conflict_group(&existing_e)?;
-                                if !edec.entries.iter().any(|st| {
-                                    st.to_wire_bytes()
-                                        .map(|w| {
-                                            w[..LOCK_ENTRY_IDENTITY_LEN]
-                                                == incoming_wire[..LOCK_ENTRY_IDENTITY_LEN]
-                                        })
-                                        .unwrap_or(false)
-                                }) {
-                                    edec.entries.push(entry.clone());
-                                    edec.entries
-                                        .sort_by_key(|e| e.entry_hash().unwrap_or([0; 32]));
-                                }
-                                let ek_encoded = LockEntryStorageExt::encode_conflict_group(
-                                    edec.origin_rev,
-                                    ConflictProvenance::DualQcLocked,
-                                    None,
-                                    &edec.entries,
-                                )?;
-                                conflicts_tbl.insert(e_key.as_str(), ek_encoded.as_slice())?;
-                            } else if entries_tbl.get(e_key.as_str())?.is_none()
-                                && bucket.entry_count < max_bucket_entries
+                            let ek_encoded = LockEntryStorageExt::encode_conflict_group(
+                                edec.origin_rev,
+                                ConflictProvenance::DualQcLocked,
+                                None,
+                                &edec.entries,
+                            )?;
+                            conflicts_tbl.insert(e_key.as_str(), ek_encoded.as_slice())?;
+                        } else if let Some(stored_e_bytes) = stored_e_opt {
+                            let stored_e = LockEntry::from_wire_bytes(&stored_e_bytes)
+                                .map_err(|e| DbError::Backend(e.to_string()))?;
+                            let mut grp = vec![stored_e];
+                            if stored_e_bytes[..LOCK_ENTRY_IDENTITY_LEN]
+                                != incoming_wire[..LOCK_ENTRY_IDENTITY_LEN]
                             {
-                                let ek_encoded = LockEntryStorageExt::encode_conflict_group(
-                                    current_revision,
-                                    ConflictProvenance::DualQcLocked,
-                                    None,
-                                    std::slice::from_ref(entry),
-                                )?;
-                                conflicts_tbl.insert(e_key.as_str(), ek_encoded.as_slice())?;
-                                let file_hex =
-                                    hex::encode(derive_slot_file_id(&entry.slot, &lock_pub));
-                                let f_key = file_index_key(&quarter_str, bucket_hex, &file_hex);
-                                file_idx.insert(f_key.as_str(), e_key.as_bytes())?;
-                                used_inodes = used_inodes.saturating_add(1);
-                                bucket.entry_count = bucket.entry_count.saturating_add(1);
+                                grp.push(entry.clone());
+                                grp.sort_by_key(|e| e.entry_hash().unwrap_or([0; 32]));
                             }
-                            conflict = Some(Box::new(make_rival_pending(&lead_re)?));
-                            break;
+                            entries_tbl.remove(e_key.as_str())?;
+                            let ek_encoded = LockEntryStorageExt::encode_conflict_group(
+                                current_revision,
+                                ConflictProvenance::DualQcLocked,
+                                None,
+                                &grp,
+                            )?;
+                            conflicts_tbl.insert(e_key.as_str(), ek_encoded.as_slice())?;
+                        } else if bucket.entry_count < max_bucket_entries {
+                            let ek_encoded = LockEntryStorageExt::encode_conflict_group(
+                                current_revision,
+                                ConflictProvenance::DualQcLocked,
+                                None,
+                                std::slice::from_ref(entry),
+                            )?;
+                            conflicts_tbl.insert(e_key.as_str(), ek_encoded.as_slice())?;
+                            let file_hex = hex::encode(derive_slot_file_id(&entry.slot, &lock_pub));
+                            let f_key = file_index_key(&quarter_str, bucket_hex, &file_hex);
+                            file_idx.insert(f_key.as_str(), e_key.as_bytes())?;
+                            used_inodes = used_inodes.saturating_add(1);
+                            bucket.entry_count = bucket.entry_count.saturating_add(1);
                         }
-                        if inc_qc_rev.is_none_or(|ir| max_rr > ir) {
-                            conflict = Some(Box::new(make_rival_pending(&lead_re)?));
-                            break;
-                        }
-                    } else if inc_qc_rev.is_none() {
+                        conflict = Some(Box::new(make_rival_pending(&lead_re)?));
+                        break;
+                    } else if any_rival_resolved {
+                        return Ok(LockBatchTxOutcome::OutputBranchClaimed {
+                            parent_slot: parent_slot_hex,
+                            output_branch: entry.output_branch,
+                        });
+                    } else if !qc_rival_indices.is_empty() {
+                        let lead_re = distinct_rivals[qc_rival_indices[0]].4.clone();
+                        conflict = Some(Box::new(make_rival_pending(&lead_re)?));
+                        break;
+                    } else if !inc_has_qc {
                         // DESIGN INTENT (#14): cross-slot conflicts stay unindexed; prevented by resolve_import_union + causal parent binding.
                         if !slot_already_exists {
                             return Ok(LockBatchTxOutcome::OutputBranchClaimed {
@@ -2120,30 +2208,26 @@ impl SyncDb {
                     origin_rev,
                     current_revision,
                 };
-                let inc_qc_rev = max_valid_qc_rev_for_conflict(
+                let inc_has_qc = has_valid_qc_for_conflict(
                     entry,
                     incoming_entry_hash,
                     &req.quorum_certificates,
                     &scope,
                 );
-                let best_rival_qc_rev = group
-                    .iter()
-                    .filter_map(|stored| {
-                        stored.entry_hash().ok().and_then(|sh| {
-                            if sh == incoming_entry_hash {
-                                None
-                            } else {
-                                max_valid_qc_rev_for_conflict(
-                                    stored,
-                                    sh,
-                                    &req.quorum_certificates,
-                                    &scope,
-                                )
-                            }
-                        })
+                let rival_has_qc = group.iter().any(|stored| {
+                    stored.entry_hash().ok().is_some_and(|sh| {
+                        sh != incoming_entry_hash
+                            && has_valid_qc_for_conflict(
+                                stored,
+                                sh,
+                                &req.quorum_certificates,
+                                &scope,
+                            )
                     })
-                    .max();
-                if matches!((inc_qc_rev, best_rival_qc_rev), (Some(a), Some(b)) if a == b) {
+                });
+                if inc_has_qc
+                    && (rival_has_qc || resolved_winner.is_some_and(|w| w != incoming_entry_hash))
+                {
                     if !already_present {
                         group.push(entry.clone());
                         group.sort_by_key(|e| e.entry_hash().unwrap_or([0; 32]));
@@ -2165,8 +2249,8 @@ impl SyncDb {
                 }
                 let strict_qc_win = resolved_winner
                     .is_none_or(|win_eh| win_eh == incoming_entry_hash)
-                    && inc_qc_rev.is_some()
-                    && best_rival_qc_rev.is_none_or(|riv_rev| inc_qc_rev.unwrap() > riv_rev)
+                    && inc_has_qc
+                    && !rival_has_qc
                     && !distinct_rival_blocks;
                 let can_promote_single = resolved_winner
                     .is_none_or(|win_eh| win_eh == incoming_entry_hash)
@@ -2346,17 +2430,31 @@ impl SyncDb {
                             bucket.retain_until_quarter,
                             current_revision,
                         );
-                        let incoming_has_qc = !stored_has_qc
-                            && has_valid_qc_for_entry(
-                                entry,
-                                incoming_entry_hash,
-                                &req.quorum_certificates,
-                                active_committee.as_ref(),
-                                &bucket.anchor_id,
-                                bucket.retain_until_quarter,
+                        let raw_incoming_has_qc = has_valid_qc_for_entry(
+                            entry,
+                            incoming_entry_hash,
+                            &req.quorum_certificates,
+                            active_committee.as_ref(),
+                            &bucket.anchor_id,
+                            bucket.retain_until_quarter,
+                            current_revision,
+                        );
+                        if stored_has_qc && raw_incoming_has_qc {
+                            entries_tbl.remove(e_key.as_str())?;
+                            let file_hex = hex::encode(derive_slot_file_id(&entry.slot, &lock_pub));
+                            let f_key = file_index_key(&quarter_str, bucket_hex, &file_hex);
+                            file_idx.insert(f_key.as_str(), e_key.as_bytes())?;
+
+                            let mut group = vec![stored_entry, entry.clone()];
+                            group.sort_by_key(|e| e.entry_hash().unwrap_or([0; 32]));
+                            let encoded = LockEntryStorageExt::encode_conflict_group(
                                 current_revision,
-                            );
-                        if incoming_has_qc {
+                                ConflictProvenance::DualQcLocked,
+                                None,
+                                &group,
+                            )?;
+                            conflicts_tbl.insert(e_key.as_str(), encoded.as_slice())?;
+                        } else if !stored_has_qc && raw_incoming_has_qc {
                             // Promote to LOCK_CONFLICTS preserving A and B without altering
                             // write_seq/bucket_head and NEVER signing FirstWrite for B.
                             entries_tbl.remove(e_key.as_str())?;
@@ -4238,5 +4336,410 @@ mod tests {
         assert_eq!(fresh_decoded.origin_rev, 2);
         assert_eq!(fresh_decoded.resolved_winner, None);
         assert_eq!(fresh_decoded.entries.len(), 2);
+    }
+
+    fn mk_test_qc(
+        sks: &[&SigningKey],
+        aid: [u8; 32],
+        quarter: u16,
+        entry: &LockEntry,
+        rev: u64,
+    ) -> QuorumCertificate {
+        let eh = entry.entry_hash().unwrap();
+        let receipts = sks
+            .iter()
+            .map(|sk| {
+                let lp = sk.verifying_key().to_bytes();
+                let mut r = LockReceipt {
+                    kind: LockReceiptKind::FirstWrite,
+                    lock_pub: lp,
+                    bucket: derive_bucket(&aid, &lp),
+                    slot: entry.slot,
+                    child_lock: entry.child_lock,
+                    entry_hash: eh,
+                    retain_until_quarter: quarter,
+                    manifest_revision: rev,
+                    write_seq: 1,
+                    bucket_head: [0x11; 32],
+                    recipient_nonce: [0x12; 32],
+                    sig: [0; 64],
+                };
+                r.sig = sk.sign(&r.digest()).to_bytes();
+                r
+            })
+            .collect();
+        QuorumCertificate {
+            slot: entry.slot,
+            child_lock: entry.child_lock,
+            receipts,
+        }
+    }
+
+    #[test]
+    fn w8_10a_sequential_same_slot_dual_qc_locks_after_earlier_winner() {
+        let now = 1_761_000_000u64;
+        let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
+        let cfg = Config::default();
+        let (_d1, _d2, _d3, db1, _db2, _db3, aid, _rev1, rev2, c_sk, a_sk, m_sk, sk1, sk2, _) =
+            build_two_rev_outage_fixture(now, quarter);
+        let bkt = derive_bucket(&aid, &rev2.servers[0].lock_pub);
+        let r0_sk = SigningKey::from_bytes(&[131u8; 32]);
+        let slot = derive_slot(&aid, &[0xF1; 32]);
+        let ea = mk_test_entry_at_depth(aid, slot, [0; 32], 0, 0x11, &r0_sk, &a_sk, Some(&c_sk), 0);
+        let eb = mk_test_entry_at_depth(aid, slot, [0; 32], 0, 0x12, &r0_sk, &m_sk, Some(&c_sk), 0);
+        let qc_a = mk_test_qc(&[&sk1, &sk2], aid, quarter, &ea, 1);
+        let qc_b = mk_test_qc(&[&sk1, &sk2], aid, quarter, &eb, 2);
+        let key = bucket_slot_key(&hex::encode(bkt), &hex::encode(slot));
+        {
+            let wt = db1.raw_db().begin_write().unwrap();
+            let mut ctbl = wt.open_table(LOCK_CONFLICTS).unwrap();
+            let mut grp = vec![ea.clone(), eb.clone()];
+            grp.sort_by_key(|e| e.entry_hash().unwrap());
+            let enc = crate::lock_rotation::LockEntryStorageExt::encode_conflict_group(
+                1,
+                ConflictProvenance::RootConflict,
+                None,
+                &grp,
+            )
+            .unwrap();
+            ctbl.insert(key.as_str(), enc.as_slice()).unwrap();
+            drop(ctbl);
+            wt.commit().unwrap();
+        }
+        // Step 1: Bob resolves [A, B] sequentially with QC_rev2(B) -> resolved_winner = Some(eb)
+        let (c1, _) = db1
+            .process_lock_batch(
+                &cfg,
+                LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt,
+                    recipient_nonce: [0x11; 32],
+                    entries: vec![eb.to_wire_hex().unwrap()],
+                    manifest: None,
+                    genesis_ticket: None,
+                    known_head_receipt: None,
+                    quorum_certificates: vec![qc_b],
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(c1, 200);
+        // Step 2: Alice later submits A with QC_rev1(A) WITHOUT Bob's QC -> must lock DualQcLocked!
+        let (c2, v2) = db1
+            .process_lock_batch(
+                &cfg,
+                LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt,
+                    recipient_nonce: [0x12; 32],
+                    entries: vec![ea.to_wire_hex().unwrap()],
+                    manifest: None,
+                    genesis_ticket: None,
+                    known_head_receipt: None,
+                    quorum_certificates: vec![qc_a],
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(c2, 200);
+        assert_eq!(v2["status"], "conflict");
+        let rt = db1.raw_db().begin_read().unwrap();
+        let dec = crate::lock_rotation::LockEntryStorageExt::decode_conflict_group(
+            rt.open_table(LOCK_CONFLICTS)
+                .unwrap()
+                .get(key.as_str())
+                .unwrap()
+                .unwrap()
+                .value(),
+        )
+        .unwrap();
+        assert_eq!(dec.provenance, ConflictProvenance::DualQcLocked);
+        assert_eq!(dec.resolved_winner, None);
+    }
+
+    #[test]
+    fn w8_10a_sequential_cross_slot_dual_qc_escalates_instead_of_409() {
+        let now = 1_761_000_000u64;
+        let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
+        let cfg = Config::default();
+        let (_d1, _d2, _d3, db1, _db2, _db3, aid, _rev1, rev2, c_sk, a_sk, m_sk, sk1, sk2, _) =
+            build_two_rev_outage_fixture(now, quarter);
+        let bkt = derive_bucket(&aid, &rev2.servers[0].lock_pub);
+        let r0_sk = SigningKey::from_bytes(&[132u8; 32]);
+        let p_sk = SigningKey::from_bytes(&[133u8; 32]);
+        let slot_p = derive_slot(&aid, &[0xF2; 32]);
+        let slot_a = derive_slot(&aid, &[0xF3; 32]);
+        let slot_b = derive_slot(&aid, &[0xF4; 32]);
+        let ep =
+            mk_test_entry_at_depth(aid, slot_p, [0; 32], 0, 0x21, &r0_sk, &p_sk, Some(&c_sk), 0);
+        let ea = mk_test_entry_at_depth(aid, slot_a, slot_p, 1, 0x22, &p_sk, &a_sk, None, 0);
+        let eb = mk_test_entry_at_depth(aid, slot_b, slot_p, 1, 0x23, &p_sk, &m_sk, None, 0);
+        let (cp, _) = db1
+            .process_lock_batch(
+                &cfg,
+                LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt,
+                    recipient_nonce: [0x21; 32],
+                    entries: vec![ep.to_wire_hex().unwrap()],
+                    manifest: None,
+                    genesis_ticket: None,
+                    known_head_receipt: None,
+                    quorum_certificates: vec![],
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(cp, 200);
+        let key_a = bucket_slot_key(&hex::encode(bkt), &hex::encode(slot_a));
+        let key_b = bucket_slot_key(&hex::encode(bkt), &hex::encode(slot_b));
+        let claim_k =
+            output_claim_key(&hex::encode(bkt), &hex::encode(ep.entry_hash().unwrap()), 0);
+        {
+            let wt = db1.raw_db().begin_write().unwrap();
+            let enc = crate::lock_rotation::LockEntryStorageExt::encode_conflict_group(
+                1,
+                ConflictProvenance::RootConflict,
+                Some(ea.entry_hash().unwrap()),
+                std::slice::from_ref(&ea),
+            )
+            .unwrap();
+            wt.open_table(LOCK_CONFLICTS)
+                .unwrap()
+                .insert(key_a.as_str(), enc.as_slice())
+                .unwrap();
+            wt.open_table(LOCK_OUTPUT_CLAIMS)
+                .unwrap()
+                .insert(claim_k.as_str(), slot_a.as_slice())
+                .unwrap();
+            wt.commit().unwrap();
+        }
+        // Negative baseline: non-QC slot_b still returns 409 OutputBranchClaimed.
+        let (c409, v409) = db1
+            .process_lock_batch(
+                &cfg,
+                LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt,
+                    recipient_nonce: [0x22; 32],
+                    entries: vec![eb.to_wire_hex().unwrap()],
+                    manifest: None,
+                    genesis_ticket: None,
+                    known_head_receipt: None,
+                    quorum_certificates: vec![],
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(c409, 409);
+        assert_eq!(v409["error"], "output_branch_already_claimed");
+
+        // Sequential cross-slot Dual-QC: slot_b with QC_rev2(eb) escalates BOTH to DualQcLocked.
+        let qc_b = mk_test_qc(&[&sk1, &sk2], aid, quarter, &eb, 2);
+        let (c2, v2) = db1
+            .process_lock_batch(
+                &cfg,
+                LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt,
+                    recipient_nonce: [0x23; 32],
+                    entries: vec![eb.to_wire_hex().unwrap()],
+                    manifest: None,
+                    genesis_ticket: None,
+                    known_head_receipt: None,
+                    quorum_certificates: vec![qc_b],
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(c2, 200);
+        assert_eq!(v2["status"], "conflict");
+        let rt = db1.raw_db().begin_read().unwrap();
+        let ctbl = rt.open_table(LOCK_CONFLICTS).unwrap();
+        for k in [&key_a, &key_b] {
+            let dec = crate::lock_rotation::LockEntryStorageExt::decode_conflict_group(
+                ctbl.get(k.as_str()).unwrap().unwrap().value(),
+            )
+            .unwrap();
+            assert_eq!(dec.provenance, ConflictProvenance::DualQcLocked);
+            assert_eq!(dec.resolved_winner, None);
+        }
+    }
+
+    #[test]
+    fn w8_10a_simultaneous_dual_qc_on_clean_lock_entry_demotes_to_dual_qc_locked() {
+        let now = 1_761_000_000u64;
+        let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
+        let cfg = Config::default();
+        let (_d1, _d2, _d3, db1, _db2, _db3, aid, _rev1, rev2, c_sk, a_sk, m_sk, sk1, sk2, _) =
+            build_two_rev_outage_fixture(now, quarter);
+        let bkt = derive_bucket(&aid, &rev2.servers[0].lock_pub);
+        let r0_sk = SigningKey::from_bytes(&[134u8; 32]);
+        let slot = derive_slot(&aid, &[0xF5; 32]);
+        let ea = mk_test_entry_at_depth(aid, slot, [0; 32], 0, 0x31, &r0_sk, &a_sk, Some(&c_sk), 0);
+        let eb = mk_test_entry_at_depth(aid, slot, [0; 32], 0, 0x32, &r0_sk, &m_sk, Some(&c_sk), 0);
+        let (c1, _) = db1
+            .process_lock_batch(
+                &cfg,
+                LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt,
+                    recipient_nonce: [0x31; 32],
+                    entries: vec![ea.to_wire_hex().unwrap()],
+                    manifest: None,
+                    genesis_ticket: None,
+                    known_head_receipt: None,
+                    quorum_certificates: vec![],
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(c1, 200);
+        let qc_a = mk_test_qc(&[&sk1, &sk2], aid, quarter, &ea, 2);
+        let qc_b = mk_test_qc(&[&sk1, &sk2], aid, quarter, &eb, 2);
+        let (c2, v2) = db1
+            .process_lock_batch(
+                &cfg,
+                LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt,
+                    recipient_nonce: [0x32; 32],
+                    entries: vec![eb.to_wire_hex().unwrap()],
+                    manifest: None,
+                    genesis_ticket: None,
+                    known_head_receipt: None,
+                    quorum_certificates: vec![qc_a, qc_b],
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(c2, 200);
+        assert_eq!(v2["status"], "conflict");
+        let rt = db1.raw_db().begin_read().unwrap();
+        let key = bucket_slot_key(&hex::encode(bkt), &hex::encode(slot));
+        assert!(rt
+            .open_table(LOCK_ENTRIES)
+            .unwrap()
+            .get(key.as_str())
+            .unwrap()
+            .is_none());
+        let dec = crate::lock_rotation::LockEntryStorageExt::decode_conflict_group(
+            rt.open_table(LOCK_CONFLICTS)
+                .unwrap()
+                .get(key.as_str())
+                .unwrap()
+                .unwrap()
+                .value(),
+        )
+        .unwrap();
+        assert_eq!(dec.provenance, ConflictProvenance::DualQcLocked);
+        assert_eq!(dec.resolved_winner, None);
+        assert_eq!(dec.entries.len(), 2);
+    }
+
+    #[test]
+    fn w8_10a_promoted_branch_and_clean_cross_slot_dual_qc_demote_entries() {
+        let now = 1_761_000_000u64;
+        let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
+        let cfg = Config::default();
+        let (_d1, _d2, _d3, db1, _db2, _db3, aid, _rev1, rev2, c_sk, a_sk, m_sk, sk1, sk2, _) =
+            build_two_rev_outage_fixture(now, quarter);
+        let bkt = derive_bucket(&aid, &rev2.servers[0].lock_pub);
+        let r0_sk = SigningKey::from_bytes(&[135u8; 32]);
+        let p_sk = SigningKey::from_bytes(&[136u8; 32]);
+        let slot_p = derive_slot(&aid, &[0xF6; 32]);
+        let slot_a = derive_slot(&aid, &[0xF7; 32]);
+        let slot_b = derive_slot(&aid, &[0xF8; 32]);
+        let ep =
+            mk_test_entry_at_depth(aid, slot_p, [0; 32], 0, 0x41, &r0_sk, &p_sk, Some(&c_sk), 0);
+        let ea = mk_test_entry_at_depth(aid, slot_a, slot_p, 1, 0x42, &p_sk, &a_sk, None, 0);
+        let eb = mk_test_entry_at_depth(aid, slot_b, slot_p, 1, 0x43, &p_sk, &m_sk, None, 0);
+        let (cp, _) = db1
+            .process_lock_batch(
+                &cfg,
+                LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt,
+                    recipient_nonce: [0x41; 32],
+                    entries: vec![ep.to_wire_hex().unwrap()],
+                    manifest: None,
+                    genesis_ticket: None,
+                    known_head_receipt: None,
+                    quorum_certificates: vec![],
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(cp, 200);
+        let key_a = bucket_slot_key(&hex::encode(bkt), &hex::encode(slot_a));
+        let key_b = bucket_slot_key(&hex::encode(bkt), &hex::encode(slot_b));
+        {
+            let wt = db1.raw_db().begin_write().unwrap();
+            let mut ctbl = wt.open_table(LOCK_CONFLICTS).unwrap();
+            for (k, e) in [(&key_a, &ea), (&key_b, &eb)] {
+                let enc = crate::lock_rotation::LockEntryStorageExt::encode_conflict_group(
+                    1,
+                    ConflictProvenance::RootConflict,
+                    None,
+                    std::slice::from_ref(e),
+                )
+                .unwrap();
+                ctbl.insert(k.as_str(), enc.as_slice()).unwrap();
+            }
+            drop(ctbl);
+            wt.commit().unwrap();
+        }
+        // Step 1: Bob promotes 1-entry slot_a into LOCK_ENTRIES via real process_lock_batch (can_promote_single)
+        let qc_a = mk_test_qc(&[&sk1, &sk2], aid, quarter, &ea, 1);
+        let (c1, v1) = db1
+            .process_lock_batch(
+                &cfg,
+                LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt,
+                    recipient_nonce: [0x42; 32],
+                    entries: vec![ea.to_wire_hex().unwrap()],
+                    manifest: None,
+                    genesis_ticket: None,
+                    known_head_receipt: None,
+                    quorum_certificates: vec![qc_a],
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(c1, 200);
+        assert_eq!(v1["status"], "ok");
+        // Step 2: Alice submits slot_b with QC_rev2(eb) -> must demote slot_a out of LOCK_ENTRIES & lock BOTH!
+        let qc_b = mk_test_qc(&[&sk1, &sk2], aid, quarter, &eb, 2);
+        let (c2, v2) = db1
+            .process_lock_batch(
+                &cfg,
+                LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt,
+                    recipient_nonce: [0x43; 32],
+                    entries: vec![eb.to_wire_hex().unwrap()],
+                    manifest: None,
+                    genesis_ticket: None,
+                    known_head_receipt: None,
+                    quorum_certificates: vec![qc_b],
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(c2, 200);
+        assert_eq!(v2["status"], "conflict");
+        let rt = db1.raw_db().begin_read().unwrap();
+        let etbl = rt.open_table(LOCK_ENTRIES).unwrap();
+        let ctbl = rt.open_table(LOCK_CONFLICTS).unwrap();
+        for k in [&key_a, &key_b] {
+            assert!(etbl.get(k.as_str()).unwrap().is_none());
+            let dec = crate::lock_rotation::LockEntryStorageExt::decode_conflict_group(
+                ctbl.get(k.as_str()).unwrap().unwrap().value(),
+            )
+            .unwrap();
+            assert_eq!(dec.provenance, ConflictProvenance::DualQcLocked);
+            assert_eq!(dec.resolved_winner, None);
+        }
     }
 }

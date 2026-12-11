@@ -4193,12 +4193,95 @@ B23_OUT="$(php -r '
   $aP = json_decode((string)@file_get_contents("$u4/anchors/$aidW6.bin"), true);
   $aR = json_decode((string)@file_get_contents("$ur/anchors/$aidW6.bin"), true);
 
+  // --- Wave-8 #9 & #10a/#10b PHP<->Rust Parity ---
+  // #9: Finalize unions proposal.cosigner_cosigs across stripped vs cosigned manifests on BOTH PHP & Rust.
+  $w8CosSk = sodium_crypto_sign_keypair();
+  $w8CosSec = sodium_crypto_sign_secretkey($w8CosSk);
+  $w8CosPub = bin2hex(sodium_crypto_sign_publickey($w8CosSk));
+  $synC1 = $mkSyn("W8_C1", "creator");
+  $synC2 = $mkSyn("W8_C2", "creator");
+  $synC3 = $mkSyn("W8_C3", ["cosigner" => 0]);
+  [$aidW8, $mW8_1] = $mkMan([$synC1["srv"], $synC2["srv"], $synC3["srv"]], 2, [$w8CosPub], ($now - 60) * 1000, $q, $cHex);
+  [$pW8Base, $pW8Dig] = $mkProp($aidW8, 1, 2, 2, [$s4, $sR], $q, $now - 260000, ["kind" => "creator"], $cSk);
+  $pW8Cos = $pW8Base;
+  $pW8Cos["cosigner_cosigs"] = [["cosigner_index" => 0, "sig" => bin2hex(sodium_crypto_sign_detached($pW8Dig, $w8CosSec))]];
+  $snW8 = [
+    $mkSynSnap($synC1, $aidW8, 1, $q, bin2hex($pW8Dig), null, $now - 260000, [], []),
+    $mkSynSnap($synC2, $aidW8, 1, $q, bin2hex($pW8Dig), null, $now - 260000, [], []),
+  ];
+  $acksW8 = []; $ishW8 = "";
+  foreach ([$u4, $ur] as $u) {
+    [, $iv] = $post("$u/sync.php?lock_import", json_encode(["anchor_id" => $aidW8, "active_manifest" => $mW8_1, "proposal" => $pW8Base, "snapshots" => $snW8, "quorum_certificates" => []]));
+    $ishW8 = $iv["import_ack"]["imported_state_hash"];
+    $acksW8[] = $iv["import_ack"];
+  }
+  $csW8 = [$mkCs($synC1, $aidW8, bin2hex($pW8Dig), 2, $ishW8, $now - 5), $mkCs($synC2, $aidW8, bin2hex($pW8Dig), 2, $ishW8, $now - 5)];
+  $mkW8Rev2 = static fn(array $prop) => ["revision" => 2, "threshold" => 2, "servers" => [$s4, $sR], "authority" => $mW8_1["authority"], "migration_chain" => [["anchor_id" => $aidW8, "genesis_manifest" => $mW8_1, "proposal" => $prop, "imported_state_hash" => $ishW8, "import_acks" => $acksW8, "commit_sigs" => $csW8]], "issued_at_ms" => $prop["proposed_at"] * 1000, "retain_until_quarter" => $q];
+  $mW8Strip = $mkW8Rev2($pW8Base);
+  $mW8Cos = $mkW8Rev2($pW8Cos);
+  [$w8fP1, ] = $post("$u4/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidW8, "new_manifest" => $mW8Strip, "import_snapshots" => $snW8, "import_quorum_certificates" => []]));
+  [$w8fR1, ] = $post("$ur/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidW8, "new_manifest" => $mW8Strip, "import_snapshots" => $snW8, "import_quorum_certificates" => []]));
+  [$w8fP2, ] = $post("$u4/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidW8, "new_manifest" => $mW8Cos, "import_snapshots" => [], "import_quorum_certificates" => []]));
+  [$w8fR2, ] = $post("$ur/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidW8, "new_manifest" => $mW8Cos, "import_snapshots" => [], "import_quorum_certificates" => []]));
+  $aW8P = json_decode((string)@file_get_contents("$u4/anchors/$aidW8.bin"), true);
+  $aW8R = json_decode((string)@file_get_contents("$ur/anchors/$aidW8.bin"), true);
+
+  // #10a + #10b: PHP<->Rust lock_import parity on cross-revision Dual-QC & 4-of-5 (E=5, FByz=2 -> k=3).
+  $s5 = [];
+  for ($i = 1; $i <= 5; $i++) $s5[] = $mkSyn("W8_F{$i}", "creator");
+  [$aidW8B, $mW8B_1] = $mkMan(array_map(static fn($x) => $x["srv"], $s5), 4, [], ($now - 120) * 1000, $q, $cHex);
+  [$pW8B_12, $pW8B_12Dig] = $mkProp($aidW8B, 1, 2, 4, $mW8B_1["servers"], $q, $now - 60, ["kind" => "creator"], $cSk);
+  $ishW8B_12 = str_repeat("cd", 32);
+  $acksW8B_12 = array_map(static fn($x) => $mkAck($x, $aidW8B, bin2hex($pW8B_12Dig), 2, $ishW8B_12, $q, $now - 59), $s5);
+  $csW8B_12 = array_map(static fn($x) => $mkCs($x, $aidW8B, bin2hex($pW8B_12Dig), 2, $ishW8B_12, $now - 58), array_slice($s5, 0, 4));
+  $mW8B_2 = ["revision" => 2, "threshold" => 4, "servers" => $mW8B_1["servers"], "authority" => $mW8B_1["authority"], "migration_chain" => [["anchor_id" => $aidW8B, "genesis_manifest" => $mW8B_1, "proposal" => $pW8B_12, "imported_state_hash" => $ishW8B_12, "import_acks" => $acksW8B_12, "commit_sigs" => $csW8B_12]], "issued_at_ms" => $pW8B_12["proposed_at"] * 1000, "retain_until_quarter" => $q];
+  [$pW8B_23, $pW8B_23Dig] = $mkProp($aidW8B, 2, 3, 2, [$s4, $sR], $q, $now - 260000, ["kind" => "creator"], $cSk);
+  $eW8A = $mkEntry($aidW8B, str_repeat("\x91", 32), str_repeat("\0", 32), 0, 0, str_repeat("\xa1", 32), $o0Sk, $o0Pk, $hPk($o1Pk), $cSk);
+  $eW8B = $mkEntry($aidW8B, str_repeat("\x91", 32), str_repeat("\0", 32), 0, 0, str_repeat("\xa2", 32), $o0Sk, $o0Pk, $hPk($o2Pk), $cSk);
+  $snW8B = [];
+  for ($i = 0; $i < 3; $i++) $snW8B[] = $mkSynSnap($s5[$i], $aidW8B, 2, $q, bin2hex($pW8B_23Dig), null, $now - 260000, [], [["origin_rev" => 1, "provenance" => "root_conflict", "entries" => [$eW8A, $eW8B]]]);
+  for ($i = 3; $i < 5; $i++) $snW8B[] = $mkSynSnap($s5[$i], $aidW8B, 2, $q, bin2hex($pW8B_23Dig), null, $now - 260000, [], [["origin_rev" => 2, "provenance" => "root_conflict", "entries" => [$eW8A, $eW8B]]]);
+  $mkQc5 = static fn(array $e, int $rev) => ["slot" => bin2hex($e["slot"]), "child_lock" => bin2hex($e["cl"]), "receipts" => array_map(static fn($x) => $mkSynRcpt($x, $aidW8B, $q, $rev, $e), array_slice($s5, 0, 4))];
+  $qcsW8B = [$mkQc5($eW8A, 1), $mkQc5($eW8B, 2)];
+  [$cW8BP, $vW8BP] = $post("$u4/sync.php?lock_import", json_encode(["anchor_id" => $aidW8B, "active_manifest" => $mW8B_2, "proposal" => $pW8B_23, "snapshots" => $snW8B, "quorum_certificates" => $qcsW8B]));
+  [$cW8BR, $vW8BR] = $post("$ur/sync.php?lock_import", json_encode(["anchor_id" => $aidW8B, "active_manifest" => $mW8B_2, "proposal" => $pW8B_23, "snapshots" => $snW8B, "quorum_certificates" => $qcsW8B]));
+  $ishW8B = $vW8BP["import_ack"]["imported_state_hash"] ?? "";
+  $mW8B_3 = ["revision" => 3, "threshold" => 2, "servers" => [$s4, $sR], "authority" => $mW8B_2["authority"], "migration_chain" => [$mW8B_2["migration_chain"][0], ["anchor_id" => $aidW8B, "genesis_manifest" => null, "proposal" => $pW8B_23, "imported_state_hash" => $ishW8B, "import_acks" => [$vW8BP["import_ack"], $vW8BR["import_ack"]], "commit_sigs" => array_map(static fn($x) => $mkCs($x, $aidW8B, bin2hex($pW8B_23Dig), 3, $ishW8B, $now - 5), array_slice($s5, 0, 4))]], "issued_at_ms" => $pW8B_23["proposed_at"] * 1000, "retain_until_quarter" => $q];
+  [$cW8BFinP, ] = $post("$u4/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidW8B, "new_manifest" => $mW8B_3, "import_snapshots" => $snW8B, "import_quorum_certificates" => $qcsW8B]));
+  $bW8BH = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidW8B) . hex2bin($s4["lock_pub"]));
+  $bW8BJ = json_decode((string)@file_get_contents("$tmp/b23_doc4/humoco_sync_data/.locks_meta/buckets/{$bW8BH}.json"), true) ?: [];
+  $w8Prov = $bW8BJ["conflicts"][bin2hex($eW8A["slot"])]["provenance"] ?? "none";
+
+  // #10a live ?lock PHP<->Rust parity: simultaneous clean cross-slot Dual-QC demotes both slots into dual_qc_locked
+  $synX1 = $mkSyn("W8_X1", "creator");
+  $synX2 = $mkSyn("W8_X2", "creator");
+  [$aidW8LP, $mW8LP] = $mkMan([$s4, $synX1["srv"], $synX2["srv"]], 2, [], ($now - 60) * 1000, $q, $cHex);
+  [$aidW8LR, $mW8LR] = $mkMan([$sR, $synX1["srv"], $synX2["srv"]], 2, [], ($now - 60) * 1000, $q, $cHex);
+  $runLiveDual = static function (string $url, string $aidHex, array $man, array $srv, string $ask, string $apk) use ($mkEntry, $issueT, $post, $mkSynRcpt, $synX1, $synX2, $o0Sk, $o0Pk, $o1Sk, $o1Pk, $o2Pk, $hPk, $cSk, $q): array {
+    $ep = $mkEntry($aidHex, str_repeat("\x95", 32), str_repeat("\0", 32), 0, 0, str_repeat("\xa5", 32), $o0Sk, $o0Pk, $hPk($o1Pk), $cSk);
+    $ea = $mkEntry($aidHex, str_repeat("\x96", 32), $ep["slot"], 0, 1, str_repeat("\xa6", 32), $o1Sk, $o1Pk, $hPk($o2Pk), null);
+    $eb = $mkEntry($aidHex, str_repeat("\x97", 32), $ep["slot"], 0, 1, str_repeat("\xa7", 32), $o1Sk, $o1Pk, $hPk($o2Pk), null);
+    $bkt = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidHex) . hex2bin($srv["lock_pub"]));
+    $tkt = $issueT($url, $ask, $apk, $aidHex, $q, null);
+    $post("$url/sync.php?lock", json_encode(["anchor_id" => $aidHex, "bucket" => $bkt, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$ep["hex"], $ea["hex"]], "manifest" => $man, "genesis_ticket" => $tkt]));
+    $qcA = ["slot" => bin2hex($ea["slot"]), "child_lock" => bin2hex($ea["cl"]), "receipts" => [$mkSynRcpt($synX1, $aidHex, $q, 1, $ea), $mkSynRcpt($synX2, $aidHex, $q, 1, $ea)]];
+    $qcB = ["slot" => bin2hex($eb["slot"]), "child_lock" => bin2hex($eb["cl"]), "receipts" => [$mkSynRcpt($synX1, $aidHex, $q, 1, $eb), $mkSynRcpt($synX2, $aidHex, $q, 1, $eb)]];
+    [$c, $v] = $post("$url/sync.php?lock", json_encode(["anchor_id" => $aidHex, "bucket" => $bkt, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$eb["hex"]], "quorum_certificates" => [$qcA, $qcB]]));
+    return [$c, $v["status"] ?? "", $bkt, bin2hex($ea["slot"]), bin2hex($eb["slot"])];
+  };
+  [$cDualP, $stDualP, $bW8LP, $slAP, $slBP] = $runLiveDual($u4, $aidW8LP, $mW8LP, $s4, $sk4, $pk4);
+  [$cDualR, $stDualR, , , ] = $runLiveDual($ur, $aidW8LR, $mW8LR, $sR, $skr, $pkr);
+  $bW8LJ = json_decode((string)@file_get_contents("$tmp/b23_doc4/humoco_sync_data/.locks_meta/buckets/{$bW8LP}.json"), true) ?: [];
+  $w8LiveDual = [$cDualP, $stDualP, $cDualR, $stDualR, !isset($bW8LJ["slots"][$slAP]), $bW8LJ["conflicts"][$slAP]["provenance"] ?? "", $bW8LJ["conflicts"][$slBP]["provenance"] ?? ""];
+
   echo json_encode([
     "b10b" => [$p23Code, $removedVetoCode, $activeVetoCode],
     "cosig_self_veto" => [$pSvCode, $cosigSelfVetoCode, stripos((string)($cosigSelfVetoBody["error"] ?? ""), "co-signed") !== false, $cosigOtherVetoCode],
     "b3" => [$cPhp23, $cRust23, $cFin23, $ish23 !== "" && $ish23 === ($vRust23["import_ack"]["imported_state_hash"] ?? ""), count($b4Json23["slots"] ?? []), count($b4Json23["conflicts"] ?? [])],
     "diff_parity" => [count($diffCases), $diffMismatches],
     "w6_04" => [$hbP, $hbR, $lockColdP, $lockColdR, $propColdP, $propColdR, $preColdP, $preColdR, $impColdP, $impColdR, ($impColdBodyP["status"] ?? "") === "imported", ($impColdBodyR["status"] ?? "") === "imported", $fP1, $fR1, $impPostP, $impPostR, $rawLockP === hex2bin($eW6["hex"]), $rawLockR === hex2bin($eW6["hex"]), $fP2, $fR2, count($aP["migration_chain"][0]["commit_sigs"] ?? []), count($aR["migration_chain"][0]["commit_sigs"] ?? [])],
+    "w8_parity" => [$w8fP1, $w8fR1, $w8fP2, $w8fR2, count($aW8P["migration_chain"][0]["proposal"]["cosigner_cosigs"] ?? []), count($aW8R["migration_chain"][0]["proposal"]["cosigner_cosigs"] ?? []), $cW8BP, $cW8BR, $cW8BFinP, $w8Prov, $ishW8B !== "" && $ishW8B === ($vW8BR["import_ack"]["imported_state_hash"] ?? "")],
+    "w8_live_dual" => $w8LiveDual,
   ]);
 ' "$B23_PORT1" "$B23_S1_SK" "$B23_S1_PK" "$B23_PORT2" "$B23_S2_SK" "$B23_S2_PK" "$B23_PORT3" "$B23_S3_SK" "$B23_S3_PK" "$B23_PORT4" "$B23_S4_SK" "$B23_S4_PK" "$B23_RUST_PORT" "$B23_RS_SK" "$B23_RS_PK" "$TMP_DIR")"
 for b23_pid in "$B23_PID1" "$B23_PID2" "$B23_PID3" "$B23_PID4" "$B23_PID_RUST"; do
@@ -4211,6 +4294,8 @@ assert_contains "$B23_OUT" '"cosig_self_veto":[200,401,true,200]' "#3 PHP: co-si
 assert_contains "$B23_OUT" '"b3":[200,200,200,true,5,0]' "B3 PHP<->Rust: 2-of-3 FixedOrderStat & Stage 2b heal carried Rev-1 + branch conflicts despite 1 Byz server & ignore Byz DualQcLocked (5 slots, 0 conflicts)"
 assert_contains "$B23_OUT" '"diff_parity":[11,[]]' "DiffParity PHP<->Rust: all 11 mutated lock/B1/proposal/veto/future-manifest cases match status & error code"
 assert_contains "$B23_OUT" '"w6_04":[200,200,409,409,409,409,409,409,200,200,true,true,200,200,409,409,true,true,200,200,3,3]' "W6-04 PHP<->Rust: cold-bootstrap Rev-2 rejects ?lock/Propose/PreFreeze (409), allows ?lock_import (200), imports Rev-1 slots on Finalize, and merges commit_sigs to 3"
+assert_contains "$B23_OUT" '"w8_parity":[200,200,200,200,1,1,200,200,200,"dual_qc_locked",true]' "W8 #9/#10a/#10b PHP<->Rust: Finalize unions cosigner_cosigs and 4-of-5 cross-rev Dual-QC locks identically"
+assert_contains "$B23_OUT" '"w8_live_dual":[200,"conflict",200,"conflict",true,"dual_qc_locked","dual_qc_locked"]' "W8 #10a live ?lock PHP<->Rust: clean cross-slot Dual-QC demotes both slots into dual_qc_locked"
 
 echo ""
 echo "All PHP lock concurrency, rollback, quota & GC tests passed! (${PASS} assertions)"

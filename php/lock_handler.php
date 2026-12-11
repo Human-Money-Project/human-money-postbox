@@ -627,10 +627,10 @@ function lock_has_valid_qc(array $e, array $qcs, ?array $activeComm, string $a32
     return false;
 }
 
-function lock_max_valid_qc_rev_for_conflict(array $e, array $qcs, ?array $histComms, string $a32, int $q, int $originRev, int $activeRev): ?int {
-    if ($histComms === null || empty($qcs)) return null;
+function lock_has_valid_qc_for_conflict(array $e, array $qcs, ?array $histComms, string $a32, int $q, int $originRev, int $activeRev): bool {
+    if ($histComms === null || empty($qcs)) return false;
     $minRev = max(1, $originRev);
-    if ($minRev > $activeRev) return null;
+    if ($minRev > $activeRev) return false;
     $slotHex = bin2hex($e['slot']); $clHex = bin2hex($e['childLock']);
     for ($r = $activeRev; $r >= $minRev; $r--) {
         $commR = $histComms[$r - 1] ?? null;
@@ -638,28 +638,22 @@ function lock_max_valid_qc_rev_for_conflict(array $e, array $qcs, ?array $histCo
         if ($r < $activeRev && (int)$commR['threshold'] < 2) continue;
         foreach ($qcs as $qc) {
             if (!is_array($qc) || ($qc['slot'] ?? '') !== $slotHex || ($qc['child_lock'] ?? '') !== $clHex) continue;
-            if (lock_qc_matches_entry($qc, $e, $commR, $a32, $q, $r)) return $r;
+            if (lock_qc_matches_entry($qc, $e, $commR, $a32, $q, $r)) return true;
         }
     }
-    return null;
+    return false;
 }
 
 function lock_resolve_strict_qc_winner(array $entries, array $qcs, ?array $histComms, string $a32, int $q, int $originRev, int $activeRev): array {
     if (empty($qcs)) return ['tie' => false, 'winner' => null];
-    $bestRev = null;
-    $best = [];
+    $matched = [];
     foreach ($entries as $e) {
-        $rev = lock_max_valid_qc_rev_for_conflict($e, $qcs, $histComms, $a32, $q, $originRev, $activeRev);
-        if ($rev === null) continue;
-        if ($bestRev === null || $rev > $bestRev) {
-            $bestRev = $rev;
-            $best = [$e];
-        } elseif ($rev === $bestRev) {
-            $best[] = $e;
+        if (lock_has_valid_qc_for_conflict($e, $qcs, $histComms, $a32, $q, $originRev, $activeRev)) {
+            $matched[] = $e;
         }
     }
-    if ($bestRev !== null && count($best) === 1) return ['tie' => false, 'winner' => $best[0]];
-    if ($bestRev !== null && count($best) >= 2) return ['tie' => true, 'winner' => null];
+    if (count($matched) === 1) return ['tie' => false, 'winner' => $matched[0]];
+    if (count($matched) >= 2) return ['tie' => true, 'winner' => null];
     return ['tie' => false, 'winner' => null];
 }
 
@@ -961,9 +955,75 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                 $claimK = "{$matchedParentHashHex}:{$e['ob']}"; $claimed = $batchClaims[$claimK] ?? ($b['output_claims'][$claimK] ?? null);
                 $slotExists = isset($b['slots'][$slotHex]) || isset($b['conflicts'][$slotHex]);
                 if ($claimed !== null && $claimed !== $slotHex) {
-                    if (!$slotExists) return ['code' => 409, 'body' => ['error' => 'output_branch_already_claimed', 'parent_slot' => $pSlotHex, 'output_branch' => $e['ob']]];
-                    $claimedResolvedConflict = isset($b['conflicts'][$claimed]) && is_string($b['conflicts'][$claimed]['resolved_winner'] ?? null);
-                    if (isset($batchAcc[$claimed]) || isset($b['slots'][$claimed]) || $claimedResolvedConflict) {
+                    $claimedInConflicts = isset($b['conflicts'][$claimed]);
+                    if (isset($batchAcc[$claimed])) {
+                        return ['code' => 409, 'body' => ['error' => 'output_branch_already_claimed', 'parent_slot' => $pSlotHex, 'output_branch' => $e['ob']]];
+                    } elseif (isset($b['slots'][$claimed])) {
+                        $cPath = "{$slotDir}/" . $b['slots'][$claimed] . '.lock';
+                        $cRaw = @file_get_contents($cPath);
+                        $storedClaimed = ($cRaw !== false && strlen($cRaw) === LOCK_ENTRY_WIRE_LEN) ? lock_parse_entry(bin2hex($cRaw)) : null;
+                        $promotedSeqDualQc = false;
+                        if (isset($b['conflicts'][$slotHex])) {
+                            $eOrigTmp = (int)($b['conflicts'][$slotHex]['origin_rev'] ?? $currentRev);
+                            $promotedSeqDualQc = lock_has_valid_qc_for_conflict($e, $qcs, $histComms, $a32, $q, $eOrigTmp, $currentRev);
+                        }
+                        $cleanSimulDualQc = !$promotedSeqDualQc && $storedClaimed !== null && !empty($qcs)
+                            && lock_has_valid_qc($storedClaimed, $qcs, $activeComm, $a32, $q, $currentRev)
+                            && lock_has_valid_qc($e, $qcs, $activeComm, $a32, $q, $currentRev);
+                        if ($storedClaimed !== null && ($promotedSeqDualQc || $cleanSimulDualQc)) {
+                            unset($b['slots'][$claimed]);
+                            $b['conflicts'][$claimed] = [
+                                'origin_rev' => $currentRev,
+                                'provenance' => 'dual_qc_locked',
+                                'resolved_winner' => null,
+                                'entries' => [$storedClaimed['hex']],
+                            ];
+                            $conflictRewrite[$claimed] = [$cPath, $storedClaimed['wire']];
+                            if (isset($b['conflicts'][$slotHex])) {
+                                $eGrp = []; $ePres = false;
+                                foreach (($b['conflicts'][$slotHex]['entries'] ?? []) as $ech) {
+                                    $ec = lock_parse_entry($ech);
+                                    if ($ec !== null) {
+                                        $eGrp[] = $ec;
+                                        if ($ec['idBytes'] === $e['idBytes']) $ePres = true;
+                                    }
+                                }
+                                if (!$ePres) {
+                                    $eGrp[] = $e;
+                                    usort($eGrp, static fn($x, $y) => strcmp($x['entryHash'], $y['entryHash']));
+                                    $fileHexD = hash('sha256', 'HUMOCO_SYNC_FILE_V1' . $e['slot'] . $keys['pk32']);
+                                    $conflictRewrite[$slotHex] = ["{$slotDir}/{$fileHexD}.lock", $eGrp[0]['wire']];
+                                }
+                                $b['conflicts'][$slotHex] = [
+                                    'origin_rev' => (int)($b['conflicts'][$slotHex]['origin_rev'] ?? $currentRev),
+                                    'provenance' => 'dual_qc_locked',
+                                    'resolved_winner' => null,
+                                    'entries' => array_map(static fn($x) => $x['hex'], $eGrp),
+                                ];
+                            } elseif (!isset($b['slots'][$slotHex]) && (count($b['slots']) + count($b['conflicts']) < $maxBucketEntries)) {
+                                $fileHexD = hash('sha256', 'HUMOCO_SYNC_FILE_V1' . $e['slot'] . $keys['pk32']);
+                                $conflictRewrite[$slotHex] = ["{$slotDir}/{$fileHexD}.lock", $e['wire']];
+                                $b['conflicts'][$slotHex] = [
+                                    'origin_rev' => $currentRev,
+                                    'provenance' => 'dual_qc_locked',
+                                    'resolved_winner' => null,
+                                    'entries' => [$e['hex']],
+                                ];
+                                $addedInodes++;
+                            }
+                            $bucketDirty = true;
+                            $conflict = [$idx, $slotHex, [
+                                'kind' => 'conflict_seen',
+                                'slot' => $storedClaimed['slot'],
+                                'childLock' => $storedClaimed['childLock'],
+                                'entryHash' => $storedClaimed['entryHash'],
+                                'writeSeq' => (int)$b['write_seq'],
+                                'head' => hex2bin($b['bucket_head']),
+                            ], $storedClaimed['hex']];
+                            break;
+                        }
+                        return ['code' => 409, 'body' => ['error' => 'output_branch_already_claimed', 'parent_slot' => $pSlotHex, 'output_branch' => $e['ob']]];
+                    } elseif (!$claimedInConflicts) {
                         return ['code' => 409, 'body' => ['error' => 'output_branch_already_claimed', 'parent_slot' => $pSlotHex, 'output_branch' => $e['ob']]];
                     }
                 }
@@ -996,9 +1056,6 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                     };
                     $dualQcRival = null;
                     foreach ($distinctRivals as [$rk, $rcg, $re]) {
-                        if (($rcg['resolved_winner'] ?? null) !== null) {
-                            return ['code' => 409, 'body' => ['error' => 'output_branch_already_claimed', 'parent_slot' => $pSlotHex, 'output_branch' => $e['ob']]];
-                        }
                         $rProv = $rcg['provenance'] ?? lock_fail(500, 'Missing conflict provenance');
                         if ($rProv === 'dual_qc_locked' && $dualQcRival === null) {
                             $dualQcRival = $re;
@@ -1009,70 +1066,86 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                         break;
                     }
                     $eOriginRev = isset($b['conflicts'][$slotHex]) ? (int)($b['conflicts'][$slotHex]['origin_rev'] ?? $currentRev) : $currentRev;
-                    $incQcRev = lock_max_valid_qc_rev_for_conflict($e, $qcs, $histComms, $a32, $q, $eOriginRev, $currentRev);
-                    $maxRivQcRev = null;
-                    $maxRivalIndices = [];
+                    $incHasQc = lock_has_valid_qc_for_conflict($e, $qcs, $histComms, $a32, $q, $eOriginRev, $currentRev);
+                    $qcRivalIndices = [];
+                    $anyRivalResolved = false;
                     foreach ($distinctRivals as $ri => [$rk, $rcg, $re]) {
+                        if (($rcg['resolved_winner'] ?? null) !== null) {
+                            $anyRivalResolved = true;
+                            $qcRivalIndices[] = $ri;
+                            continue;
+                        }
                         $rOriginRev = (int)($rcg['origin_rev'] ?? $currentRev);
-                        $rivQcRev = lock_max_valid_qc_rev_for_conflict($re, $qcs, $histComms, $a32, $q, $rOriginRev, $currentRev);
-                        if ($rivQcRev !== null) {
-                            if ($maxRivQcRev === null || $rivQcRev > $maxRivQcRev) {
-                                $maxRivQcRev = $rivQcRev;
-                                $maxRivalIndices = [$ri];
-                            } elseif ($rivQcRev === $maxRivQcRev) {
-                                $maxRivalIndices[] = $ri;
-                            }
+                        if (lock_has_valid_qc_for_conflict($re, $qcs, $histComms, $a32, $q, $rOriginRev, $currentRev)) {
+                            $qcRivalIndices[] = $ri;
                         }
                     }
-                    if ($maxRivQcRev !== null) {
-                        $leadRe = $distinctRivals[$maxRivalIndices[0]][2];
-                        if ($incQcRev !== null && $incQcRev === $maxRivQcRev) {
-                            foreach ($maxRivalIndices as $ri) {
-                                $tiedRk = $distinctRivals[$ri][0];
-                                $b['conflicts'][$tiedRk]['provenance'] = 'dual_qc_locked';
-                                $b['conflicts'][$tiedRk]['resolved_winner'] = null;
+                    if ($incHasQc && !empty($qcRivalIndices)) {
+                        $leadRe = $distinctRivals[$qcRivalIndices[0]][2];
+                        foreach ($qcRivalIndices as $ri) {
+                            $tiedRk = $distinctRivals[$ri][0];
+                            $b['conflicts'][$tiedRk]['provenance'] = 'dual_qc_locked';
+                            $b['conflicts'][$tiedRk]['resolved_winner'] = null;
+                        }
+                        if (isset($b['conflicts'][$slotHex])) {
+                            $eGrp = []; $ePres = false;
+                            foreach (($b['conflicts'][$slotHex]['entries'] ?? []) as $ech) {
+                                $ec = lock_parse_entry($ech);
+                                if ($ec !== null) {
+                                    $eGrp[] = $ec;
+                                    if ($ec['idBytes'] === $e['idBytes']) $ePres = true;
+                                }
                             }
-                            if (isset($b['conflicts'][$slotHex])) {
-                                $eGrp = []; $ePres = false;
-                                foreach (($b['conflicts'][$slotHex]['entries'] ?? []) as $ech) {
-                                    $ec = lock_parse_entry($ech);
-                                    if ($ec !== null) {
-                                        $eGrp[] = $ec;
-                                        if ($ec['idBytes'] === $e['idBytes']) $ePres = true;
-                                    }
-                                }
-                                if (!$ePres) {
-                                    $eGrp[] = $e;
-                                    usort($eGrp, static fn($x, $y) => strcmp($x['entryHash'], $y['entryHash']));
-                                    $fileHexD = hash('sha256', 'HUMOCO_SYNC_FILE_V1' . $e['slot'] . $keys['pk32']);
-                                    $conflictRewrite[$slotHex] = ["{$slotDir}/{$fileHexD}.lock", $eGrp[0]['wire']];
-                                }
-                                $b['conflicts'][$slotHex] = [
-                                    'origin_rev' => $eOriginRev,
-                                    'provenance' => 'dual_qc_locked',
-                                    'resolved_winner' => null,
-                                    'entries' => array_map(static fn($x) => $x['hex'], $eGrp),
-                                ];
-                            } elseif (!isset($b['slots'][$slotHex]) && (count($b['slots']) + count($b['conflicts']) < $maxBucketEntries)) {
+                            if (!$ePres) {
+                                $eGrp[] = $e;
+                                usort($eGrp, static fn($x, $y) => strcmp($x['entryHash'], $y['entryHash']));
                                 $fileHexD = hash('sha256', 'HUMOCO_SYNC_FILE_V1' . $e['slot'] . $keys['pk32']);
-                                $conflictRewrite[$slotHex] = ["{$slotDir}/{$fileHexD}.lock", $e['wire']];
-                                $b['conflicts'][$slotHex] = [
-                                    'origin_rev' => $currentRev,
-                                    'provenance' => 'dual_qc_locked',
-                                    'resolved_winner' => null,
-                                    'entries' => [$e['hex']],
-                                ];
-                                $addedInodes++;
+                                $conflictRewrite[$slotHex] = ["{$slotDir}/{$fileHexD}.lock", $eGrp[0]['wire']];
                             }
-                            $bucketDirty = true;
-                            $conflict = [$idx, $slotHex, $mkRivalPending($leadRe), $leadRe['hex']];
-                            break;
+                            $b['conflicts'][$slotHex] = [
+                                'origin_rev' => $eOriginRev,
+                                'provenance' => 'dual_qc_locked',
+                                'resolved_winner' => null,
+                                'entries' => array_map(static fn($x) => $x['hex'], $eGrp),
+                            ];
+                        } elseif (isset($b['slots'][$slotHex])) {
+                            $ePath = "{$slotDir}/" . $b['slots'][$slotHex] . '.lock';
+                            $eRaw = @file_get_contents($ePath);
+                            $storedE = ($eRaw !== false && strlen($eRaw) === LOCK_ENTRY_WIRE_LEN) ? lock_parse_entry(bin2hex($eRaw)) : null;
+                            $eGrp = $storedE !== null ? [$storedE] : [];
+                            if ($storedE === null || $storedE['idBytes'] !== $e['idBytes']) {
+                                $eGrp[] = $e;
+                                usort($eGrp, static fn($x, $y) => strcmp($x['entryHash'], $y['entryHash']));
+                            }
+                            unset($b['slots'][$slotHex]);
+                            $conflictRewrite[$slotHex] = [$ePath, $eGrp[0]['wire']];
+                            $b['conflicts'][$slotHex] = [
+                                'origin_rev' => $currentRev,
+                                'provenance' => 'dual_qc_locked',
+                                'resolved_winner' => null,
+                                'entries' => array_map(static fn($x) => $x['hex'], $eGrp),
+                            ];
+                        } elseif (count($b['slots']) + count($b['conflicts']) < $maxBucketEntries) {
+                            $fileHexD = hash('sha256', 'HUMOCO_SYNC_FILE_V1' . $e['slot'] . $keys['pk32']);
+                            $conflictRewrite[$slotHex] = ["{$slotDir}/{$fileHexD}.lock", $e['wire']];
+                            $b['conflicts'][$slotHex] = [
+                                'origin_rev' => $currentRev,
+                                'provenance' => 'dual_qc_locked',
+                                'resolved_winner' => null,
+                                'entries' => [$e['hex']],
+                            ];
+                            $addedInodes++;
                         }
-                        if ($incQcRev === null || $maxRivQcRev > $incQcRev) {
-                            $conflict = [$idx, $slotHex, $mkRivalPending($leadRe), $leadRe['hex']];
-                            break;
-                        }
-                    } elseif ($incQcRev === null) {
+                        $bucketDirty = true;
+                        $conflict = [$idx, $slotHex, $mkRivalPending($leadRe), $leadRe['hex']];
+                        break;
+                    } elseif ($anyRivalResolved) {
+                        return ['code' => 409, 'body' => ['error' => 'output_branch_already_claimed', 'parent_slot' => $pSlotHex, 'output_branch' => $e['ob']]];
+                    } elseif (!empty($qcRivalIndices)) {
+                        $leadRe = $distinctRivals[$qcRivalIndices[0]][2];
+                        $conflict = [$idx, $slotHex, $mkRivalPending($leadRe), $leadRe['hex']];
+                        break;
+                    } elseif (!$incHasQc) {
                         if (!$slotExists) return ['code' => 409, 'body' => ['error' => 'output_branch_already_claimed', 'parent_slot' => $pSlotHex, 'output_branch' => $e['ob']]];
                         $distinctRivalBlocks = true;
                     }
@@ -1100,18 +1173,18 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                     $conflict = [$idx, $slotHex, $cPending, $comp['hex']];
                     break;
                 }
-                $incQcRev = lock_max_valid_qc_rev_for_conflict($e, $qcs, $histComms, $a32, $q, $originRev, $currentRev);
-                $bestRivalQcRev = null;
+                $incHasQc = lock_has_valid_qc_for_conflict($e, $qcs, $histComms, $a32, $q, $originRev, $currentRev);
+                $rivalHasQc = false;
                 if (!empty($qcs)) {
                     foreach ($parsedGroup as $cand) {
                         if ($cand['entryHash'] === $e['entryHash']) continue;
-                        $rRev = lock_max_valid_qc_rev_for_conflict($cand, $qcs, $histComms, $a32, $q, $originRev, $currentRev);
-                        if ($rRev !== null && ($bestRivalQcRev === null || $rRev > $bestRivalQcRev)) {
-                            $bestRivalQcRev = $rRev;
+                        if (lock_has_valid_qc_for_conflict($cand, $qcs, $histComms, $a32, $q, $originRev, $currentRev)) {
+                            $rivalHasQc = true;
+                            break;
                         }
                     }
                 }
-                if ($incQcRev !== null && $bestRivalQcRev !== null && $incQcRev === $bestRivalQcRev) {
+                if ($incHasQc && ($rivalHasQc || ($resolvedWinner !== null && $resolvedWinner !== $eEhHex))) {
                     if (!$alreadyPresent) {
                         $parsedGroup[] = $e;
                         usort($parsedGroup, static fn($x, $y) => strcmp($x['entryHash'], $y['entryHash']));
@@ -1129,8 +1202,8 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                     break;
                 }
                 $strictQcWin = ($resolvedWinner === null || $resolvedWinner === $eEhHex)
-                    && $incQcRev !== null
-                    && ($bestRivalQcRev === null || $incQcRev > $bestRivalQcRev)
+                    && $incHasQc
+                    && !$rivalHasQc
                     && !$distinctRivalBlocks;
                 $canPromoteSingle = ($resolvedWinner === null || $resolvedWinner === $eEhHex)
                     && count($parsedGroup) === 1
@@ -1218,7 +1291,20 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                 } else {
                     $cPending = ['kind' => 'conflict_seen', 'slot' => $stored['slot'], 'childLock' => $stored['childLock'], 'entryHash' => $stored['entryHash'], 'writeSeq' => (int)$b['write_seq'], 'head' => hex2bin($b['bucket_head'])];
                     $storedHasQc = !empty($qcs) && lock_has_valid_qc($stored, $qcs, $activeComm, $a32, $q, $currentRev);
-                    if (!$storedHasQc && !empty($qcs) && lock_has_valid_qc($e, $qcs, $activeComm, $a32, $q, $currentRev)) {
+                    $rawIncomingHasQc = !empty($qcs) && lock_has_valid_qc($e, $qcs, $activeComm, $a32, $q, $currentRev);
+                    if ($storedHasQc && $rawIncomingHasQc) {
+                        $grp = [$stored, $e];
+                        usort($grp, static fn($x, $y) => strcmp($x['entryHash'], $y['entryHash']));
+                        $b['conflicts'][$slotHex] = [
+                            'origin_rev' => $currentRev,
+                            'provenance' => 'dual_qc_locked',
+                            'resolved_winner' => null,
+                            'entries' => array_map(static fn($x) => $x['hex'], $grp),
+                        ];
+                        unset($b['slots'][$slotHex]);
+                        $conflictRewrite[$slotHex] = [$slotPath, $grp[0]['wire']];
+                        $bucketDirty = true;
+                    } elseif (!$storedHasQc && $rawIncomingHasQc) {
                         $grp = [$stored, $e];
                         usort($grp, static fn($x, $y) => strcmp($x['entryHash'], $y['entryHash']));
                         $b['conflicts'][$slotHex] = [

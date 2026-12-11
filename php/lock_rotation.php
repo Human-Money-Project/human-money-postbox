@@ -426,6 +426,17 @@ function lock_merge_verified_manifests(array $base, array $other): array {
                 $seen[$lp] = true;
             }
         }
+        $seenCosig = [];
+        foreach (($base['migration_chain'][$i]['proposal']['cosigner_cosigs'] ?? []) as $cc) {
+            if (is_int($cc['cosigner_index'] ?? null)) $seenCosig[$cc['cosigner_index']] = true;
+        }
+        foreach (($other['migration_chain'][$i]['proposal']['cosigner_cosigs'] ?? []) as $cc) {
+            $ci = $cc['cosigner_index'] ?? null;
+            if (is_int($ci) && !isset($seenCosig[$ci])) {
+                $base['migration_chain'][$i]['proposal']['cosigner_cosigs'][] = $cc;
+                $seenCosig[$ci] = true;
+            }
+        }
     }
     return $base;
 }
@@ -815,9 +826,9 @@ function lock_resolve_import_union(
 
     $q = (int)$prop['retain_until_quarter']; $activeRev = (int)$m['revision'];
     $oldN = count($oldC['members']); $oldQ = (int)$oldC['threshold'];
-    $fBoth = min(max(0, 2 * $oldQ - $oldN - 1), max(0, $oldN - $oldQ));
-    $orderIdx = min(max(0, $oldQ - 1), max(0, count($exportOrigins) - 1 - $fBoth));
-    $dualQcMinVotes = $orderIdx + 1;
+    $fByz = max(0, 2 * $oldQ - $oldN - 1);
+    $dualQcMinVotes = min($oldQ, max($fByz + 1, count($exportOrigins) - $fByz));
+    $orderIdx = $dualQcMinVotes - 1;
     $slotOriginRevs = []; $inheritedDualQcSlots = [];
     foreach (array_keys($verified) as $slot32) {
         $votes = []; $dualVotes = 0;
@@ -839,6 +850,12 @@ function lock_resolve_import_union(
         }
         return false;
     };
+    $entryHasValidQcFrom = static function (array $e, int $originRev) use ($entryHasQcAtRev, $activeRev): bool {
+        for ($r = $activeRev; $r >= $originRev; $r--) {
+            if ($entryHasQcAtRev($e, $r)) return true;
+        }
+        return false;
+    };
     $postQc = []; $dualQcSlots = [];
     foreach ($verified as $slot32 => $list) {
         usort($list, static fn($a, $b) => strcmp($a['entryHash'], $b['entryHash']));
@@ -849,17 +866,16 @@ function lock_resolve_import_union(
             continue;
         }
         $oRev = $slotOriginRevs[$slot32] ?? $activeRev;
-        $winner = null; $ambig = false;
-        for ($r = $activeRev; $r >= $oRev; $r--) {
-            $matches = [];
-            foreach ($list as $e) {
-                if ($entryHasQcAtRev($e, $r)) $matches[] = $e;
-            }
-            if (count($matches) === 1) { $winner = $matches[0]; break; }
-            if (count($matches) >= 2) { $ambig = true; $dualQcSlots[$slot32] = true; break; }
+        $matches = [];
+        foreach ($list as $e) {
+            if ($entryHasValidQcFrom($e, $oRev)) $matches[] = $e;
         }
-        if ($winner !== null && !$ambig) $postQc[] = $winner;
-        else foreach ($list as $e) $postQc[] = $e;
+        if (count($matches) === 1) {
+            $postQc[] = $matches[0];
+        } else {
+            if (count($matches) >= 2) $dualQcSlots[$slot32] = true;
+            foreach ($list as $e) $postQc[] = $e;
+        }
     }
 
     usort($postQc, static fn($a, $b) => ($a['depth'] <=> $b['depth']) ?: strcmp($a['slot'], $b['slot']) ?: strcmp($a['entryHash'], $b['entryHash']));
@@ -876,35 +892,27 @@ function lock_resolve_import_union(
             }
         }
     }
-    $branchHasInheritedDualQc = [];
+    $branchHasDualQcSlot = [];
     $qcBranchCandidates = [];
     foreach ($postQc as $e) {
         if ($e['depth'] === 0) continue;
         $parentsForE = $matchedParents[$e['entryHash']] ?? [];
-        if (!empty($inheritedDualQcSlots[$e['slot']])) {
+        if (!empty($inheritedDualQcSlots[$e['slot']]) || !empty($dualQcSlots[$e['slot']])) {
             foreach ($parentsForE as $candPar) {
-                $branchHasInheritedDualQc[$candPar . ':' . $e['ob']] = true;
+                $branchHasDualQcSlot[$candPar . ':' . $e['ob']] = true;
             }
         }
         foreach ($parentsForE as $candPar) {
             $qcK = $candPar . ':' . $e['ob'];
             $branchOrigin = $branchOriginRevs[$qcK] ?? $activeRev;
-            $bestQcRev = null;
-            for ($r = $activeRev; $r >= $branchOrigin; $r--) {
-                if ($entryHasQcAtRev($e, $r)) { $bestQcRev = $r; break; }
-            }
-            if ($bestQcRev !== null) {
-                if (!isset($qcBranchCandidates[$qcK]) || $bestQcRev > $qcBranchCandidates[$qcK][0]) {
-                    $qcBranchCandidates[$qcK] = [$bestQcRev, [$e['slot'] => true]];
-                } elseif ($bestQcRev === $qcBranchCandidates[$qcK][0]) {
-                    $qcBranchCandidates[$qcK][1][$e['slot']] = true;
-                }
+            if ($entryHasValidQcFrom($e, $branchOrigin)) {
+                $qcBranchCandidates[$qcK][$e['slot']] = true;
             }
         }
     }
-    $qcBranchSlot = []; $dualQcBranches = $branchHasInheritedDualQc;
-    foreach ($qcBranchCandidates as $qcK => [$bestRev, $slotSet]) {
-        if (count($slotSet) === 1 && empty($branchHasInheritedDualQc[$qcK])) {
+    $qcBranchSlot = []; $dualQcBranches = $branchHasDualQcSlot;
+    foreach ($qcBranchCandidates as $qcK => $slotSet) {
+        if (count($slotSet) === 1 && empty($branchHasDualQcSlot[$qcK])) {
             $qcBranchSlot[$qcK] = (string)array_key_first($slotSet);
         } elseif (count($slotSet) >= 2) {
             $dualQcBranches[$qcK] = true;
