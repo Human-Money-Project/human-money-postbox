@@ -795,6 +795,12 @@ impl SyncDb {
                 if matches!(bucket.freeze_state, BucketFreezeState::EpochFrozen { .. }) {
                     return Err(DbError::http(409, "epoch_frozen"));
                 }
+                if rot.cold_bootstrapped {
+                    return Err(DbError::http(
+                        409,
+                        "Anchor rotation revision has not been finalized on this server yet",
+                    ));
+                }
                 if rot.vetoed_proposal_hashes.contains(&prop_hash) {
                     return Err(DbError::http(409, "Proposal was previously vetoed"));
                 }
@@ -1122,13 +1128,29 @@ impl SyncDb {
 
         if let Some(g) = rotations_tbl.get(anchor_hex.as_str())? {
             let existing: AnchorRotationRecord = serde_json::from_slice(g.value())?;
-            if req.proposal.to_rev <= existing.active_manifest.revision {
+            let is_cold_same_rev = existing.cold_bootstrapped
+                && req.proposal.to_rev == existing.active_manifest.revision;
+            if req.proposal.to_rev < existing.active_manifest.revision
+                || (req.proposal.to_rev == existing.active_manifest.revision
+                    && !existing.cold_bootstrapped)
+            {
                 return Err(DbError::http(
                     409,
                     "Target revision has already been finalized",
                 ));
             }
-            if !manifests_share_chain_prefix(&existing.active_manifest, &req.active_manifest) {
+            let chain_ok = if is_cold_same_rev {
+                manifests_share_chain_prefix(&req.active_manifest, &existing.active_manifest)
+                    && existing
+                        .active_manifest
+                        .migration_chain
+                        .last()
+                        .and_then(|c| c.proposal.core_digest().ok())
+                        == Some(prop_hash)
+            } else {
+                manifests_share_chain_prefix(&existing.active_manifest, &req.active_manifest)
+            };
+            if !chain_ok {
                 return Err(DbError::http(
                     409,
                     "Active manifest conflicts with finalized history on this server",

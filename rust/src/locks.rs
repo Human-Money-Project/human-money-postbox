@@ -1288,6 +1288,16 @@ impl SyncDb {
                         });
                     }
                     BucketFreezeState::Active => {
+                        let rot_opt: Option<AnchorRotationRecord> = rotations_tbl
+                            .get(anchor_hex.as_str())?
+                            .map(|g| serde_json::from_slice(g.value()))
+                            .transpose()?;
+                        if rot_opt.as_ref().is_some_and(|r| r.cold_bootstrapped) {
+                            return Err(DbError::http(
+                                409,
+                                "Anchor rotation revision has not been finalized on this server yet",
+                            ));
+                        }
                         if !b.ticket_admitted {
                             // Bucket was cold-bootstrapped (e.g. via ?lock_freeze) or empty-rotated
                             // before a GenesisTicket was ever presented: enforce Step 3 admission now.
@@ -1307,9 +1317,7 @@ impl SyncDb {
                                 .verify_anchor_id(&req.anchor_id)
                                 .map_err(|e| DbError::http(400, e))?;
                             check_manifest_not_future(manifest, now_secs)?;
-                            if let Some(rot_g) = rotations_tbl.get(anchor_hex.as_str())? {
-                                let rot: AnchorRotationRecord =
-                                    serde_json::from_slice(rot_g.value())?;
+                            if let Some(ref rot) = rot_opt {
                                 if manifest.revision != rot.active_manifest.revision
                                     || !manifests_share_chain_prefix(&rot.active_manifest, manifest)
                                 {

@@ -578,6 +578,7 @@ function lock_handle_freeze(string $method, array $cfg, array $keys, string $dat
                 lock_check_manifest_not_future($m, $now);
                 if (!in_array($keys['pkHex'], $comms[count($comms) - 1]['members'], true)) lock_fail(400, 'Server lock_pub is not a member of active manifest');
                 if ((int)$m['retain_until_quarter'] > $cfg['max_retention_quarter']) lock_fail(422, 'Manifest retain_until_quarter exceeds server limit');
+                if ((int)($m['revision'] ?? 1) >= 2) lock_fail(409, 'Anchor rotation revision has not been finalized on this server yet');
                 if ((int)$prop['from_rev'] !== (int)$m['revision']) lock_fail(409, 'Manifest revision mismatch');
                 if ((int)$prop['proposed_at'] > $now + 60 || ($now - (int)$prop['proposed_at']) > 3600) lock_fail(400, 'Proposal proposed_at outside fresh 3600s submission window');
                 if (!lock_verify_proposal($prop, $a32, $m)) lock_fail(400, 'Proposal validation failed');
@@ -585,6 +586,7 @@ function lock_handle_freeze(string $method, array $cfg, array $keys, string $dat
                 if ($prop['initiator']['kind'] === 'cosigner' && $now < ($initAct + $cfg['creator_inactivity_secs'])) lock_fail(403, 'Creator 30-day inactivity window has not elapsed yet');
             }
             [$b, $r] = lock_bootstrap_anchor($cfg, $keys, $p, $aHex, $bHex, $req['current_manifest'] ?? null, $now, true);
+            if (!empty($r['cold_bootstrapped'])) lock_fail(409, 'Anchor rotation revision has not been finalized on this server yet');
             if (is_array($b['freeze_state']) && isset($b['freeze_state']['epoch_frozen'])) lock_fail(409, 'epoch_frozen');
             if (in_array($pHashHex, $r['vetoed_proposal_hashes'] ?? [], true)) lock_fail(409, 'Proposal was previously vetoed');
             if ((int)$prop['from_rev'] !== (int)$r['active_manifest']['revision']) lock_fail(409, 'Manifest revision mismatch');
@@ -1134,8 +1136,25 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
     // Stateless read-only validation: ?lock_import performs ZERO disk writes.
     $existingR = lock_read_json($p['meta'] . "/rotations/{$aHex}.json");
     if ($existingR !== null) {
-        if ((int)$prop['to_rev'] <= (int)$existingR['active_manifest']['revision']) lock_fail(409, 'Target revision has already been finalized');
-        if (!lock_manifests_share_chain_prefix($existingR['active_manifest'], $m)) lock_fail(409, 'Active manifest conflicts with finalized history on this server');
+        $exRev = (int)$existingR['active_manifest']['revision'];
+        $isCold = !empty($existingR['cold_bootstrapped']);
+        $isColdSameRev = $isCold && ((int)$prop['to_rev'] === $exRev);
+        if ((int)$prop['to_rev'] < $exRev || ((int)$prop['to_rev'] === $exRev && !$isCold)) {
+            lock_fail(409, 'Target revision has already been finalized');
+        }
+        if ($isColdSameRev) {
+            if (!lock_manifests_share_chain_prefix($m, $existingR['active_manifest'])) {
+                lock_fail(409, 'Active manifest conflicts with finalized history on this server');
+            }
+            $exChain = $existingR['active_manifest']['migration_chain'] ?? [];
+            $lastProp = is_array($exChain) && !empty($exChain) ? ($exChain[count($exChain) - 1]['proposal'] ?? null) : null;
+            $lastDig = is_array($lastProp) ? lock_proposal_digest($lastProp) : null;
+            if ($lastDig === null || !hash_equals($lastDig, $pHash32)) {
+                lock_fail(409, 'Active manifest conflicts with finalized history on this server');
+            }
+        } elseif (!lock_manifests_share_chain_prefix($existingR['active_manifest'], $m)) {
+            lock_fail(409, 'Active manifest conflicts with finalized history on this server');
+        }
         if (in_array($pHashHex, $existingR['vetoed_proposal_hashes'] ?? [], true)) lock_fail(409, 'Proposal was vetoed on this server');
     }
     $oldB = lock_read_json($p['meta'] . "/buckets/{$bHex}.json");

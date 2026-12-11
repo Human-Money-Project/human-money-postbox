@@ -4163,11 +4163,22 @@ B23_OUT="$(php -r '
   [$hbP, ] = $post("$u4/sync.php?lock_freeze", json_encode(["action" => "heartbeat", "heartbeat" => $hbW6, "current_manifest" => $mW6_2a]));
   [$hbR, ] = $post("$ur/sync.php?lock_freeze", json_encode(["action" => "heartbeat", "heartbeat" => $hbW6, "current_manifest" => $mW6_2a]));
 
+  // While cold-bootstrapped: ?lock and Propose MUST reject (409), while ?lock_import(1->2) MUST succeed (200).
+  $bktW6_P = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidW6) . hex2bin($s4["lock_pub"]));
+  $bktW6_R = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidW6) . hex2bin($sR["lock_pub"]));
+  [$lockColdP, ] = $post("$u4/sync.php?lock", json_encode(["anchor_id" => $aidW6, "bucket" => $bktW6_P, "recipient_nonce" => bin2hex(str_repeat("\x51", 32)), "entries" => [$eW6["hex"]], "manifest" => $mW6_2a]));
+  [$lockColdR, ] = $post("$ur/sync.php?lock", json_encode(["anchor_id" => $aidW6, "bucket" => $bktW6_R, "recipient_nonce" => bin2hex(str_repeat("\x51", 32)), "entries" => [$eW6["hex"]], "manifest" => $mW6_2a]));
+  [$pW6_23, ] = $mkProp($aidW6, 2, 3, 2, [$s4, $sR], $q, $now, ["kind" => "creator"], $cSk);
+  [$propColdP, ] = $post("$u4/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pW6_23, "current_manifest" => $mW6_2a]));
+  [$propColdR, ] = $post("$ur/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pW6_23, "current_manifest" => $mW6_2a]));
+  [$impColdP, $impColdBodyP] = $post("$u4/sync.php?lock_import", json_encode(["anchor_id" => $aidW6, "active_manifest" => $mW6_1, "proposal" => $pW6, "snapshots" => $snW6, "quorum_certificates" => []]));
+  [$impColdR, $impColdBodyR] = $post("$ur/sync.php?lock_import", json_encode(["anchor_id" => $aidW6, "active_manifest" => $mW6_1, "proposal" => $pW6, "snapshots" => $snW6, "quorum_certificates" => []]));
+
   // First Finalize with [s1, s2] MUST still import $eW6 despite prior cold-bootstrap!
   [$fP1, ] = $post("$u4/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidW6, "new_manifest" => $mW6_2a, "import_snapshots" => $snW6, "import_quorum_certificates" => []]));
   [$fR1, ] = $post("$ur/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidW6, "new_manifest" => $mW6_2a, "import_snapshots" => $snW6, "import_quorum_certificates" => []]));
-  $bktW6_P = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidW6) . hex2bin($s4["lock_pub"]));
-  $bktW6_R = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidW6) . hex2bin($sR["lock_pub"]));
+  [$impPostP, ] = $post("$u4/sync.php?lock_import", json_encode(["anchor_id" => $aidW6, "active_manifest" => $mW6_1, "proposal" => $pW6, "snapshots" => $snW6, "quorum_certificates" => []]));
+  [$impPostR, ] = $post("$ur/sync.php?lock_import", json_encode(["anchor_id" => $aidW6, "active_manifest" => $mW6_1, "proposal" => $pW6, "snapshots" => $snW6, "quorum_certificates" => []]));
   $qStrW6 = sprintf("%04d-Q%d", intdiv($q, 4), ($q % 4) + 1);
   $fIdW6_P = hash("sha256", "HUMOCO_SYNC_FILE_V1" . $eW6["slot"] . hex2bin($s4["lock_pub"]));
   $fIdW6_R = hash("sha256", "HUMOCO_SYNC_FILE_V1" . $eW6["slot"] . hex2bin($sR["lock_pub"]));
@@ -4185,7 +4196,7 @@ B23_OUT="$(php -r '
     "cosig_self_veto" => [$pSvCode, $cosigSelfVetoCode, stripos((string)($cosigSelfVetoBody["error"] ?? ""), "co-signed") !== false, $cosigOtherVetoCode],
     "b3" => [$cPhp23, $cRust23, $cFin23, $ish23 !== "" && $ish23 === ($vRust23["import_ack"]["imported_state_hash"] ?? ""), count($b4Json23["slots"] ?? []), count($b4Json23["conflicts"] ?? [])],
     "diff_parity" => [count($diffCases), $diffMismatches],
-    "w6_04" => [$hbP, $hbR, $fP1, $fR1, $rawLockP === hex2bin($eW6["hex"]), $rawLockR === hex2bin($eW6["hex"]), $fP2, $fR2, count($aP["migration_chain"][0]["commit_sigs"] ?? []), count($aR["migration_chain"][0]["commit_sigs"] ?? [])],
+    "w6_04" => [$hbP, $hbR, $lockColdP, $lockColdR, $propColdP, $propColdR, $impColdP, $impColdR, ($impColdBodyP["status"] ?? "") === "imported", ($impColdBodyR["status"] ?? "") === "imported", $fP1, $fR1, $impPostP, $impPostR, $rawLockP === hex2bin($eW6["hex"]), $rawLockR === hex2bin($eW6["hex"]), $fP2, $fR2, count($aP["migration_chain"][0]["commit_sigs"] ?? []), count($aR["migration_chain"][0]["commit_sigs"] ?? [])],
   ]);
 ' "$B23_PORT1" "$B23_S1_SK" "$B23_S1_PK" "$B23_PORT2" "$B23_S2_SK" "$B23_S2_PK" "$B23_PORT3" "$B23_S3_SK" "$B23_S3_PK" "$B23_PORT4" "$B23_S4_SK" "$B23_S4_PK" "$B23_RUST_PORT" "$B23_RS_SK" "$B23_RS_PK" "$TMP_DIR")"
 for b23_pid in "$B23_PID1" "$B23_PID2" "$B23_PID3" "$B23_PID4" "$B23_PID_RUST"; do
@@ -4197,7 +4208,7 @@ assert_contains "$B23_OUT" '"b10b":[200,401,200]' "B10b PHP: removed 0-seat cosi
 assert_contains "$B23_OUT" '"cosig_self_veto":[200,401,true,200]' "#3 PHP: co-signing cosigner veto rejected (401 co-signed), non-signing active cosigner veto accepted (200)"
 assert_contains "$B23_OUT" '"b3":[200,200,200,true,5,0]' "B3 PHP<->Rust: 2-of-3 FixedOrderStat & Stage 2b heal carried Rev-1 + branch conflicts despite 1 Byz server & ignore Byz DualQcLocked (5 slots, 0 conflicts)"
 assert_contains "$B23_OUT" '"diff_parity":[11,[]]' "DiffParity PHP<->Rust: all 11 mutated lock/B1/proposal/veto/future-manifest cases match status & error code"
-assert_contains "$B23_OUT" '"w6_04":[200,200,200,200,true,true,200,200,3,3]' "W6-04 PHP<->Rust: cold-bootstrap Rev-2 Finalize imports Rev-1 slots and re-Finalize merges commit_sigs to 3"
+assert_contains "$B23_OUT" '"w6_04":[200,200,409,409,409,409,200,200,true,true,200,200,409,409,true,true,200,200,3,3]' "W6-04 PHP<->Rust: cold-bootstrap Rev-2 rejects ?lock/Propose (409), allows ?lock_import (200), imports Rev-1 slots on Finalize, and merges commit_sigs to 3"
 
 echo ""
 echo "All PHP lock concurrency, rollback, quota & GC tests passed! (${PASS} assertions)"

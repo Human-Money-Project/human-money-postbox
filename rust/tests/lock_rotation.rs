@@ -9007,3 +9007,151 @@ async fn w6_04_finalize_cold_bootstrapped_rev2_server_still_imports_rev1_state()
         "cold-bootstrapped Rev-2 server must import Rev-1 slot entries on Finalize"
     );
 }
+
+#[tokio::test]
+async fn w6_review_cold_bootstrapped_rev2_rejects_lock_and_propose_allows_import() {
+    let (creator_mig_sk, _s1, _s2, _s3, s4, rev1, e0, prop12, snaps12, rev2_s12, _rev2_s23, now) =
+        w6_setup_rev1_and_sign_rev2(191).await;
+    let aid = rev1.rev1_anchor_id().unwrap();
+    let quarter = rev2_s12.retain_until_quarter;
+
+    let mut hb = humoco_proto::CreatorHeartbeat {
+        anchor_id: aid,
+        timestamp_secs: now,
+        sig: [0u8; 64],
+    };
+    hb.sig = creator_mig_sk.sign(&hb.digest()).to_bytes();
+    let (hb_code, _) = s4
+        .state
+        .db
+        .process_lock_freeze(
+            &s4.state.config,
+            humoco_sync_server::lock_rotation::LockFreezeRequest::Heartbeat {
+                heartbeat: hb,
+                current_manifest: Some(rev2_s12.clone()),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(hb_code, 200);
+
+    // 1. Batch write on cold-bootstrapped Rev >= 2 server MUST fail with 409 before Finalize.
+    let bkt_s4 = humoco_proto::derive_bucket(&aid, &s4.state.db.lock_pubkey_bytes().unwrap());
+    let tkt = issue_bound_ticket_for_test(&s4, aid, quarter, now, Some(e0.slot));
+    let lock_err = s4
+        .state
+        .db
+        .process_lock_batch(
+            &s4.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: aid,
+                bucket: bkt_s4,
+                recipient_nonce: [192u8; 32],
+                entries: vec![e0.to_wire_hex().unwrap()],
+                manifest: Some(rev2_s12.clone()),
+                genesis_ticket: Some(tkt),
+                known_head_receipt: None,
+                quorum_certificates: Vec::new(),
+            },
+            now,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            lock_err,
+            humoco_sync_server::db::DbError::Http { status: 409, ref message }
+                if message.contains("not been finalized")
+        ),
+        "expected 409 not-finalized on ?lock while cold-bootstrapped, got: {lock_err:?}"
+    );
+
+    // 2. Propose(Rev 2 -> Rev 3) on cold-bootstrapped Rev >= 2 server MUST fail with 409.
+    let prop23 = build_signed_proposal(
+        aid,
+        2,
+        3,
+        rev2_s12.servers.clone(),
+        Vec::new(),
+        quarter,
+        now + 1,
+        humoco_proto::ProposalInitiator::Creator,
+        Some(&creator_mig_sk),
+        Vec::new(),
+    );
+    let prop_err = s4
+        .state
+        .db
+        .process_lock_freeze(
+            &s4.state.config,
+            humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+                proposal: prop23,
+                current_manifest: Some(rev2_s12.clone()),
+            },
+            now + 1,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            prop_err,
+            humoco_sync_server::db::DbError::Http { status: 409, ref message }
+                if message.contains("not been finalized")
+        ),
+        "expected 409 not-finalized on Propose while cold-bootstrapped, got: {prop_err:?}"
+    );
+
+    // 3. ?lock_import(Rev 1 -> Rev 2) on cold-bootstrapped Rev >= 2 MUST succeed (200).
+    let (imp_code, imp_body) = s4
+        .state
+        .db
+        .process_lock_import(
+            &s4.state.config,
+            humoco_sync_server::lock_rotation::LockImportRequest {
+                anchor_id: aid,
+                active_manifest: rev1.clone(),
+                proposal: prop12.clone(),
+                snapshots: snaps12.clone(),
+                quorum_certificates: Vec::new(),
+            },
+            now + 2,
+        )
+        .unwrap();
+    assert_eq!(imp_code, 200);
+    assert_eq!(imp_body["status"], "imported");
+
+    // 4. Finalize(Rev 2) clears cold_bootstrapped -> subsequent ?lock_import(1 -> 2) rejects (409).
+    let (fin_code, _) = s4
+        .state
+        .db
+        .process_lock_commit(
+            &s4.state.config,
+            humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
+                anchor_id: aid,
+                new_manifest: rev2_s12,
+                import_snapshots: snaps12.clone(),
+                import_quorum_certificates: Vec::new(),
+            },
+            now + 3,
+        )
+        .unwrap();
+    assert_eq!(fin_code, 200);
+    let post_imp_err = s4
+        .state
+        .db
+        .process_lock_import(
+            &s4.state.config,
+            humoco_sync_server::lock_rotation::LockImportRequest {
+                anchor_id: aid,
+                active_manifest: rev1,
+                proposal: prop12,
+                snapshots: snaps12,
+                quorum_certificates: Vec::new(),
+            },
+            now + 4,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        post_imp_err,
+        humoco_sync_server::db::DbError::Http { status: 409, ref message }
+            if message.contains("already been finalized")
+    ));
+}
