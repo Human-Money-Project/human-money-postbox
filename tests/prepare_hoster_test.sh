@@ -44,7 +44,6 @@ mkdir -p "$UPLOAD_DIR"
 cp \
   "${ROOT_DIR}/php/sync.php" \
   "${ROOT_DIR}/php/lock_handler.php" \
-  "${ROOT_DIR}/php/lock_rotation.php" \
   "${ROOT_DIR}/php/.htaccess" \
   "${ROOT_DIR}/php/robots.txt" \
   "${ROOT_DIR}/php/index.html" \

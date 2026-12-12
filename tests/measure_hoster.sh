@@ -161,7 +161,7 @@ if [[ "$MODE" == "local-php" ]]; then
   read -r ADMIN_SK ADMIN_PK <<< "$("$SERVER_BIN" sign-test keygen)"
   DOCROOT="$TMP_ROOT/php_docroot"
   mkdir -p "$DOCROOT"
-  cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/lock_rotation.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$DOCROOT/"
+  cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$DOCROOT/"
   cat > "$DOCROOT/config.php" <<EOF
 <?php
 return [
