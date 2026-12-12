@@ -96,9 +96,6 @@ pub struct LockConfig {
     pub max_buckets: u64,
     pub max_entries_per_bucket: u64,
     pub max_entries_per_bound_bucket: u64,
-    pub pre_freeze_ttl_secs: u64,
-    pub proposal_timelock_secs: u64,
-    pub creator_inactivity_secs: u64,
 }
 
 impl Default for LockConfig {
@@ -113,9 +110,6 @@ impl Default for LockConfig {
             max_buckets: 50_000,
             max_entries_per_bucket: 1_024,
             max_entries_per_bound_bucket: 512,
-            pre_freeze_ttl_secs: humoco_proto::PRE_PROPOSAL_FREEZE_TTL_SECS,
-            proposal_timelock_secs: humoco_proto::PROPOSAL_TIMELOCK_SECS,
-            creator_inactivity_secs: humoco_proto::CREATOR_INACTIVITY_TAKEOVER_SECS,
         }
     }
 }

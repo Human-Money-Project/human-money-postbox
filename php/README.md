@@ -23,7 +23,6 @@ The **HuMoCo PHP Sync Service** is an ultra-lightweight, zero-dependency PHP scr
 php/
 ├── sync.php             # Core API endpoint
 ├── lock_handler.php     # Blind Lock channel handler (Write-Once link()+fsync(), ?lock_ticket, ?lock, GC)
-├── lock_rotation.php    # Lazy-loaded 3-phase committee rotation (?lock_freeze, ?lock_import, ?lock_commit)
 ├── config.example.php   # Template configuration — copy to config.php on first install (never overwritten by updates)
 ├── .htaccess            # Hardening: directory indexing off, internal files & lock handlers protected (shipped as .htaccess.example in update ZIPs)
 ├── .state.php           # Internal server state (salt, admin pubkey, nonces)
@@ -44,8 +43,7 @@ php/
 - `<blob_id>.media.bin`: Encrypted Priority-3 media blobs (excluded from `index.json`).
 - `.lock_key.php`: Server-generated Ed25519 lock signing key (`<?php __halt_compiler(); ?>`), isolated from slot state.
 - `locks/<YYYY-QN>/<B_S>/<file_S>.lock`: Immutable 701-byte write-once lock entries served statically with immutable cache headers.
-- `anchors/<anchor_id>.bin`: Latest finalized `AnchorManifest` JSON for committee rotation discovery.
-- `.locks_meta/`: Internal bucket metadata, rotation state, nonces, and inode counters (denied via `.htaccess`).
+- `.locks_meta/`: Internal bucket metadata, nonces, and inode counters (denied via `.htaccess`).
 
 ---
 
@@ -118,6 +116,3 @@ All mutating requests must use custom HTTP headers:
 | `PUT sync.php?lock_delegate` | Admin headers + `HUMOCO-LOCK-DELEGATE-V1` JSON | Persists admin delegation binding `S.lock_pub` to `admin_pubkey`. |
 | `POST sync.php?lock_ticket` | Member `lock` headers or PoW | Issues signed offline `GenesisTicket` for `anchor_id`. |
 | `POST sync.php?lock` | *(Unauthenticated PoS / WAF probe)* | Blind write-once lock batch (`FirstWrite` / `ConflictSeen` receipt, or zero-write WAF probe). |
-| `GET/POST sync.php?lock_freeze` | – | 3-phase committee rotation Phase 1 (`pre_freeze`, `propose`, `veto`, `heartbeat`, snapshot export). |
-| `POST sync.php?lock_import` | – | Rotation Phase 2 on new committee servers (timelock + union import -> `ImportAck`). |
-| `POST sync.php?lock_commit` | – | Rotation Phase 3 (`sign_commit` + `finalize` -> `/anchors/<anchor_id>.bin`). |

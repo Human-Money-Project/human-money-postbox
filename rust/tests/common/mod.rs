@@ -168,7 +168,6 @@ pub fn signed_server_entry(
     read_url: impl Into<String>,
     admin_sk: &SigningKey,
     lock_pub: [u8; 32],
-    nominated_by: humoco_proto::NominatedBy,
 ) -> humoco_proto::ServerEntry {
     let write_url = write_url.into();
     let read_url = read_url.into();
@@ -189,31 +188,24 @@ pub fn signed_server_entry(
         lock_pub,
         locator_issued_at,
         locator_sig,
-        nominated_by,
     }
 }
 
 pub fn build_single_server_manifest(
     admin_sk: &SigningKey,
     lock_pub: [u8; 32],
-    creator_mig_pub: [u8; 32],
+    creator_root_pub: [u8; 32],
     retain_until_quarter: u16,
 ) -> humoco_proto::AnchorManifest {
     humoco_proto::AnchorManifest {
-        revision: 1,
         threshold: 1,
         servers: vec![signed_server_entry(
             "https://sync1.example/sync.php",
             "https://sync1.example/humoco_sync_data",
             admin_sk,
             lock_pub,
-            humoco_proto::NominatedBy::Creator,
         )],
-        authority: humoco_proto::AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs: Vec::new(),
-        },
-        migration_chain: Vec::new(),
+        creator_root_pub,
         issued_at_ms: 1_794_916_800_000,
         retain_until_quarter,
     }
@@ -265,92 +257,36 @@ pub async fn fetch_bound_ticket_signed(
     (code, val)
 }
 
-pub fn server_entry_for_test(
-    srv: &TestServer,
-    admin_sk: &SigningKey,
-    nominated_by: humoco_proto::NominatedBy,
-) -> humoco_proto::ServerEntry {
+pub fn server_entry_for_test(srv: &TestServer, admin_sk: &SigningKey) -> humoco_proto::ServerEntry {
     signed_server_entry(
         format!("{}/sync.php", srv.base_url),
         format!("{}/humoco_sync_data", srv.base_url),
         admin_sk,
         srv.state.db.lock_pubkey_bytes().unwrap(),
-        nominated_by,
     )
 }
 
 pub fn build_multi_server_manifest(
     servers: Vec<humoco_proto::ServerEntry>,
-    _unused_successors: Vec<humoco_proto::ServerEntry>,
     threshold: u8,
-    creator_mig_pub: [u8; 32],
-    cosigner_mig_pubs: Vec<[u8; 32]>,
+    creator_root_pub: [u8; 32],
     issued_at_ms: u64,
     retain_until_quarter: u16,
 ) -> humoco_proto::AnchorManifest {
     humoco_proto::AnchorManifest {
-        revision: 1,
         threshold,
         servers,
-        authority: humoco_proto::AnchorAuthority {
-            creator_mig_pub,
-            cosigner_mig_pubs,
-        },
-        migration_chain: Vec::new(),
+        creator_root_pub,
         issued_at_ms,
         retain_until_quarter,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn build_signed_proposal(
-    anchor_id: [u8; 32],
-    from_rev: u64,
-    new_threshold: u8,
-    new_servers: Vec<humoco_proto::ServerEntry>,
-    _unused_new_successors: Vec<humoco_proto::ServerEntry>,
-    retain_until_quarter: u16,
-    proposed_at: u64,
-    initiator: humoco_proto::ProposalInitiator,
-    signer_sk: Option<&SigningKey>,
-    cosigs: Vec<(&SigningKey, u8)>,
-) -> humoco_proto::MigrationProposal {
-    let mut prop = humoco_proto::MigrationProposal {
-        anchor_id,
-        from_rev,
-        to_rev: from_rev + 1,
-        new_threshold,
-        new_servers,
-        retain_until_quarter,
-        proposed_at,
-        initiator,
-        proposer_sig: [0u8; 64],
-        cosigner_cosigs: Vec::new(),
-    };
-    let digest = prop.core_digest().unwrap();
-    if let Some(sk) = signer_sk {
-        prop.proposer_sig = sk.sign(&digest).to_bytes();
-    }
-    for (g_sk, g_idx) in cosigs {
-        prop.cosigner_cosigs.push(humoco_proto::CosignerCosig {
-            cosigner_index: g_idx,
-            sig: g_sk.sign(&digest).to_bytes(),
-        });
-    }
-    prop
-}
-
-pub async fn start_lock_test_server(
-    allow_pow_tickets: bool,
-    timelock_secs: Option<u64>,
-) -> (SigningKey, String, TestServer) {
+pub async fn start_lock_test_server(allow_pow_tickets: bool) -> (SigningKey, String, TestServer) {
     let (admin_sk, admin_pk) = gen_keypair();
     let mut cfg = base_hybrid_config(&admin_pk);
     cfg.lock.allow_pow_tickets = allow_pow_tickets;
     cfg.lock.ticket_pow_bits = 8;
-    if let Some(tl) = timelock_secs {
-        cfg.lock.proposal_timelock_secs = tl;
-    }
     let srv = TestServer::start(cfg).await;
     (admin_sk, admin_pk, srv)
 }

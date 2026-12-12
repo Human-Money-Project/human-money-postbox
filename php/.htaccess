@@ -2,7 +2,7 @@
 Options -Indexes
 
 # Protect configuration, dotfiles, internal state, rate-limiter, member lists, lock handlers, and temporary files from direct web access
-<FilesMatch "^(\..*|config\.php|lock_handler\.php|lock_rotation\.php|ratelimit\.bin\.php|members\..*\.php|.*\.tmp.*)$">
+<FilesMatch "^(\..*|config\.php|lock_handler\.php|ratelimit\.bin\.php|members\..*\.php|.*\.tmp.*)$">
     <IfModule mod_authz_core.c>
         Require all denied
     </IfModule>
@@ -12,9 +12,8 @@ Options -Indexes
     </IfModule>
 </FilesMatch>
 
-# Clean URL aliases for /sync and /anchors/<anchor_id>.bin
+# Clean URL alias for /sync
 <IfModule mod_rewrite.c>
     RewriteEngine On
     RewriteRule ^sync$ sync.php [QSA,L]
-    RewriteRule ^anchors/([0-9a-f]{64}\.bin)$ sync.php?__anchor=$1 [QSA,L]
 </IfModule>

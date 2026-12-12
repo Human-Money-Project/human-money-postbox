@@ -22,7 +22,6 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 # Canonical update-safe PHP file list (never includes config.php, .htaccess, state, members, or data_dir)
 cp "${PHP_DIR}/sync.php" "${STAGE_DIR}/sync.php"
 cp "${PHP_DIR}/lock_handler.php" "${STAGE_DIR}/lock_handler.php"
-cp "${PHP_DIR}/lock_rotation.php" "${STAGE_DIR}/lock_rotation.php"
 cp "${PHP_DIR}/config.example.php" "${STAGE_DIR}/config.example.php"
 cp "${PHP_DIR}/.htaccess" "${STAGE_DIR}/.htaccess.example"
 cp "${PHP_DIR}/README.md" "${STAGE_DIR}/README.md"
@@ -37,7 +36,6 @@ rm -f "$OUT_ZIP"
   TZ=UTC zip -X -q "$OUT_ZIP" \
     sync.php \
     lock_handler.php \
-    lock_rotation.php \
     config.example.php \
     .htaccess.example \
     README.md \

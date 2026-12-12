@@ -281,7 +281,7 @@ async fn test_lock_batch_idempotency_conflict_partial_batch_rollback_and_gc_immu
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
     let quarter = humoco_proto::encode_quarter(2031, 2).unwrap();
     let manifest = build_single_server_manifest(&admin_sk, lock_pub, creator_mig_pub, quarter);
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let bucket = humoco_proto::derive_bucket(&anchor_id, &lock_pub);
 
     let (t_code, t_json) = fetch_ticket_signed(&srv, &user_sk, anchor_id, quarter).await;
@@ -579,7 +579,7 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
         let lp = db.lock_pubkey_bytes().unwrap();
         let admin_sk_local = SigningKey::from_bytes(&[9u8; 32]);
         let man = build_single_server_manifest(&admin_sk_local, lp, creator_mig_pub, quarter);
-        let aid = man.rev1_anchor_id().unwrap();
+        let aid = man.anchor_id().unwrap();
         let bkt = humoco_proto::derive_bucket(&aid, &lp);
 
         let now = unix_now();
@@ -627,7 +627,6 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
             manifest: Some(man.clone()),
             genesis_ticket: Some(tkt.clone()),
             known_head_receipt: None,
-            quorum_certificates: Vec::new(),
         };
         let (code, _) = db.process_lock_batch(&cfg, req, now).unwrap();
         assert_eq!(code, 200);
@@ -650,7 +649,6 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
                     manifest: Some(manifest.clone()),
                     genesis_ticket: Some(ticket.clone()),
                     known_head_receipt: None,
-                    quorum_certificates: Vec::new(),
                 },
                 unix_now(),
             )
@@ -679,7 +677,6 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: Some(receipt_seq2),
-                quorum_certificates: Vec::new(),
             },
             unix_now(),
         )
@@ -699,7 +696,6 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: None,
-                quorum_certificates: Vec::new(),
             },
             unix_now(),
         )
@@ -710,13 +706,13 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
 
 #[tokio::test]
 async fn test_s01_output_branch_claimed_aborts_partial_batch_atomically() {
-    let (admin_sk, _, srv) = start_lock_test_server(true, None).await;
+    let (admin_sk, _, srv) = start_lock_test_server(true).await;
     let lock_pub = srv.state.db.lock_pubkey_bytes().unwrap();
     let creator_mig_sk = SigningKey::from_bytes(&[121u8; 32]);
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
     let quarter = humoco_proto::encode_quarter(2031, 3).unwrap();
     let manifest = build_single_server_manifest(&admin_sk, lock_pub, creator_mig_pub, quarter);
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let bucket = humoco_proto::derive_bucket(&anchor_id, &lock_pub);
     let bucket_hex = hex::encode(bucket);
     let ticket = issue_pow_ticket_http(&srv, anchor_id, quarter).await;
@@ -944,13 +940,13 @@ async fn test_s01_max_buckets_enforced_on_ticket_and_batch_creation() {
     let cmig1_sk = SigningKey::from_bytes(&[161u8; 32]);
     let cmig1_pub = cmig1_sk.verifying_key().to_bytes();
     let m1 = build_single_server_manifest(&admin_sk, lock_pub, cmig1_pub, quarter);
-    let aid1 = m1.rev1_anchor_id().unwrap();
+    let aid1 = m1.anchor_id().unwrap();
     let b1 = humoco_proto::derive_bucket(&aid1, &lock_pub);
 
     let cmig2_sk = SigningKey::from_bytes(&[162u8; 32]);
     let cmig2_pub = cmig2_sk.verifying_key().to_bytes();
     let m2 = build_single_server_manifest(&admin_sk, lock_pub, cmig2_pub, quarter);
-    let aid2 = m2.rev1_anchor_id().unwrap();
+    let aid2 = m2.anchor_id().unwrap();
     let b2 = humoco_proto::derive_bucket(&aid2, &lock_pub);
 
     // Pre-fetch ticket2 BEFORE Bucket 1 exists (simulates pre-issued GenesisTicket race).
@@ -1359,7 +1355,7 @@ async fn test_s09_f2_lock_selftest_delegate_and_probe_parity() {
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
     let manifest =
         build_single_server_manifest(&admin_sk, lock_pub_bytes, creator_mig_pub, quarter);
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let _bucket = humoco_proto::derive_bucket(&anchor_id, &lock_pub_bytes);
 
     let (outsider_code, _) = fetch_ticket_signed(&srv, &outsider_sk, anchor_id, quarter).await;
@@ -1380,7 +1376,7 @@ async fn test_s09_f2_lock_ticket_batch_split_branches_and_inode_warning() {
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
     let manifest =
         build_single_server_manifest(&admin_sk, lock_pub_bytes, creator_mig_pub, quarter);
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let bucket = humoco_proto::derive_bucket(&anchor_id, &lock_pub_bytes);
 
     // 4. Valid GenesisTicket + verify GenesisTicket::verify()
@@ -1716,7 +1712,7 @@ async fn test_s09_f2_lock_ticket_batch_split_branches_and_inode_warning() {
 
 #[tokio::test]
 async fn test_t1_07b_server_rejects_unsigned_locator_tamper_and_cleartext_http_url() {
-    let (admin_sk, _, srv) = start_lock_test_server(true, None).await;
+    let (admin_sk, _, srv) = start_lock_test_server(true).await;
     let lock_pub = srv.state.db.lock_pubkey_bytes().unwrap();
     let creator_mig_sk = SigningKey::from_bytes(&[199u8; 32]);
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
@@ -1725,7 +1721,7 @@ async fn test_t1_07b_server_rejects_unsigned_locator_tamper_and_cleartext_http_u
     // Valid baseline manifest establishes anchor_id and proves POST ?lock path executes.
     let valid_manifest =
         build_single_server_manifest(&admin_sk, lock_pub, creator_mig_pub, quarter);
-    let anchor_id = valid_manifest.rev1_anchor_id().unwrap();
+    let anchor_id = valid_manifest.anchor_id().unwrap();
     let bucket = humoco_proto::derive_bucket(&anchor_id, &lock_pub);
     let ticket = issue_pow_ticket_http(&srv, anchor_id, quarter).await;
     let g_sk = SigningKey::from_bytes(&[200u8; 32]);
@@ -1779,7 +1775,6 @@ async fn test_t1_07b_server_rejects_unsigned_locator_tamper_and_cleartext_http_u
         "https://evil.example/data",
         &admin_sk,
         lock_pub,
-        humoco_proto::NominatedBy::Creator,
     );
     let mut http_manifest = valid_manifest.clone();
     http_manifest.servers = vec![http_signed_entry];
@@ -1855,7 +1850,7 @@ async fn test_plan03_flat_pow_defaults_and_entry_limits() {
     let (creator_mig_sk, _) = gen_keypair();
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
     let man = build_single_server_manifest(&admin_sk, lock_pub, creator_mig_pub, quarter);
-    let aid = man.rev1_anchor_id().unwrap();
+    let aid = man.anchor_id().unwrap();
     let bucket = humoco_proto::derive_bucket(&aid, &lock_pub);
     let now = unix_now();
     let tkt = issue_pow_ticket_db(&srv, aid, quarter, now);
@@ -1923,7 +1918,6 @@ async fn test_plan03_flat_pow_defaults_and_entry_limits() {
                 manifest: Some(man),
                 genesis_ticket: Some(tkt),
                 known_head_receipt: None,
-                quorum_certificates: Vec::new(),
             },
             now,
         )
@@ -1944,7 +1938,6 @@ async fn test_plan03_flat_pow_defaults_and_entry_limits() {
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: None,
-                quorum_certificates: Vec::new(),
             },
             now,
         )
@@ -1961,7 +1954,7 @@ async fn test_plan03_flat_pow_defaults_and_entry_limits() {
     let srv8 = TestServer::start(cfg8).await;
     let lp8 = srv8.state.db.lock_pubkey_bytes().unwrap();
     let man8 = build_single_server_manifest(&admin_sk, lp8, creator_mig_pub, quarter);
-    let aid8 = man8.rev1_anchor_id().unwrap();
+    let aid8 = man8.anchor_id().unwrap();
     let bkt8 = humoco_proto::derive_bucket(&aid8, &lp8);
     let tkt8 = issue_pow_ticket_db(&srv8, aid8, quarter, now);
     let mut bad_pow_root = sign_lock_entry_helper(
@@ -1996,7 +1989,6 @@ async fn test_plan03_flat_pow_defaults_and_entry_limits() {
                 manifest: Some(man8.clone()),
                 genesis_ticket: Some(tkt8.clone()),
                 known_head_receipt: None,
-                quorum_certificates: Vec::new(),
             },
             now,
         )
@@ -2060,7 +2052,6 @@ async fn test_plan03_flat_pow_defaults_and_entry_limits() {
                 manifest: Some(man8),
                 genesis_ticket: Some(tkt8),
                 known_head_receipt: None,
-                quorum_certificates: Vec::new(),
             },
             now,
         )
@@ -2071,7 +2062,7 @@ async fn test_plan03_flat_pow_defaults_and_entry_limits() {
 }
 
 #[tokio::test]
-async fn test_plan03_cosigner_bound_root_slot_and_410_retention_expiry() {
+async fn test_plan03_bound_root_slot_and_410_retention_expiry() {
     let (admin_sk, admin_pk) = gen_keypair();
     let mut cfg = base_hybrid_config(&admin_pk);
     cfg.lock.allow_pow_tickets = true;
@@ -2079,21 +2070,18 @@ async fn test_plan03_cosigner_bound_root_slot_and_410_retention_expiry() {
     cfg.lock.max_entries_per_bound_bucket = 2;
     let srv = TestServer::start(cfg).await;
     let lock_pub = srv.state.db.lock_pubkey_bytes().unwrap();
-    let (creator_mig_sk, _) = gen_keypair();
-    let (cosigner_sk, _) = gen_keypair();
+    let (creator_root_sk, _) = gen_keypair();
     let q = humoco_proto::encode_quarter(2031, 4).unwrap();
     let now = unix_now();
-    let e_s1 = server_entry_for_test(&srv, &admin_sk, humoco_proto::NominatedBy::Creator);
+    let e_s1 = server_entry_for_test(&srv, &admin_sk);
     let man = build_multi_server_manifest(
         vec![e_s1],
-        Vec::new(),
         1,
-        creator_mig_sk.verifying_key().to_bytes(),
-        vec![cosigner_sk.verifying_key().to_bytes()],
+        creator_root_sk.verifying_key().to_bytes(),
         now * 1000,
         q,
     );
-    let aid = man.rev1_anchor_id().unwrap();
+    let aid = man.anchor_id().unwrap();
     let bucket = humoco_proto::derive_bucket(&aid, &lock_pub);
 
     let (g0, _) = gen_keypair();
@@ -2108,7 +2096,7 @@ async fn test_plan03_cosigner_bound_root_slot_and_410_retention_expiry() {
         &g0,
         humoco_proto::hash_pubkey_sha3(r1.verifying_key().as_bytes()),
         None,
-        Some(&creator_mig_sk),
+        Some(&creator_root_sk),
         0,
     );
     let root_b = sign_lock_entry_helper(
@@ -2121,7 +2109,7 @@ async fn test_plan03_cosigner_bound_root_slot_and_410_retention_expiry() {
         &g0,
         [0x77; 32],
         None,
-        Some(&creator_mig_sk),
+        Some(&creator_root_sk),
         0,
     );
     let (r2, _) = gen_keypair();
@@ -2139,32 +2127,7 @@ async fn test_plan03_cosigner_bound_root_slot_and_410_retention_expiry() {
         0,
     );
 
-    // 1. Unbound ticket on cosigner-anchored bucket -> 422
-    let unbound_tkt = issue_pow_ticket_db(&srv, aid, q, now);
-    let err_unbound = srv
-        .state
-        .db
-        .process_lock_batch(
-            &srv.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
-                anchor_id: aid,
-                bucket,
-                recipient_nonce: [0x11; 32],
-                entries: vec![root_a.to_wire_hex().unwrap()],
-                manifest: Some(man.clone()),
-                genesis_ticket: Some(unbound_tkt),
-                known_head_receipt: None,
-                quorum_certificates: Vec::new(),
-            },
-            now,
-        )
-        .unwrap_err();
-    assert!(matches!(
-        err_unbound,
-        humoco_sync_server::db::DbError::Http { status: 422, .. }
-    ));
-
-    // 2. Bound ticket allows root_a -> second depth=0 root (root_b) rejected with 403!
+    // 1. Bound ticket allows root_a -> second depth=0 root (root_b) rejected with 403!
     let bound_tkt = issue_bound_ticket_for_test(&srv, aid, q, now + 1, Some(root_a.slot));
     let (ok_c, _) = srv
         .state
@@ -2179,7 +2142,6 @@ async fn test_plan03_cosigner_bound_root_slot_and_410_retention_expiry() {
                 manifest: Some(man),
                 genesis_ticket: Some(bound_tkt),
                 known_head_receipt: None,
-                quorum_certificates: Vec::new(),
             },
             now,
         )
@@ -2199,7 +2161,6 @@ async fn test_plan03_cosigner_bound_root_slot_and_410_retention_expiry() {
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: None,
-                quorum_certificates: Vec::new(),
             },
             now,
         )
@@ -2209,7 +2170,7 @@ async fn test_plan03_cosigner_bound_root_slot_and_410_retention_expiry() {
         humoco_sync_server::db::DbError::Http { status: 403, .. }
     ));
 
-    // 3. Valid depth=1 child_a commits (entry_count=2), then 3rd slot hits bound limit 507
+    // 2. Valid depth=1 child_a commits (entry_count=2), then 3rd slot hits bound limit 507
     let (ch_c, _) = srv
         .state
         .db
@@ -2223,7 +2184,6 @@ async fn test_plan03_cosigner_bound_root_slot_and_410_retention_expiry() {
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: None,
-                quorum_certificates: Vec::new(),
             },
             now,
         )
@@ -2256,7 +2216,6 @@ async fn test_plan03_cosigner_bound_root_slot_and_410_retention_expiry() {
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: None,
-                quorum_certificates: Vec::new(),
             },
             now,
         )
@@ -2264,7 +2223,7 @@ async fn test_plan03_cosigner_bound_root_slot_and_410_retention_expiry() {
     assert_eq!(bnd507_c, 507);
     assert_eq!(bnd507_v["error"], "bucket_entry_limit_reached");
 
-    // 4. Past-retention ticket & batch return 410 retention_expired without revocation
+    // 3. Past-retention ticket & batch return 410 retention_expired without revocation
     let t_expired = humoco_proto::bucket_purge_after_secs(q).unwrap();
     let tkt_exp_err = srv
         .state
@@ -2302,7 +2261,6 @@ async fn test_plan03_cosigner_bound_root_slot_and_410_retention_expiry() {
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: None,
-                quorum_certificates: Vec::new(),
             },
             t_expired,
         )
@@ -2313,426 +2271,28 @@ async fn test_plan03_cosigner_bound_root_slot_and_410_retention_expiry() {
 }
 
 #[tokio::test]
-async fn test_plan03_server3_qc_conflict_promotion_with_poisoned_output_claim() {
-    // Setup 2-of-3 committee: S1, S2, S3
-    let (a1_sk, _, s1) = start_lock_test_server(true, None).await;
-    let (a2_sk, _, s2) = start_lock_test_server(true, None).await;
-    let (a3_sk, _, s3) = start_lock_test_server(true, None).await;
-    let q = humoco_proto::encode_quarter(2031, 4).unwrap();
-    let now = unix_now();
-    let creator_mig_sk = SigningKey::from_bytes(&[0xC1; 32]);
-    let man = build_multi_server_manifest(
-        vec![
-            server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator),
-            server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Creator),
-            server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Creator),
-        ],
-        Vec::new(),
-        2,
-        creator_mig_sk.verifying_key().to_bytes(),
-        Vec::new(),
-        now * 1000,
-        q,
-    );
-    let aid = man.rev1_anchor_id().unwrap();
-
-    let (g_sk, _) = gen_keypair();
-    let (eve_sk, _) = gen_keypair();
-    let (bob_sk, _) = gen_keypair();
-    let (carol_sk, _) = gen_keypair();
-    let root_a = sign_lock_entry_helper(
-        aid,
-        [0x51; 32],
-        [0; 32],
-        0,
-        0,
-        [0xA1; 32],
-        &g_sk,
-        humoco_proto::hash_pubkey_sha3(eve_sk.verifying_key().as_bytes()),
-        None,
-        Some(&creator_mig_sk),
-        0,
-    );
-    let root_b = sign_lock_entry_helper(
-        aid,
-        [0x51; 32],
-        [0; 32],
-        0,
-        0,
-        [0xB1; 32],
-        &g_sk,
-        humoco_proto::hash_pubkey_sha3(bob_sk.verifying_key().as_bytes()),
-        None,
-        Some(&creator_mig_sk),
-        0,
-    );
-    let child_of_a = sign_lock_entry_helper(
-        aid,
-        [0x52; 32],
-        root_a.slot,
-        0,
-        1,
-        [0xA2; 32],
-        &eve_sk,
-        [0x99; 32],
-        None,
-        None,
-        0,
-    );
-    let child_of_b = sign_lock_entry_helper(
-        aid,
-        [0x53; 32],
-        root_b.slot,
-        0,
-        1,
-        [0xB2; 32],
-        &bob_sk,
-        humoco_proto::hash_pubkey_sha3(carol_sk.verifying_key().as_bytes()),
-        None,
-        None,
-        0,
-    );
-
-    // S1 + S2 commit honest root_b -> build QuorumCertificate(root_b)
-    let mut qc_receipts = Vec::new();
-    for srv in [&s1, &s2] {
-        let lp = srv.state.db.lock_pubkey_bytes().unwrap();
-        let bkt = humoco_proto::derive_bucket(&aid, &lp);
-        let tkt = issue_pow_ticket_db(srv, aid, q, now);
-        let (c, v) = srv
-            .state
-            .db
-            .process_lock_batch(
-                &srv.state.config,
-                humoco_sync_server::locks::LockBatchRequest {
-                    anchor_id: aid,
-                    bucket: bkt,
-                    recipient_nonce: [0x31; 32],
-                    entries: vec![root_b.to_wire_hex().unwrap()],
-                    manifest: Some(man.clone()),
-                    genesis_ticket: Some(tkt),
-                    known_head_receipt: None,
-                    quorum_certificates: Vec::new(),
-                },
-                now,
-            )
-            .unwrap();
-        assert_eq!(c, 200);
-        let r: humoco_proto::LockReceipt =
-            serde_json::from_value(v["receipts"][0].clone()).unwrap();
-        assert_eq!(r.manifest_revision, 1);
-        qc_receipts.push(r);
-    }
-    let qc_b = humoco_proto::QuorumCertificate {
-        slot: root_b.slot,
-        child_lock: root_b.child_lock,
-        receipts: qc_receipts,
-    };
-
-    // Attacker poisons Server 3 with root_a AND spends child_of_a (ob=0) on Server 3!
-    let lp3 = s3.state.db.lock_pubkey_bytes().unwrap();
-    let bkt3 = humoco_proto::derive_bucket(&aid, &lp3);
-    let tkt3 = issue_pow_ticket_db(&s3, aid, q, now);
-    let (cp3, _) = s3
-        .state
-        .db
-        .process_lock_batch(
-            &s3.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
-                anchor_id: aid,
-                bucket: bkt3,
-                recipient_nonce: [0x32; 32],
-                entries: vec![
-                    root_a.to_wire_hex().unwrap(),
-                    child_of_a.to_wire_hex().unwrap(),
-                ],
-                manifest: Some(man),
-                genesis_ticket: Some(tkt3),
-                known_head_receipt: None,
-                quorum_certificates: Vec::new(),
-            },
-            now,
-        )
-        .unwrap();
-    assert_eq!(cp3, 200);
-
-    // Without QC, Bob submitting [root_b, child_of_b] stops at idx=0 conflict!
-    let (no_qc_c, no_qc_v) = s3
-        .state
-        .db
-        .process_lock_batch(
-            &s3.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
-                anchor_id: aid,
-                bucket: bkt3,
-                recipient_nonce: [0x33; 32],
-                entries: vec![
-                    root_b.to_wire_hex().unwrap(),
-                    child_of_b.to_wire_hex().unwrap(),
-                ],
-                manifest: None,
-                genesis_ticket: None,
-                known_head_receipt: None,
-                quorum_certificates: Vec::new(),
-            },
-            now,
-        )
-        .unwrap();
-    assert_eq!(no_qc_c, 200);
-    assert_eq!(no_qc_v["status"], "conflict");
-
-    // WITH QC(root_b), Server 3 promotes slot to LOCK_CONFLICTS (preserving A & B, never signing a 2nd FirstWrite for root_b!),
-    // AND commits Bob's child_of_b with FirstWrite EVEN THOUGH Eve already claimed (A.entry_hash, ob=0)!
-    let heal_resp = s3
-        .client
-        .post(format!("{}/sync.php?lock", s3.base_url))
-        .json(&serde_json::json!({
-            "anchor_id": hex::encode(aid),
-            "bucket": hex::encode(bkt3),
-            "recipient_nonce": hex::encode([0x34; 32]),
-            "entries": [root_b.to_wire_hex().unwrap(), child_of_b.to_wire_hex().unwrap()],
-            "manifest": serde_json::Value::Null,
-            "genesis_ticket": serde_json::Value::Null,
-            "known_head_receipt": serde_json::Value::Null,
-            "quorum_certificates": [qc_b],
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(heal_resp.status().as_u16(), 200);
-    let heal_val: serde_json::Value = heal_resp.json().await.unwrap();
-    assert_eq!(heal_val["status"], "ok");
-    let rcpts: Vec<humoco_proto::LockReceipt> =
-        serde_json::from_value(heal_val["receipts"].clone()).unwrap();
-    assert_eq!(rcpts.len(), 2);
-    assert_eq!(rcpts[0].kind, humoco_proto::LockReceiptKind::ConflictSeen);
-    assert_eq!(rcpts[1].kind, humoco_proto::LockReceiptKind::FirstWrite);
-    assert_eq!(rcpts[1].slot, child_of_b.slot);
-    assert_eq!(rcpts[1].lock_pub, lp3);
-    assert_eq!(rcpts[1].bucket, bkt3);
-    assert!(rcpts[1].verify_signature());
-    // write_seq before heal was 2 (root_a, child_of_a); promoting root_b added 0, committing child_of_b added 1 -> write_seq == 3!
-    assert_eq!(rcpts[1].write_seq, 3);
-}
-
-#[tokio::test]
-async fn test_lock_freeze_cold_bootstrap_enforces_ticket_admission() {
+async fn test_lock_missing_parent_returns_canonical_422() {
     let (admin_sk, admin_pk) = gen_keypair();
     let mut cfg = base_hybrid_config(&admin_pk);
     cfg.lock.allow_pow_tickets = true;
     cfg.lock.ticket_pow_bits = 8;
-    let srv = TestServer::start(cfg).await;
-    let lock_pub = srv.state.db.lock_pubkey_bytes().unwrap();
-    let (creator_mig_sk, _) = gen_keypair();
-    let (cosigner_sk, _) = gen_keypair();
+    let s1 = TestServer::start(cfg).await;
+    let (creator_root_sk, _) = gen_keypair();
     let q = humoco_proto::encode_quarter(2031, 4).unwrap();
     let now = unix_now();
-    let e_s1 = server_entry_for_test(&srv, &admin_sk, humoco_proto::NominatedBy::Creator);
     let man = build_multi_server_manifest(
-        vec![e_s1],
-        Vec::new(),
+        vec![server_entry_for_test(&s1, &admin_sk)],
         1,
-        creator_mig_sk.verifying_key().to_bytes(),
-        vec![cosigner_sk.verifying_key().to_bytes()],
+        creator_root_sk.verifying_key().to_bytes(),
         now * 1000,
         q,
     );
-    let aid = man.rev1_anchor_id().unwrap();
-    let bucket = humoco_proto::derive_bucket(&aid, &lock_pub);
-
-    // Cold-bootstrap bucket via creator Heartbeat BEFORE any POST ?lock arrives
-    let mut hb = humoco_proto::CreatorHeartbeat {
-        anchor_id: aid,
-        timestamp_secs: now,
-        sig: [0; 64],
-    };
-    hb.sig = creator_mig_sk.sign(&hb.digest()).to_bytes();
-    let (hb_c, _) = srv
-        .state
-        .db
-        .process_lock_freeze(
-            &srv.state.config,
-            humoco_sync_server::lock_rotation::LockFreezeRequest::Heartbeat {
-                heartbeat: hb,
-                current_manifest: Some(man.clone()),
-            },
-            now,
-        )
-        .unwrap();
-    assert_eq!(hb_c, 200);
-
-    let (g0, _) = gen_keypair();
-    let root_a = sign_lock_entry_helper(
-        aid,
-        [0x91; 32],
-        [0; 32],
-        0,
-        0,
-        [0x51; 32],
-        &g0,
-        [0x61; 32],
-        None,
-        Some(&creator_mig_sk),
-        0,
-    );
-    let root_wrong = sign_lock_entry_helper(
-        aid,
-        [0x92; 32],
-        [0; 32],
-        0,
-        0,
-        [0x52; 32],
-        &g0,
-        [0x62; 32],
-        None,
-        Some(&creator_mig_sk),
-        0,
-    );
-
-    // 1. POST ?lock without ticket MUST still be rejected (400)
-    let err_missing = srv
-        .state
-        .db
-        .process_lock_batch(
-            &srv.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
-                anchor_id: aid,
-                bucket,
-                recipient_nonce: [0x11; 32],
-                entries: vec![root_a.to_wire_hex().unwrap()],
-                manifest: None,
-                genesis_ticket: None,
-                known_head_receipt: None,
-                quorum_certificates: Vec::new(),
-            },
-            now,
-        )
-        .unwrap_err();
-    assert!(matches!(
-        err_missing,
-        humoco_sync_server::db::DbError::Http { status: 400, .. }
-    ));
-
-    // 2. Unbound ticket MUST still be rejected (422)
-    let unbound_tkt = issue_pow_ticket_db(&srv, aid, q, now);
-    let err_unbound = srv
-        .state
-        .db
-        .process_lock_batch(
-            &srv.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
-                anchor_id: aid,
-                bucket,
-                recipient_nonce: [0x12; 32],
-                entries: vec![root_a.to_wire_hex().unwrap()],
-                manifest: Some(man.clone()),
-                genesis_ticket: Some(unbound_tkt),
-                known_head_receipt: None,
-                quorum_certificates: Vec::new(),
-            },
-            now,
-        )
-        .unwrap_err();
-    assert!(matches!(
-        err_unbound,
-        humoco_sync_server::db::DbError::Http { status: 422, .. }
-    ));
-
-    // 3. Valid bound ticket admits the bucket and enforces bound_root_slot (403 on wrong root)
-    let bound_tkt = issue_bound_ticket_for_test(&srv, aid, q, now + 1, Some(root_a.slot));
-    let (ok_c, _) = srv
-        .state
-        .db
-        .process_lock_batch(
-            &srv.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
-                anchor_id: aid,
-                bucket,
-                recipient_nonce: [0x13; 32],
-                entries: vec![root_a.to_wire_hex().unwrap()],
-                manifest: Some(man),
-                genesis_ticket: Some(bound_tkt),
-                known_head_receipt: None,
-                quorum_certificates: Vec::new(),
-            },
-            now,
-        )
-        .unwrap();
-    assert_eq!(ok_c, 200);
-
-    let err_wrong_root = srv
-        .state
-        .db
-        .process_lock_batch(
-            &srv.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
-                anchor_id: aid,
-                bucket,
-                recipient_nonce: [0x14; 32],
-                entries: vec![root_wrong.to_wire_hex().unwrap()],
-                manifest: None,
-                genesis_ticket: None,
-                known_head_receipt: None,
-                quorum_certificates: Vec::new(),
-            },
-            now,
-        )
-        .unwrap_err();
-    assert!(matches!(
-        err_wrong_root,
-        humoco_sync_server::db::DbError::Http { status: 403, .. }
-    ));
-}
-
-#[tokio::test]
-async fn test_lock_missing_parent_returns_canonical_422_and_qc_persists_output_claims() {
-    let (admin_sk, admin_pk) = gen_keypair();
-    let mut cfg = base_hybrid_config(&admin_pk);
-    cfg.lock.allow_pow_tickets = true;
-    cfg.lock.ticket_pow_bits = 8;
-    let s1 = TestServer::start(cfg.clone()).await;
-    let s2 = TestServer::start(cfg.clone()).await;
-    let s3 = TestServer::start(cfg).await;
-    let (creator_mig_sk, _) = gen_keypair();
-    let q = humoco_proto::encode_quarter(2031, 4).unwrap();
-    let now = unix_now();
-    let man = build_multi_server_manifest(
-        vec![
-            server_entry_for_test(&s1, &admin_sk, humoco_proto::NominatedBy::Creator),
-            server_entry_for_test(&s2, &admin_sk, humoco_proto::NominatedBy::Creator),
-            server_entry_for_test(&s3, &admin_sk, humoco_proto::NominatedBy::Creator),
-        ],
-        Vec::new(),
-        2,
-        creator_mig_sk.verifying_key().to_bytes(),
-        Vec::new(),
-        now * 1000,
-        q,
-    );
-    let aid = man.rev1_anchor_id().unwrap();
+    let aid = man.anchor_id().unwrap();
     let lp1 = s1.state.db.lock_pubkey_bytes().unwrap();
-    let lp2 = s2.state.db.lock_pubkey_bytes().unwrap();
-    let lp3 = s3.state.db.lock_pubkey_bytes().unwrap();
     let b1 = humoco_proto::derive_bucket(&aid, &lp1);
-    let b2 = humoco_proto::derive_bucket(&aid, &lp2);
-    let b3 = humoco_proto::derive_bucket(&aid, &lp3);
 
     let (r0, _) = gen_keypair();
-    let (eve, _) = gen_keypair();
     let (bob, _) = gen_keypair();
-    let root_a = sign_lock_entry_helper(
-        aid,
-        [0x81; 32],
-        [0; 32],
-        0,
-        0,
-        [0xa1; 32],
-        &r0,
-        humoco_proto::hash_pubkey_sha3(eve.verifying_key().as_bytes()),
-        None,
-        Some(&creator_mig_sk),
-        0,
-    );
     let root_b = sign_lock_entry_helper(
         aid,
         [0x81; 32],
@@ -2743,20 +2303,7 @@ async fn test_lock_missing_parent_returns_canonical_422_and_qc_persists_output_c
         &r0,
         humoco_proto::hash_pubkey_sha3(bob.verifying_key().as_bytes()),
         None,
-        Some(&creator_mig_sk),
-        0,
-    );
-    let child_1a = sign_lock_entry_helper(
-        aid,
-        [0x82; 32],
-        root_a.slot,
-        0,
-        1,
-        [0xa2; 32],
-        &eve,
-        [0x66; 32],
-        Some(root_a.entry_hash().unwrap()),
-        None,
+        Some(&creator_root_sk),
         0,
     );
     let child_1b = sign_lock_entry_helper(
@@ -2772,35 +2319,21 @@ async fn test_lock_missing_parent_returns_canonical_422_and_qc_persists_output_c
         None,
         0,
     );
-    let competing_child_b = sign_lock_entry_helper(
-        aid,
-        [0x83; 32],
-        root_b.slot,
-        0,
-        1,
-        [0xb3; 32],
-        &bob,
-        [0x78; 32],
-        Some(root_b.entry_hash().unwrap()),
-        None,
-        0,
-    );
 
-    // 1. Missing parent returns 422 {error: "missing_parent"}
-    let (mp_c, mp_v) = s3
+    // Missing parent returns 422 {error: "missing_parent"}
+    let (mp_c, mp_v) = s1
         .state
         .db
         .process_lock_batch(
-            &s3.state.config,
+            &s1.state.config,
             humoco_sync_server::locks::LockBatchRequest {
                 anchor_id: aid,
-                bucket: b3,
+                bucket: b1,
                 recipient_nonce: [0x21; 32],
                 entries: vec![child_1b.to_wire_hex().unwrap()],
                 manifest: Some(man.clone()),
-                genesis_ticket: Some(issue_bound_ticket_for_test(&s3, aid, q, now, None)),
+                genesis_ticket: Some(issue_bound_ticket_for_test(&s1, aid, q, now, None)),
                 known_head_receipt: None,
-                quorum_certificates: Vec::new(),
             },
             now,
         )
@@ -2808,8 +2341,8 @@ async fn test_lock_missing_parent_returns_canonical_422_and_qc_persists_output_c
     assert_eq!(mp_c, 422);
     assert_eq!(mp_v["error"], humoco_proto::LOCK_ERR_MISSING_PARENT);
 
-    // 2. Write [root_b, child_1b] on S1+S2 -> QC(root_b) & QC(child_1b)
-    let (_, v1) = s1
+    // Positive baseline: submitting [root_b, child_1b] succeeds 200
+    let (ok_c, ok_v) = s1
         .state
         .db
         .process_lock_batch(
@@ -2822,140 +2355,16 @@ async fn test_lock_missing_parent_returns_canonical_422_and_qc_persists_output_c
                     root_b.to_wire_hex().unwrap(),
                     child_1b.to_wire_hex().unwrap(),
                 ],
-                manifest: Some(man.clone()),
-                genesis_ticket: Some(issue_bound_ticket_for_test(&s1, aid, q, now, None)),
-                known_head_receipt: None,
-                quorum_certificates: Vec::new(),
-            },
-            now,
-        )
-        .unwrap();
-    let (_, v2) = s2
-        .state
-        .db
-        .process_lock_batch(
-            &s2.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
-                anchor_id: aid,
-                bucket: b2,
-                recipient_nonce: [0x23; 32],
-                entries: vec![
-                    root_b.to_wire_hex().unwrap(),
-                    child_1b.to_wire_hex().unwrap(),
-                ],
-                manifest: Some(man.clone()),
-                genesis_ticket: Some(issue_bound_ticket_for_test(&s2, aid, q, now, None)),
-                known_head_receipt: None,
-                quorum_certificates: Vec::new(),
-            },
-            now,
-        )
-        .unwrap();
-    let qc_root_b = humoco_proto::QuorumCertificate {
-        slot: root_b.slot,
-        child_lock: root_b.child_lock,
-        receipts: vec![
-            serde_json::from_value(v1["receipts"][0].clone()).unwrap(),
-            serde_json::from_value(v2["receipts"][0].clone()).unwrap(),
-        ],
-    };
-    let qc_child_1b = humoco_proto::QuorumCertificate {
-        slot: child_1b.slot,
-        child_lock: child_1b.child_lock,
-        receipts: vec![
-            serde_json::from_value(v1["receipts"][1].clone()).unwrap(),
-            serde_json::from_value(v2["receipts"][1].clone()).unwrap(),
-        ],
-    };
-
-    // Write [root_a, child_1a] on S3 (claims (root_a.entry_hash, 0) -> slot_1),
-    // promote root_b via QC(root_b) as sole/last entry, then promote child_1b via QC(child_1b)
-    // AS THE LAST ENTRY of a batch (idx + 1 == entries.len()).
-    let _ = s3
-        .state
-        .db
-        .process_lock_batch(
-            &s3.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
-                anchor_id: aid,
-                bucket: b3,
-                recipient_nonce: [0x24; 32],
-                entries: vec![
-                    root_a.to_wire_hex().unwrap(),
-                    child_1a.to_wire_hex().unwrap(),
-                ],
                 manifest: Some(man),
-                genesis_ticket: Some(issue_bound_ticket_for_test(&s3, aid, q, now + 1, None)),
+                genesis_ticket: Some(issue_bound_ticket_for_test(&s1, aid, q, now + 1, None)),
                 known_head_receipt: None,
-                quorum_certificates: Vec::new(),
             },
             now,
         )
         .unwrap();
-
-    let (prom_root_c, _) = s3
-        .state
-        .db
-        .process_lock_batch(
-            &s3.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
-                anchor_id: aid,
-                bucket: b3,
-                recipient_nonce: [0x25; 32],
-                entries: vec![root_b.to_wire_hex().unwrap()],
-                manifest: None,
-                genesis_ticket: None,
-                known_head_receipt: None,
-                quorum_certificates: vec![qc_root_b],
-            },
-            now,
-        )
-        .unwrap();
-    assert_eq!(prom_root_c, 200);
-
-    let (prom_c, prom_v) = s3
-        .state
-        .db
-        .process_lock_batch(
-            &s3.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
-                anchor_id: aid,
-                bucket: b3,
-                recipient_nonce: [0x26; 32],
-                entries: vec![child_1b.to_wire_hex().unwrap()],
-                manifest: None,
-                genesis_ticket: None,
-                known_head_receipt: None,
-                quorum_certificates: vec![qc_child_1b],
-            },
-            now,
-        )
-        .unwrap();
-    assert_eq!(prom_c, 200);
-    assert_eq!(prom_v["status"], "conflict");
-
-    // Next batch with competing_child_b on (root_b, ob=0) MUST be rejected 409 output_branch_already_claimed
-    // because child_1b's last-entry QC promotion persisted (root_b.entry_hash, 0) -> child_1b.slot!
-    let (claim_c, claim_v) = s3
-        .state
-        .db
-        .process_lock_batch(
-            &s3.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
-                anchor_id: aid,
-                bucket: b3,
-                recipient_nonce: [0x27; 32],
-                entries: vec![competing_child_b.to_wire_hex().unwrap()],
-                manifest: None,
-                genesis_ticket: None,
-                known_head_receipt: None,
-                quorum_certificates: Vec::new(),
-            },
-            now,
-        )
-        .unwrap();
-    assert_eq!(claim_c, 409);
-    assert_eq!(claim_v["error"], "output_branch_already_claimed");
+    assert_eq!(ok_c, 200);
+    assert_eq!(ok_v["status"], "ok");
+    assert_eq!(ok_v["receipts"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -3096,35 +2505,10 @@ async fn test_parse_json_strict_rejects_duplicate_keys_and_trailing_garbage() {
 
 #[tokio::test]
 async fn test_parse_json_strict_rejects_duplicate_keys_on_post_lock_routes() {
-    let (admin_sk, admin_pk) = gen_keypair();
+    let (_admin_sk, admin_pk) = gen_keypair();
     let srv = TestServer::start(base_hybrid_config(&admin_pk)).await;
-    let expired_q = humoco_proto::encode_quarter(2020, 1).unwrap();
-    let exp_creator_sk = SigningKey::from_bytes(&[91u8; 32]);
-    let exp_srv_entry = server_entry_for_test(&srv, &admin_sk, humoco_proto::NominatedBy::Creator);
-    let exp_manifest = build_multi_server_manifest(
-        vec![exp_srv_entry.clone()],
-        Vec::new(),
-        1,
-        exp_creator_sk.verifying_key().to_bytes(),
-        Vec::new(),
-        1_700_000_000_000,
-        expired_q,
-    );
-    let exp_aid = exp_manifest.rev1_anchor_id().unwrap();
-    let exp_proposal = build_signed_proposal(
-        exp_aid,
-        1,
-        1,
-        vec![exp_srv_entry],
-        Vec::new(),
-        expired_q,
-        unix_now(),
-        humoco_proto::ProposalInitiator::Creator,
-        Some(&exp_creator_sk),
-        Vec::new(),
-    );
 
-    // 1. Non-400 post-parse baselines across all 5 POST lock endpoints
+    // 1. Non-400 post-parse baselines across both POST lock endpoints
     for (query, body, expected_status) in [
         (
             "lock_ticket",
@@ -3135,21 +2519,6 @@ async fn test_parse_json_strict_rejects_duplicate_keys_on_post_lock_routes() {
             "lock",
             serde_json::json!({"probe": true, "client_nonce": "11".repeat(32)}),
             200,
-        ),
-        (
-            "lock_freeze",
-            serde_json::json!({"action": "fetch_snapshot", "anchor_id": "11".repeat(32)}),
-            404,
-        ),
-        (
-            "lock_import",
-            serde_json::json!({"anchor_id": hex::encode(exp_aid), "active_manifest": exp_manifest, "proposal": exp_proposal, "snapshots": [], "quorum_certificates": []}),
-            410,
-        ),
-        (
-            "lock_commit",
-            serde_json::json!({"action": "sign_commit", "anchor_id": hex::encode(exp_aid), "proposal": exp_proposal, "imported_state_hash": "22".repeat(32), "import_acks": []}),
-            410,
         ),
     ] {
         let resp = srv
@@ -3166,13 +2535,10 @@ async fn test_parse_json_strict_rejects_duplicate_keys_on_post_lock_routes() {
         );
     }
 
-    // 2. Duplicate keys MUST return 400 across all 5 POST lock endpoints
+    // 2. Duplicate keys MUST return 400 across both POST lock endpoints
     for (query, raw_body) in [
         ("lock_ticket", br#"{"anchor_id":"aa","anchor_id":"bb","retain_until_quarter":8143}"#.as_slice()),
         ("lock", br#"{"probe":true,"probe":false,"client_nonce":"1111111111111111111111111111111111111111111111111111111111111111"}"#.as_slice()),
-        ("lock_freeze", br#"{"action":"fetch_snapshot","\u0061ction":"pre_freeze","anchor_id":"aa"}"#.as_slice()),
-        ("lock_import", br#"{"anchor_id":"aa","anchor_id":"bb"}"#.as_slice()),
-        ("lock_commit", br#"{"action":"sign_commit","action":"finalize","anchor_id":"aa"}"#.as_slice()),
     ] {
         let resp = srv
             .client

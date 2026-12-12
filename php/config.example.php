@@ -33,7 +33,7 @@ return [
         'enabled'                      => true,
         'max_retention_quarter'        => 8159,  // 2039-Q4
         'max_inodes'                   => 50000, // 80% soft warning in ?info, hard 507 on new tickets at 100%
-        'max_buckets'                  => 50000, // hard cap on tracked rotation/lock buckets
+        'max_buckets'                  => 50000, // hard cap on tracked lock buckets
         'max_entries_per_bucket'       => 1024,  // max slots per unbound series bucket
         'max_entries_per_bound_bucket' => 512,   // max slots per single-voucher bound bucket
         'pow_base_bits'                => 0,

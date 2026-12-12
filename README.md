@@ -2,10 +2,12 @@
 
 **`humoco-sync`** provides two wire-compatible server implementations for zero-knowledge comfort synchronization (encrypted backups, marketplace/media, contact cards, WoT distribution, async payments) and the **launch Blind Collision Lock Registry** (`LockCommittee`) in the **Human Money (HuMoCo)** ecosystem:
 
-1. **`php/` (`sync.php`)** — Zero-dependency PHP ($\ge 8.1$ + `ext-sodium`, `hash('sha3-256')`) drop-in (`sync.php`, `lock_handler.php`, lazy-loaded `lock_rotation.php`) for shared web hosting and small friend circles, keeping infrastructure decentralized without server admin overhead.
+1. **`php/` (`sync.php`)** — Zero-dependency PHP ($\ge 8.1$ + `ext-sodium`, `hash('sha3-256')`) drop-in (`sync.php`, `lock_handler.php`) for shared web hosting and small friend circles, keeping infrastructure decentralized without server admin overhead.
 2. **`rust/` (`humoco-sync-server`)** — High-performance, `#![forbid(unsafe_code)]`, async Rust daemon (`axum` + `tokio` + `redb`) built for public community hosting, VPS deployments, hybrid friend+public operation, storage pool isolation, quota profiles, and web/API self-service.
 
 Both servers implement the exact protocol defined in [`SPEC.md`](SPEC.md), so **Human Money App** treats them identically. Note that the Rust daemon links sibling [`../humoco-proto`](../humoco-proto) via relative path (`../../humoco-proto` in `rust/Cargo.toml`).
+
+> **High-Availability (HA) Behind One `lock_pub` (`N = 1` Regional Server):** Running an HA cluster behind a single `lock_pub` is explicitly supported, provided you enforce **strictly one active writer + synchronous replication (`RPO = 0`, leader fencing/STONITH before returning HTTP `200`)**. Never run Active-Active writers or asynchronous failover on one `lock_pub` (conflicting `FirstWrite` receipts trigger permanent `EquivocationProof` bans, and dropped writes trigger permanent `Self-Freeze`). Read-only replicas or CDN mirrors for immutable static `.lock` files are completely safe. See [`SPEC.md` §7.2](SPEC.md#72-high-availability-ha-operation-behind-one-lock_pub-n--1-neutral-server).
 
 See also [`AGENTS.md`](AGENTS.md), [`formal/README.md`](formal/README.md) (TLA+ proofs), [`docs/security/DESIGN_INTENT_TRIAGE.md`](docs/security/DESIGN_INTENT_TRIAGE.md), and [`prompts/AUDIT_LOOP.md`](prompts/AUDIT_LOOP.md).
 

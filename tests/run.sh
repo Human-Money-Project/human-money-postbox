@@ -192,9 +192,7 @@ verify_lock_crypto_json() {
           $ehBin = hash("sha256", "HUMOCO_LOCK_ENTRY_V1" . substr($wBin, 0, 693), true);
           $head = hash("sha256", "HUMOCO_BUCKET_STEP_V1" . $head . pack("P", $ws) . $slotBin . $ehBin, true);
           if ($mode === "batch" && ($ws !== ($i + 1) || ($r["bucket_head"] ?? "") !== bin2hex($head))) exit(1);
-          $mrev = $r["manifest_revision"] ?? null;
-          if (!is_int($mrev) || $mrev < 1) exit(1);
-          $pre = "HUMOCO_LOCK_RECEIPT_V1\x00" . hex2bin($expLp) . $bBin . hex2bin($r["slot"]) . hex2bin($r["child_lock"]) . hex2bin($r["entry_hash"]) . pack("v", $q) . pack("P", $mrev) . pack("P", $ws) . hex2bin($r["bucket_head"]) . hex2bin($req["recipient_nonce"]);
+          $pre = "HUMOCO_LOCK_RECEIPT_V1\x00" . hex2bin($expLp) . $bBin . hex2bin($r["slot"]) . hex2bin($r["child_lock"]) . hex2bin($r["entry_hash"]) . pack("v", $q) . pack("P", $ws) . hex2bin($r["bucket_head"]) . hex2bin($req["recipient_nonce"]);
           if (!sodium_crypto_sign_verify_detached(hex2bin($sig), hash("sha256", $pre, true), hex2bin($expLp))) exit(1);
         }
       } elseif ($mode === "conflict") {
@@ -213,9 +211,8 @@ verify_lock_crypto_json() {
         if (($r["slot"] ?? "") !== bin2hex(substr($compBin, 5, 32)) || ($r["child_lock"] ?? "") !== bin2hex(substr($compBin, 74, 32))) exit(1);
         $eh = hash("sha256", "HUMOCO_LOCK_ENTRY_V1" . substr($compBin, 0, 693), true);
         if (($r["entry_hash"] ?? "") !== bin2hex($eh)) exit(1);
-        $q = (int)$r["retain_until_quarter"]; $mrev = (int)($r["manifest_revision"] ?? 0); $ws = (int)$r["write_seq"]; $sig = $r["sig"] ?? "";
-        if ($mrev < 1) exit(1);
-        $pre = "HUMOCO_LOCK_RECEIPT_V1\x01" . hex2bin($expLp) . hex2bin($r["bucket"]) . hex2bin($r["slot"]) . hex2bin($r["child_lock"]) . $eh . pack("v", $q) . pack("P", $mrev) . pack("P", $ws) . hex2bin($r["bucket_head"]) . hex2bin($r["recipient_nonce"]);
+        $q = (int)$r["retain_until_quarter"]; $ws = (int)$r["write_seq"]; $sig = $r["sig"] ?? "";
+        $pre = "HUMOCO_LOCK_RECEIPT_V1\x01" . hex2bin($expLp) . hex2bin($r["bucket"]) . hex2bin($r["slot"]) . hex2bin($r["child_lock"]) . $eh . pack("v", $q) . pack("P", $ws) . hex2bin($r["bucket_head"]) . hex2bin($r["recipient_nonce"]);
         if (!sodium_crypto_sign_verify_detached(hex2bin($sig), hash("sha256", $pre, true), hex2bin($expLp))) exit(1);
       } else {
         exit(1);
@@ -1378,212 +1375,6 @@ run_blackbox_protocol_suite() {
     "${endpoint}?account")" "200" "DELETE ?account succeeds without touching Lock Channel"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${lock_read_rel}")" "200" "Static 701B .lock file survives DELETE ?account"
 
-  echo "=== Group 11 ($label): Rotation Pre-Freeze, Veto & Timelock Parity ==="
-  local s2_dum_sk s2_dum_pk anchor_g11
-  read -r s2_dum_sk s2_dum_pk <<< "$("$helper_bin" sign-test keygen)"
-  "$helper_bin" sign-test rotation make-manifest \
-    --s1-lock-pub "$lock_pub_bb" --s1-admin-pub "$admin_pk" --s1-admin-sk "$admin_sk" --s1-url "$base_url" \
-    --s2-lock-pub "$s2_dum_pk" --s2-admin-pub "$s2_dum_pk" --s2-admin-sk "$s2_dum_sk" --s2-url "http://127.0.0.1:1" \
-    --quarter "$bb_quarter" --anchor-tag "${label}-g11" --active-cosigner > "$TMP_ROOT/g11_manifest_${label}.json"
-  anchor_g11="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --variant anchor_id)"
-  root_g11="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --variant root_slot_seq:0)"
-  printf '{"anchor_id":"%s","retain_until_quarter":%s,"bound_root_slot":"%s","pow_timestamp":null,"pow_nonce":null}' "$anchor_g11" "$bb_quarter" "$root_g11" > "$TMP_ROOT/g11_treq.json"
-  ts="$(date +%s)"
-  nonce="$(rand_nonce)"
-  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method POST --channel lock_ticket --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/g11_treq.json")"
-  curl -sf -X POST -H "X-Drop-Pubkey: $friend_pk" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_treq.json" "${endpoint}?lock_ticket" > "$TMP_ROOT/g11_tresp.json"
-  "$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --ticket-json "$TMP_ROOT/g11_tresp.json" --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --anchor-tag "${label}-g11" --variant seq:0 > "$TMP_ROOT/g11_b0.json"
-  assert_contains "$(curl -sf -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_b0.json" "${endpoint}?lock")" '"status":"ok"' "G11 commits initial root lock prior to rotation"
-  "$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --ticket-json "$TMP_ROOT/g11_tresp.json" --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --anchor-tag "${label}-g11" --variant seq:1 > "$TMP_ROOT/g11_second_root.json"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_second_root.json" "${endpoint}?lock")" "403" "Second depth=0 root on cosigner-bound bucket returns 403"
-
-  "$helper_bin" sign-test rotation make-pre-freeze --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" > "$TMP_ROOT/g11_pf_req.json"
-  assert_eq "$(curl -s -o "$TMP_ROOT/g11_pf_resp.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_pf_req.json" "${endpoint}?lock_freeze")" "200" "POST ?lock_freeze pre_freeze returns 200"
-  assert_eq "$("$helper_bin" sign-test rotation verify-freeze --freeze-json "$TMP_ROOT/g11_pf_resp.json" --expected-lock-pub "$lock_pub_bb" --min-entries 1)" "verified_snapshot" "Pre-freeze SnapshotExport signature & state_hash verified"
-
-  "$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --ticket-json "$TMP_ROOT/g11_tresp.json" --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --anchor-tag "${label}-g11" --variant child_of_seq:0 > "$TMP_ROOT/g11_b1.json"
-  assert_eq "$(curl -s -o "$TMP_ROOT/g11_pf_block.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_b1.json" "${endpoint}?lock")" "409" "POST ?lock returns 409 during pre_freeze"
-  assert_contains "$(cat "$TMP_ROOT/g11_pf_block.json")" '"pre_proposal_frozen"' "409 reports pre_proposal_frozen"
-
-  "$helper_bin" sign-test rotation make-propose --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --ts "$(date +%s)" > "$TMP_ROOT/g11_prop_req.json"
-  assert_eq "$(curl -s -o "$TMP_ROOT/g11_prop_resp.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_prop_req.json" "${endpoint}?lock_freeze")" "200" "POST ?lock_freeze propose returns 200"
-  assert_eq "$("$helper_bin" sign-test rotation verify-freeze --freeze-json "$TMP_ROOT/g11_prop_resp.json" --expected-lock-pub "$lock_pub_bb" --min-entries 1)" "verified_snapshot" "Permanent FreezeSnapshot signature & state_hash verified"
-  assert_eq "$(curl -s -o "$TMP_ROOT/g11_pr_block.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_b1.json" "${endpoint}?lock")" "409" "POST ?lock returns 409 during proposal_frozen"
-  assert_contains "$(cat "$TMP_ROOT/g11_pr_block.json")" '"proposal_frozen"' "409 reports proposal_frozen"
-
-  "$helper_bin" sign-test rotation make-veto --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --propose-json "$TMP_ROOT/g11_prop_req.json" --ts "$(date +%s)" > "$TMP_ROOT/g11_veto_req.json"
-  assert_eq "$(curl -s -o "$TMP_ROOT/g11_veto_resp.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_veto_req.json" "${endpoint}?lock_freeze")" "200" "Cosigner veto succeeds during 72h timelock"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_b1.json" "${endpoint}?lock")" "200" "POST ?lock unfreezes and succeeds after Cosigner veto"
-
-  "$helper_bin" sign-test rotation make-propose --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --ts "$(($(date +%s) + 1))" > "$TMP_ROOT/g11_prop2_req.json"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_prop2_req.json" "${endpoint}?lock_freeze")" "200" "Fresh proposal after veto locks bucket again"
-  "$helper_bin" sign-test rotation make-sign-commit --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --propose-json "$TMP_ROOT/g11_prop2_req.json" > "$TMP_ROOT/g11_early_commit.json"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_early_commit.json" "${endpoint}?lock_commit")" "409" "72h proposal timelock blocks premature ?lock_commit (409)"
-}
-
-run_two_server_rotation_parity() {
-  local label="$1"
-  local helper_bin="$2"
-  local r1_port r2_port
-  r1_port="$(pick_free_port 18910)"
-  r2_port="$(pick_free_port $((r1_port + 1)))"
-
-  local r_sk1 r_pk1 r_sk2 r_pk2
-  read -r r_sk1 r_pk1 <<< "$("$helper_bin" sign-test keygen)"
-  read -r r_sk2 r_pk2 <<< "$("$helper_bin" sign-test keygen)"
-  local r_dir="$TMP_ROOT/rot2_${label}"
-  mkdir -p "$r_dir/s1" "$r_dir/s2"
-  local p1="" p2=""
-
-  if [[ "$label" == "rust" ]]; then
-    for idx in 1 2; do
-      local prt ap pk
-      if [[ "$idx" == "1" ]]; then prt="$r1_port"; ap="$r_pk1"; else prt="$r2_port"; ap="$r_pk2"; fi
-      cat > "$r_dir/s${idx}/config.toml" <<EOF
-[server]
-bind = "127.0.0.1:${prt}"
-public_base_url = "http://127.0.0.1:${prt}"
-data_dir = "humoco_sync_data"
-db_path = "${r_dir}/s${idx}/db.redb"
-admin_pubkey = "${ap}"
-trusted_proxy_hops = 0
-[security]
-ip_requests_per_minute = 5000
-pubkey_requests_per_minute = 5000
-[lock]
-enabled = true
-proposal_timelock_secs = 0
-EOF
-    done
-    "$helper_bin" serve --config "$r_dir/s1/config.toml" > "$r_dir/s1.log" 2>&1 &
-    p1=$!
-    "$helper_bin" serve --config "$r_dir/s2/config.toml" > "$r_dir/s2.log" 2>&1 &
-    p2=$!
-  else
-    for idx in 1 2; do
-      local ap
-      if [[ "$idx" == "1" ]]; then ap="$r_pk1"; else ap="$r_pk2"; fi
-      cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/lock_rotation.php" "$r_dir/s${idx}/"
-      cat > "$r_dir/s${idx}/config.php" <<EOF
-<?php
-return [
-    'admin_pubkey' => '${ap}',
-    'data_dir' => 'humoco_sync_data',
-    'max_members' => 300,
-    'max_total_storage_mb' => 64,
-    'disable_rate_limit' => true,
-    'channels' => ['card' => ['max_bytes' => 524288, 'ttl_days' => 0]],
-    'lock' => ['enabled' => true, 'max_retention_quarter' => 8159, 'max_inodes' => 50000, 'pow_base_bits' => 0, 'allow_pow_tickets' => false, 'ticket_pow_bits' => 16, 'proposal_timelock_secs' => 0],
-];
-EOF
-    done
-    PHP_CLI_SERVER_WORKERS=2 php -S "127.0.0.1:${r1_port}" -t "$r_dir/s1" "$r_dir/s1/sync.php" > "$r_dir/s1.log" 2>&1 &
-    p1=$!
-    PHP_CLI_SERVER_WORKERS=2 php -S "127.0.0.1:${r2_port}" -t "$r_dir/s2" "$r_dir/s2/sync.php" > "$r_dir/s2.log" 2>&1 &
-    p2=$!
-  fi
-
-  local ok_up=0
-  for _ in $(seq 1 40); do
-    if curl -sf "http://127.0.0.1:${r1_port}/sync.php?info" >/dev/null 2>&1 && curl -sf "http://127.0.0.1:${r2_port}/sync.php?info" >/dev/null 2>&1; then
-      ok_up=1
-      break
-    fi
-    sleep 0.1
-  done
-  if [[ "$ok_up" -ne 1 ]]; then
-    kill "$p1" "$p2" 2>/dev/null || true
-    fail "Rotation pair ($label) failed to become ready"
-  fi
-
-  echo "=== Group 12 ($label): Full 2-Server 3-Phase Rotation & Anchor Discovery Parity ==="
-  local u1="http://127.0.0.1:${r1_port}" u2="http://127.0.0.1:${r2_port}"
-  local lp1 lp2 qtr=8125 ts nonce sig anchor_e2e
-  lp1="$(curl -sf "${u1}/sync.php?lock_selftest" | sed -n 's/.*"lock_pub":"\([0-9a-f]\{64\}\)".*/\1/p')"
-  lp2="$(curl -sf "${u2}/sync.php?lock_selftest" | sed -n 's/.*"lock_pub":"\([0-9a-f]\{64\}\)".*/\1/p')"
-  "$helper_bin" sign-test rotation make-manifest \
-    --s1-lock-pub "$lp1" --s1-admin-pub "$r_pk1" --s1-admin-sk "$r_sk1" --s1-url "$u1" \
-    --s2-lock-pub "$lp2" --s2-admin-pub "$r_pk2" --s2-admin-sk "$r_sk2" --s2-url "$u2" \
-    --quarter "$qtr" --anchor-tag "${label}-e2e" > "$r_dir/manifest.json"
-  anchor_e2e="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lp1" --admin-pub "$r_pk1" --quarter "$qtr" --manifest-json "$r_dir/manifest.json" --anchor-tag "${label}-e2e" --variant anchor_id)"
-  local root_e2e
-  root_e2e="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lp1" --admin-pub "$r_pk1" --quarter "$qtr" --manifest-json "$r_dir/manifest.json" --anchor-tag "${label}-e2e" --variant root_slot_seq:0)"
-
-  printf '{"anchor_id":"%s","retain_until_quarter":%s,"bound_root_slot":"%s","pow_timestamp":null,"pow_nonce":null}' "$anchor_e2e" "$qtr" "$root_e2e" > "$r_dir/treq.json"
-  ts="$(date +%s)"; nonce="$(rand_nonce)"
-  sig="$("$helper_bin" sign-test sign-member --sk "$r_sk1" --method POST --channel lock_ticket --ts "$ts" --nonce "$nonce" --body-file "$r_dir/treq.json")"
-  curl -sf -X POST -H "X-Drop-Pubkey: $r_pk1" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" -H 'Content-Type: application/json' --data-binary "@$r_dir/treq.json" "${u1}/sync.php?lock_ticket" > "$r_dir/tresp.json"
-  "$helper_bin" sign-test make-lock-sample --lock-pub "$lp1" --admin-pub "$r_pk1" --quarter "$qtr" --ticket-json "$r_dir/tresp.json" --manifest-json "$r_dir/manifest.json" --anchor-tag "${label}-e2e" --variant seq:0 > "$r_dir/b0.json"
-  assert_contains "$(curl -sf -X POST -H 'Content-Type: application/json' --data-binary "@$r_dir/b0.json" "${u1}/sync.php?lock")" '"status":"ok"' "S1 commits seq:0 before rotation"
-
-  ts="$(date +%s)"
-  "$helper_bin" sign-test rotation make-propose --manifest-json "$r_dir/manifest.json" --ts "$ts" > "$r_dir/prop.json"
-  assert_eq "$(curl -s -o "$r_dir/s1_freeze.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$r_dir/prop.json" "${u1}/sync.php?lock_freeze")" "200" "Phase 1 (?lock_freeze propose) succeeds on S1"
-  assert_eq "$(curl -s -o "$r_dir/s1_get_freeze.json" -w '%{http_code}' "${u1}/sync.php?lock_freeze&anchor_id=${anchor_e2e}")" "200" "GET ?lock_freeze returns snapshot status"
-  assert_eq "$("$helper_bin" sign-test rotation verify-freeze --freeze-json "$r_dir/s1_get_freeze.json" --expected-lock-pub "$lp1" --min-entries 1)" "verified_snapshot" "GET ?lock_freeze snapshot verified"
-
-  "$helper_bin" sign-test rotation make-import --manifest-json "$r_dir/manifest.json" --propose-json "$r_dir/prop.json" --freeze-json "$r_dir/s1_freeze.json" > "$r_dir/import_req.json"
-  assert_eq "$(curl -s -o "$r_dir/s2_import.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$r_dir/import_req.json" "${u2}/sync.php?lock_import")" "200" "Phase 2 (?lock_import) succeeds on S2"
-  "$helper_bin" sign-test rotation verify-import-ack --import-resp-json "$r_dir/s2_import.json" --expected-lock-pub "$lp2" >/dev/null
-  ok "ImportAck cryptographic signature verified against S2 lock_pub"
-
-  "$helper_bin" sign-test rotation make-sign-commit --manifest-json "$r_dir/manifest.json" --propose-json "$r_dir/prop.json" --import-resp-json "$r_dir/s2_import.json" > "$r_dir/sc_req.json"
-  assert_eq "$(curl -s -o "$r_dir/s1_sc.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$r_dir/sc_req.json" "${u1}/sync.php?lock_commit")" "200" "Phase 3 (?lock_commit sign_commit) succeeds on S1"
-
-  "$helper_bin" sign-test rotation make-finalize --manifest-json "$r_dir/manifest.json" --propose-json "$r_dir/prop.json" --import-resp-json "$r_dir/s2_import.json" --sign-commit-resp-json "$r_dir/s1_sc.json" --import-json "$r_dir/import_req.json" > "$r_dir/fin_req.json"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$r_dir/fin_req.json" "${u1}/sync.php?lock_commit")" "200" "Phase 3 (?lock_commit finalize) succeeds on S1"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$r_dir/fin_req.json" "${u2}/sync.php?lock_commit")" "200" "Phase 3 (?lock_commit finalize) succeeds on S2"
-
-  curl -sf -D "$r_dir/anc_hdrs.txt" "${u2}/anchors/${anchor_e2e}.bin" > "$r_dir/anchor_root.bin"
-  assert_eq "$("$helper_bin" sign-test rotation verify-manifest --manifest-json "$r_dir/anchor_root.bin" --expected-anchor-id "$anchor_e2e" --expected-rev 2)" "verified_rev_2" "GET /anchors/<anchor_id>.bin serves valid rev-2 manifest"
-  local anc_hdrs anc_etag
-  anc_hdrs="$(tr -d '\r' < "$r_dir/anc_hdrs.txt" | tr '[:upper:]' '[:lower:]')"
-  assert_contains "$anc_hdrs" "etag:" "Static anchor manifest includes ETag header"
-  assert_contains "$anc_hdrs" "no-cache" "Static anchor manifest includes Cache-Control: no-cache"
-  anc_etag="$(sed -n 's/^etag: *\([^ ].*\)/\1/p' <<<"$anc_hdrs" | head -n 1)"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -H "If-None-Match: $anc_etag" "${u2}/anchors/${anchor_e2e}.bin")" "304" "Static anchor manifest honors If-None-Match -> 304"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST "${u2}/anchors/${anchor_e2e}.bin")" "405" "POST to static anchor manifest returns 405"
-  curl -sf "${u2}/humoco_sync_data/anchors/${anchor_e2e}.bin" > "$r_dir/anchor_data.bin"
-  assert_eq "$("$helper_bin" sign-test rotation verify-manifest --manifest-json "$r_dir/anchor_data.bin" --expected-anchor-id "$anchor_e2e" --expected-rev 2)" "verified_rev_2" "GET /<data_dir>/anchors/<anchor_id>.bin serves valid rev-2 manifest"
-
-  assert_eq "$(curl -s -o "$r_dir/s1_after.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$r_dir/b0.json" "${u1}/sync.php?lock")" "409" "Old server S1 returns 409 epoch_frozen after finalize"
-  assert_contains "$(cat "$r_dir/s1_after.json")" '"epoch_frozen"' "409 carries epoch_frozen error"
-  assert_eq "$("$helper_bin" sign-test rotation verify-manifest --manifest-json "$r_dir/s1_after.json" --expected-anchor-id "$anchor_e2e" --expected-rev 2 --wrapped-field latest_manifest)" "verified_rev_2" "409 epoch_frozen embeds verified rev-2 latest_manifest"
-
-  local r2_rel
-  r2_rel="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lp2" --admin-pub "$r_pk1" --quarter "$qtr" --manifest-json "$r_dir/manifest.json" --anchor-tag "${label}-e2e" --variant read_path_seq:0)"
-  assert_eq "$(curl -sf "${u2}/humoco_sync_data/${r2_rel}" | wc -c | tr -d ' ')" "701" "Imported slot migrated onto S2 static read URL (701B)"
-
-  "$helper_bin" sign-test make-lock-sample --lock-pub "$lp2" --admin-pub "$r_pk2" --quarter "$qtr" --ticket-json "$r_dir/tresp.json" --manifest-json "$r_dir/manifest.json" --anchor-tag "${label}-e2e" --variant child_of_seq:0 > "$r_dir/b1_s2.json"
-
-  # 410 Gone across all lock & rotation endpoints while static reads stay 200 (SPEC.md §7.1)
-  local rev_ts
-  rev_ts="$(date +%s)"
-  "$helper_bin" sign-test sign-revoke-notice --sk "$r_sk2" --write-url "${u2}/sync.php" --issued "$rev_ts" --effective "$((rev_ts + 60))" --reason "Committee retiring" > "$r_dir/s2_rev.json"
-  nonce="$(rand_nonce)"
-  sig="$("$helper_bin" sign-test sign-admin --sk "$r_sk2" --action PUT_REVOKE --ts "$rev_ts" --nonce "$nonce" --body-file "$r_dir/s2_rev.json")"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $r_pk2" -H "X-Drop-Timestamp: $rev_ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" --data-binary "@$r_dir/s2_rev.json" "${u2}/sync.php?revoke")" "200" "PUT ?revoke on S2 publishes revocation"
-  assert_eq "$(curl -s -o "$r_dir/g410_tkt.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$r_dir/treq.json" "${u2}/sync.php?lock_ticket")" "410" "Revoked S2 returns 410 Gone on POST ?lock_ticket"
-  assert_contains "$(cat "$r_dir/g410_tkt.json")" '"revocation":{' "410 ?lock_ticket embeds revocation object"
-  assert_eq "$(curl -s -o "$r_dir/g410_lck.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$r_dir/b1_s2.json" "${u2}/sync.php?lock")" "410" "Revoked S2 returns 410 Gone on POST ?lock"
-  assert_contains "$(cat "$r_dir/g410_lck.json")" '"revocation":{' "410 ?lock embeds revocation object"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${u2}/sync.php?lock_freeze&anchor_id=${anchor_e2e}")" "410" "Revoked S2 returns 410 Gone on GET ?lock_freeze"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$r_dir/prop.json" "${u2}/sync.php?lock_freeze")" "410" "Revoked S2 returns 410 Gone on POST ?lock_freeze"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$r_dir/import_req.json" "${u2}/sync.php?lock_import")" "410" "Revoked S2 returns 410 Gone on POST ?lock_import"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$r_dir/sc_req.json" "${u2}/sync.php?lock_commit")" "410" "Revoked S2 returns 410 Gone on POST ?lock_commit"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${u2}/anchors/${anchor_e2e}.bin")" "200" "Static /anchors/<id>.bin remains 200 during 410 revocation"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${u2}/humoco_sync_data/${r2_rel}")" "200" "Static .lock remains 200 during 410 revocation"
-
-  printf '{"issued_at":%s,"effective_at":null}' "$((rev_ts + 1))" > "$r_dir/s2_clear.json"
-  nonce="$(rand_nonce)"
-  sig="$("$helper_bin" sign-test sign-admin --sk "$r_sk2" --action PUT_REVOKE --ts "$((rev_ts + 1))" --nonce "$nonce" --body-file "$r_dir/s2_clear.json")"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $r_pk2" -H "X-Drop-Timestamp: $((rev_ts + 1))" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" --data-binary "@$r_dir/s2_clear.json" "${u2}/sync.php?revoke")" "200" "PUT ?revoke clear restores S2 lock & rotation endpoints"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${u2}/sync.php?lock_freeze&anchor_id=${anchor_e2e}")" "200" "GET ?lock_freeze restored to 200 after clearing revocation"
-
-  assert_contains "$(curl -sf -X POST -H 'Content-Type: application/json' --data-binary "@$r_dir/b1_s2.json" "${u2}/sync.php?lock")" '"status":"ok"' "Post-rotation spend child_of_seq:0 succeeds on new committee S2"
-
-  kill "$p1" "$p2" 2>/dev/null || true
-  wait "$p1" "$p2" 2>/dev/null || true
 }
 
 run_php_s06_security_regression_tests() {
@@ -1599,7 +1390,7 @@ run_php_s06_security_regression_tests() {
   # --- Cluster 1: Rate-limiter pepper persistence, 900s lockout expiry & CGNAT exemption ---
   local rl_dir="$s06_dir/rl"
   mkdir -p "$rl_dir"
-  cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/lock_rotation.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$rl_dir/"
+  cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$rl_dir/"
   cat > "$rl_dir/config.php" <<EOF
 <?php
 return [
@@ -1701,7 +1492,7 @@ EOF
   # --- Cluster 2: Nonce durability on errors, non-destructive 507 & pre-commit lock_key guard ---
   local c2_dir="$s06_dir/c2"
   mkdir -p "$c2_dir"
-  cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/lock_rotation.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$c2_dir/"
+  cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$c2_dir/"
   cat > "$c2_dir/config.php" <<EOF
 <?php
 return [
@@ -1800,7 +1591,7 @@ EOF
   # --- Cluster 3 & 4: Preconditions on media, HEAD media TTL, PUT ?members isolation, DELETE oracle, ?revoke S01-06 parity, routing, admin_pubkey reload, data_dir & .htaccess ---
   local c3_dir="$s06_dir/c3"
   mkdir -p "$c3_dir"
-  cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/lock_rotation.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "${ROOT_DIR}/php/.htaccess" "$c3_dir/"
+  cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "${ROOT_DIR}/php/.htaccess" "$c3_dir/"
   cat > "$c3_dir/config.php" <<EOF
 <?php
 return [
@@ -1970,7 +1761,7 @@ EOF
   # 9) S06 ReCheck Cluster 1: PUT ?members&channel=media preservation (SYNC-S06-08) & single DELETE media 403 (SYNC-S06-09)
   local c4_dir="$s06_dir/c4"
   mkdir -p "$c4_dir"
-  cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/lock_rotation.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$c4_dir/"
+  cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$c4_dir/"
   cat > "$c4_dir/config.php" <<EOF
 <?php
 return [
@@ -2093,7 +1884,7 @@ EOF
   # SYNC-S06-12: IPv6 /64 rate-limit grouping & IPv4-mapped IPv6 normalization
   local rl6_dir="$s06_dir/rl6"
   mkdir -p "$rl6_dir"
-  cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/lock_rotation.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$rl6_dir/"
+  cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$rl6_dir/"
   cat > "$rl6_dir/config.php" <<EOF
 <?php
 return [
@@ -2139,7 +1930,7 @@ EOF
   # SYNC-S06-13 (FIND-01): empty channels config emits JSON object {} for channel_counts (never [])
   local empty_ch_dir="$s06_dir/empty_ch"
   mkdir -p "$empty_ch_dir"
-  cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/lock_rotation.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$empty_ch_dir/"
+  cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$empty_ch_dir/"
   cat > "$empty_ch_dir/config.php" <<EOF
 <?php
 return [
@@ -2248,7 +2039,6 @@ EOF
   wait "$SERVER_PID" 2>/dev/null || true
   SERVER_PID=""
 
-  run_two_server_rotation_parity "rust" "$SERVER_BIN"
 fi
 
 if [[ "$TARGET" == "php" || "$TARGET" == "both" ]]; then
@@ -2270,7 +2060,7 @@ if [[ "$TARGET" == "php" || "$TARGET" == "both" ]]; then
 
     PHP_DOCROOT="$TMP_ROOT/php_docroot"
     mkdir -p "$PHP_DOCROOT"
-    cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/lock_rotation.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$PHP_DOCROOT/"
+    cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$PHP_DOCROOT/"
     cat > "$PHP_DOCROOT/config.php" <<EOF
 <?php
 return [
@@ -2329,7 +2119,6 @@ EOF
     wait "$SERVER_PID" 2>/dev/null || true
     SERVER_PID=""
 
-    run_two_server_rotation_parity "php" "$SERVER_BIN"
 
     run_php_s06_security_regression_tests "$SERVER_BIN"
 

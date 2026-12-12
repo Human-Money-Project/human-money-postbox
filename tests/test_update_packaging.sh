@@ -53,7 +53,7 @@ PY
 # 1. Missing config.php must fail closed with HTTP 503 and create no data_dir
 UNCFG_DIR="${TMP_DIR}/unconfigured"
 mkdir -p "$UNCFG_DIR"
-cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/lock_rotation.php" "$UNCFG_DIR/"
+cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "$UNCFG_DIR/"
 PORT1="$(pick_free_port)"
 php -S "127.0.0.1:${PORT1}" -t "$UNCFG_DIR" "$UNCFG_DIR/sync.php" > "${TMP_DIR}/uncfg.log" 2>&1 &
 PID1=$!
@@ -69,7 +69,7 @@ ok "Missing config.php fails closed with 503 without creating data_dir"
 # 2. All-zero admin_pubkey placeholder must fail closed with HTTP 503
 ZERO_DIR="${TMP_DIR}/zero_cfg"
 mkdir -p "$ZERO_DIR"
-cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/lock_rotation.php" "$ZERO_DIR/"
+cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "$ZERO_DIR/"
 cp "${ROOT_DIR}/php/config.example.php" "$ZERO_DIR/config.php"
 PORT2="$(pick_free_port)"
 php -S "127.0.0.1:${PORT2}" -t "$ZERO_DIR" "$ZERO_DIR/sync.php" > "${TMP_DIR}/zero.log" 2>&1 &
@@ -82,13 +82,13 @@ CODE2="$(curl -s -o "${TMP_DIR}/zero.body" -w '%{http_code}' "http://127.0.0.1:$
 [[ ! -d "${ZERO_DIR}/d-0000000000000000" ]] || fail "All-zero placeholder config created data_dir"
 ok "All-zero placeholder admin_pubkey fails closed with 503 without creating data_dir"
 
-# 3. Release ZIP contains exact 8 files and preserves live config/state/lock_key on overwrite
+# 3. Release ZIP contains exact 7 files and preserves live config/state/lock_key on overwrite
 ZIP_PATH="${TMP_DIR}/release.zip"
 bash "${ROOT_DIR}/scripts/build-php-release.sh" "$ZIP_PATH" >/dev/null
-EXPECTED_SORTED=$'.htaccess.example\nREADME.md\nconfig.example.php\nindex.html\nlock_handler.php\nlock_rotation.php\nrobots.txt\nsync.php'
+EXPECTED_SORTED=$'.htaccess.example\nREADME.md\nconfig.example.php\nindex.html\nlock_handler.php\nrobots.txt\nsync.php'
 ACTUAL_SORTED="$(unzip -Z1 "$ZIP_PATH" | LC_ALL=C sort)"
 [[ "$ACTUAL_SORTED" == "$EXPECTED_SORTED" ]] || fail "Unexpected ZIP entries:\n$ACTUAL_SORTED"
-ok "build-php-release.sh produces exact 8 overwrite-safe files"
+ok "build-php-release.sh produces exact 7 overwrite-safe files"
 
 LIVE_DIR="${TMP_DIR}/live"
 mkdir -p "${LIVE_DIR}/d-live/.locks_meta"

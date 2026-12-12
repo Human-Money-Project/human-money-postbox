@@ -30,13 +30,8 @@ Both `/sync.php` and `/sync` accept identical query parameters and HTTP methods.
 | Re-run lock selftest live | `POST /sync.php?lock_selftest` | Admin Ed25519 signature (`HUMOCO-DROP-ADMIN-V1`) |
 | Issue offline GenesisTicket | `POST /sync.php?lock_ticket` | Member/Registered/Admin `HUMOCO-DROP-REQ-V1` or server ticket PoW |
 | Submit lock batch or WAF probe | `POST /sync.php?lock` | Public (IP rate-limited; cryptographic causal & PoW admission) |
-| Inspect rotation / freeze state | `GET /sync.php?lock_freeze&anchor_id=<64-hex>` | Public (IP rate-limited) |
-| Submit pre-freeze, proposal, veto, heartbeat | `POST /sync.php?lock_freeze` | Public (`pre_freeze`) / Authority (`propose`, `veto`, `heartbeat`) per §7.2 rotation rules |
-| Target union import & `ImportAck` | `POST /sync.php?lock_import` | Public (IP rate-limited; verifies `>= Q_old` snapshots & timelock) |
-| Sign or finalize `MigrationCert` commit | `POST /sync.php?lock_commit` | Public (IP rate-limited; verifies all `ImportAck`s / chain) |
 | Static catalog (friends only) | `GET <read_url>/index.json` | Public |
 | Static revocation notice | `GET <read_url>/revocation.json` | Public |
-| Static anchor chain discovery manifest | `GET /anchors/<anchor_id>.bin` (or `<read_url>/anchors/<anchor_id>.bin`) | Public (`ETag` / `304 Not Modified`) |
 | Static encrypted slot | `GET <read_url>/<id>.<ch>.bin` | Public |
 | Static encrypted media blob | `GET <read_url>/<blob_id>.media.bin` | Public |
 | Static blind collision lock entry | `GET <read_url>/locks/<YYYY-QN>/<bucket_hex64>/<file_hex64>.lock` | Public (with `ETag` / `304 Not Modified`) |
@@ -477,7 +472,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
      `write_seq_new = write_seq_old + 1`
      `bucket_head_new = SHA-256(b"HUMOCO_BUCKET_STEP_V1" || bucket_head_old (32B) || write_seq_new.to_le_bytes() (8B) || slot (32B) || entry_hash (32B))`
 
-2. **`LockReceipt` Schema & Signing Digest:**
+2. **`LockReceipt` Schema & Signing Digest (257-Byte Preimage):**
    ```json
    {
      "kind": "first_write",
@@ -487,7 +482,6 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
      "child_lock": "<64-hex>",
      "entry_hash": "<64-hex>",
      "retain_until_quarter": 8125,
-     "manifest_revision": 1,
      "write_seq": 1,
      "bucket_head": "<64-hex>",
      "recipient_nonce": "<64-hex>",
@@ -506,7 +500,6 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
      || child_lock (32B)
      || entry_hash (32B)
      || retain_until_quarter.to_le_bytes() (2B)
-     || manifest_revision.to_le_bytes() (8B)
      || write_seq.to_le_bytes() (8B)
      || bucket_head (32B)
      || recipient_nonce (32B)
@@ -522,30 +515,26 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
      "entries": ["<1402-hex (701 bytes)>", "..."],
      "manifest": { "...": "AnchorManifest JSON, required if bucket does not yet exist" },
      "genesis_ticket": { "...": "GenesisTicket JSON, required if bucket does not yet exist" },
-     "known_head_receipt": { "...": "Optional LockReceipt JSON from this server" },
-     "quorum_certificates": [{ "...": "Optional QuorumCertificate JSON list for conflict healing" }]
+     "known_head_receipt": { "...": "Optional LockReceipt JSON from this server" }
    }
    ```
    Bounds: `1 <= entries.len() <= 64` (clients chunk deeper chains up to `MAX_PATH_DEPTH + 1 = 257` sequentially into `<= 64`-entry batches), non-zero `recipient_nonce`, each entry hex decodes to exactly 701 bytes.
 
 4. **Server Validation & Execution Order (Single Atomic `redb` Write Tx / PHP Lock+Link):**
    1. **Retention & Rollback Check (before writes):** If `known_head_receipt` is supplied, verify its `lock_pub == S.lock_pub`, `bucket == request.bucket`, `sig` valid over `HUMOCO_LOCK_RECEIPT_V1`. (Unsigned or forged receipts are rejected with `400`/`401` and **never** freeze a bucket.) First check `now >= bucket_purge_after_secs(kr.retain_until_quarter)` (and for an existing bucket `now >= bucket_purge_after_secs(bucket.retain_until_quarter)`): if expired, return **`410 Gone`** (`{"error": "retention_expired"}`, without `"revocation"`) **before** any rollback tombstone creation. Otherwise, if the bucket exists and either `known.write_seq > local.write_seq` or (`known.write_seq == local.write_seq && known.bucket_head != local.bucket_head`), OR if `known_head_receipt` carries a valid signature for this bucket when the bucket is missing altogether: **immediately mark the bucket self-frozen (`BUCKET_SELF_FROZEN`)** and return **`409 Conflict`** (`{"error": "bucket_self_frozen", "bucket": "<64-hex>"}`).
-   2. **Frozen Check:** If bucket is already frozen (rotation or self-frozen), return `409 Conflict` (`{"error": "bucket_self_frozen" | "epoch_frozen", ...}`).
-   3. **Bucket Creation / Lazy Ticket Admission (`ticket_admitted == false`):** If the bucket does not yet exist — or was cold-bootstrapped via `?lock_freeze` or empty rotation finalization with `ticket_admitted == false` — require valid `manifest` (`manifest.revision == 1` on initial creation, or active `manifest.verify_anchor_id(anchor_id)` on deferred admission, `servers` contains `S.lock_pub`, `bucket == derive_bucket(anchor_id, S.lock_pub)`), valid `genesis_ticket` (`ticket.anchor_id == anchor_id`, `ticket.bound_root_slot` committed in signature, valid `S.lock_sk` signature), `ticket.retain_until_quarter == manifest.retain_until_quarter`, `now < bucket_purge_after_secs(retain_until_quarter)` (else `410 retention_expired`), `retain_until_quarter <= lock_max_retention_quarter`, non-empty `cosigner_mig_pubs` MUST have `ticket.bound_root_slot.is_some()` (else `422`), `used_inodes < lock_max_inodes`, and total tracked buckets `< lock_max_buckets` (`50000` default cap, else `507 Insufficient Storage`). Persist immutable `(anchor_id, retain_until_quarter, creator_mig_pub, bound_root_slot, ticket_admitted = true, bucket_head_0, write_seq = 0)`.
+   2. **Frozen Check:** If bucket is already self-frozen, return `409 Conflict` (`{"error": "bucket_self_frozen", "bucket": "<64-hex>"}`).
+   3. **Bucket Creation (`manifest` + `genesis_ticket`):** If the bucket does not yet exist, require valid static `manifest` (`manifest.verify_anchor_id(&anchor_id)`, `servers` contains `S.lock_pub`, `bucket == derive_bucket(anchor_id, S.lock_pub)`), valid `genesis_ticket` (`ticket.anchor_id == anchor_id`, `ticket.bound_root_slot` committed in signature, valid `S.lock_sk` signature), `ticket.retain_until_quarter == manifest.retain_until_quarter`, `now < bucket_purge_after_secs(retain_until_quarter)` (else `410 retention_expired`), `retain_until_quarter <= lock_max_retention_quarter`, `used_inodes < lock_max_inodes`, and total tracked buckets `< lock_max_buckets` (`50000` default cap, else `507 Insufficient Storage`). Persist immutable `(anchor_id, retain_until_quarter, creator_root_pub, bound_root_slot, ticket_admitted = true, bucket_head_0, write_seq = 0)`.
    4. **Sequential Batch Entry Processing (`for idx, entry in entries`):**
       - Parse 701-byte `LockEntry` (`magic == "HMLK"`, `version == 1`, valid `output_branch <= 1`).
       - Verify PoW (`HUMOCO_LOCK_POW_V1`) when `pow_base_bits > 0`.
       - If `depth == 0` and bucket has `bound_root_slot`, require `entry.slot == bound_root_slot` (else `403 Forbidden`).
       - Verify causal authorization:
-        - If `depth == 0`: `parent_slot == [0u8; 32]`, `output_branch == 0`, `has_root_mig_sig == 1`, verify `root_mig_sig` against bucket's `creator_mig_pub` and `causal_sig` against `sender_pubkey`.
-        - If `depth >= 1`: `has_root_mig_sig == 0`; load causal `parent` candidates at `parent_slot` (from persisted bucket, `LOCK_CONFLICTS` group, OR earlier committed/promoted entry `< idx` in this batch); if no entry exists at `parent_slot`, return `422 Unprocessable Entity` (`{"error": "missing_parent", ...}`); require `depth == parent.depth + 1`, matching `receiver_pubkey_hash` / `change_pubkey_hash` and `causal_sig`, capturing `parent_entry_hash = matched_parent.entry_hash()`; check 1-child-slot-per-output rule: if `(parent_entry_hash, output_branch)` already maps to `existing_slot != entry.slot`, reject with `409 Conflict` (`output_branch_already_claimed`).
-      - Write-Once check on `entry.slot`:
-        - **Absent (neither `slots` nor `conflicts`):** Enforce per-bucket entry cap (`entry_count < max_entries_per_bound_bucket` [default `512`] if `bound_root_slot.is_some()` else `< max_entries_per_bucket` [default `1024`], else atomic `507 Insufficient Storage` `"bucket_entry_limit_reached"`). Persist `entry`, record `(parent_entry_hash, output_branch) -> entry.slot`, increment `entry_count` and `write_seq`, advance `bucket_head` via `HUMOCO_BUCKET_STEP_V1`, sign `FirstWrite` `LockReceipt`, append to `results`.
-        - **Present in `slots` with identical `wire_bytes[0..693]`:** Idempotent retry — sign `FirstWrite` `LockReceipt` with current bucket `(write_seq, bucket_head)` and `recipient_nonce`, append to `results`.
-        - **Present (in `slots` or `conflicts`) with differing `wire_bytes[0..693]`:**
-          - If `quorum_certificates` includes a valid `QuorumCertificate` for the **active committee revision** (`manifest_revision == current_rev`) specifically proving the incoming `entry` (`slot`, `child_lock`, every receipt `entry_hash == entry.entry_hash()`), promote `(stored, entry)` into `LOCK_CONFLICTS` and ALWAYS persist `(parent_entry_hash, output_branch) -> entry.slot` (leaving `write_seq`/`bucket_head` unchanged and **never** signing a second `FirstWrite`). If further entries remain (`idx + 1 < entries.len()`), append `ConflictSeen`, accept `entry` in batch memory as causal parent for subsequent hops, and continue processing `idx + 1..`.
-          - Otherwise: **Partial-batch conflict!** Commit all earlier entries `< idx`, do **not** write `idx` or any `> idx`, sign `ConflictSeen` `LockReceipt` carrying the **stored existing** `child_lock` and `entry_hash`, include `competing_entry_hex` (the stored 701 bytes), and stop processing the batch (`conflict_index = idx`).
-      - Static `.lock` serving on conflicts: For `GET <read_url>/locks/<YYYY-QN>/<bucket_hex64>/<file_hex64>.lock`, slots promoted or imported into `conflicts` continue serving the deterministic canonical 701-byte first entry (`group[0]` sorted by ascending `entry_hash`).
+        - If `depth == 0`: `parent_slot == [0u8; 32]`, `output_branch == 0`, `has_root_mig_sig == 1`, verify `root_mig_sig` against bucket's `creator_root_pub` and `causal_sig` against `sender_pubkey`.
+        - If `depth >= 1`: `has_root_mig_sig == 0`; load causal `parent` at `parent_slot` (from persisted bucket OR earlier committed entry `< idx` in this batch); if no entry exists at `parent_slot`, return `422 Unprocessable Entity` (`{"error": "missing_parent", ...}`); require `depth == parent.depth + 1`, matching `receiver_pubkey_hash` / `change_pubkey_hash` and `causal_sig`, capturing `parent_entry_hash = matched_parent.entry_hash()`; check 1-child-slot-per-output rule: if `(parent_entry_hash, output_branch)` already maps to `existing_slot != entry.slot`, reject with `409 Conflict` (`output_branch_already_claimed`).
+      - Pure Write-Once First-Write-Wins check on `entry.slot`:
+        - **Absent:** Enforce per-bucket entry cap (`entry_count < max_entries_per_bound_bucket` [default `512`] if `bound_root_slot.is_some()` else `< max_entries_per_bucket` [default `1024`], else atomic `507 Insufficient Storage` `"bucket_entry_limit_reached"`). Persist `entry`, record `(parent_entry_hash, output_branch) -> entry.slot`, increment `entry_count` and `write_seq`, advance `bucket_head` via `HUMOCO_BUCKET_STEP_V1`, sign `FirstWrite` `LockReceipt`, append to `results`.
+        - **Present with identical `wire_bytes[0..693]`:** Idempotent retry — sign `FirstWrite` `LockReceipt` with current bucket `(write_seq, bucket_head)` and `recipient_nonce`, append to `results`.
+        - **Present with differing `wire_bytes[0..693]`:** **Partial-batch conflict!** Commit all earlier entries `< idx`, do **not** write `idx` or any `> idx`, sign `ConflictSeen` `LockReceipt` carrying the **stored existing** `child_lock` and `entry_hash`, include `competing_entry` (the stored 701 bytes), and stop processing the batch (`conflict_index = idx`).
 
 5. **Batch Response JSON (`200 OK`):**
    ```json
@@ -580,35 +569,22 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
 
 ---
 
-## 7. Committee Rotation, Timelock, Veto & Anchor Discovery (`SYNC-007`)
+## 7. Planned Domain Relocation, Revocation & High-Availability Operation
 
-### 7.1 Bucket Freeze States & Revocation
+### 7.1 Planned Server Move (`PUT ?revoke` & Pubkey-Based Domain Relocation)
 
-1. **Planned Server Move (`PUT ?revoke`):** When a server revocation notice is active (visible via `GET ?info` and static `<read_url>/revocation.json`), `POST ?lock_ticket`, `POST ?lock`, and `?lock_freeze` / `?lock_import` / `?lock_commit` fail closed with **`410 Gone`** carrying the signed `SyncRevocationNotice` (`"revocation": { ... }`). Existing static `.lock` blobs remain readable unless decommissioned.
-2. **Pre-Proposal Freeze (`pre_proposal_frozen`, TTL `1800 s`):** Temporarily halts `POST ?lock` (`409 Conflict` with `"error": "pre_proposal_frozen"` and `"expires_at"`). Automatically reverts to `Active` on any request once `now >= expires_at`, preventing indefinite Freeze-DoS without an accepted proposal.
-3. **Epoch Freeze (`409 epoch_frozen`):** After `MigrationCert` commit removes an old server from the active committee, it responds to `POST ?lock` with **`409 Conflict`**:
-   ```json
-   {
-     "error": "epoch_frozen",
-     "bucket": "<64-hex>",
-     "current_revision": 2,
-     "latest_manifest": { "...": "verified AnchorManifest JSON incl. migration_chain" }
-   }
-   ```
+1. **Planned Domain / Host Move (`PUT ?revoke`):** When a server revocation notice is active (visible via `GET ?info` and static `<read_url>/revocation.json`), `POST ?lock_ticket` and `POST ?lock` fail closed with **`410 Gone`** carrying the signed `SyncRevocationNotice` (`"revocation": { ... }`). Existing static `.lock` blobs remain readable unless decommissioned.
+2. **Pubkey-Based Domain Relocation (Zero Committee Rotation):** Because `AnchorManifest` hashes only `(admin_pub, lock_pub)` — never `write_url`/`read_url` — an operator can move a server cleanly to a new domain or host without breaking existing vouchers:
+   - Migrate `<data_dir>` (including `.lock_key.php` / `db.redb` and all lock buckets) to the new host.
+   - Publish a fresh `HUMOCO-LOCK-DELEGATE-V1` signed by `admin_pub` with the **same `lock_pub`**, the new `write_url`/`read_url`, and a strictly higher `issued_at`.
+   - Optionally publish a `SyncRevocationNotice` with `replacement` pointing to the new URL on the old host so clients automatically follow the move (including multi-hop relocations `v1 -> v2 -> v3`) and persist the updated signed locator into their local `AnchorManifest`.
 
-### 7.2 Rotation Endpoints
+### 7.2 High-Availability (HA) Operation Behind One `lock_pub` (`N = 1` Neutral Server)
 
-1. **`GET /sync.php?lock_freeze&anchor_id=<64-hex>`:** Returns current freeze state, `active_manifest`, `last_creator_activity_secs`, `voted_proposal`, `committed_state_hash` (when `sign_commit` has locked the epoch union hash), and signed `SnapshotExport` (when frozen).
-2. **`POST /sync.php?lock_freeze` (`{"action": ...}`):**
-   - `pre_freeze`: Freezes active bucket with TTL `lock.pre_freeze_ttl_secs` (`1800 s`) and returns non-permanent `SnapshotExport`.
-   - `heartbeat`: Verifies `CreatorHeartbeat` (`HUMOCO_CREATOR_HB_V1`) against `creator_mig_pub` and updates `last_creator_activity_secs`.
-   - `propose`: Enforces `voted_proposal[from_rev]` uniqueness (re-returns idempotently if identical digest, `409 Conflict` on differing proposal), authority authorization (`Creator` or active `Cosigner` holding `>= 1` seat in `prev_manifest.servers`; no standby/holder proposals), `CREATOR_INACTIVITY_TAKEOVER_SECS` (`30 d`) for `ProposalInitiator::Cosigner` (requiring unanimous `cosigner_cosigs` across all **active** co-signers `active_cosigner_indices()`, where `new_creator_cnt == 0` allows `prev.threshold <= new_servers.len() <= prev.servers.len()`), nomination binding (`humoco_proto::verify_nomination_binding`, including universal monotone `new_threshold >= 2` whenever `prev.threshold >= 2`, strict `new_threshold == prev.threshold` and no creator seat growth when active co-signers exist without unanimity), binds `frozen_at = now` for the effective timelock (`0 s` iff `initiator == Creator` AND either `active_cosigner_indices().is_empty()` with `is_pure_committee_growth` holding without shrinking/replacing any existing server, OR `!active_cosigner_indices().is_empty()` with verified `cosigner_cosigs` for every active co-signer index; otherwise `72 h` / `259200 s`), permanently freezes the bucket, and returns signed `SnapshotExport` (`HUMOCO_FREEZE_SNAP_V1` + `HUMOCO_FREEZE_STATE_V1`, committing `bound_root_slot`).
-   - `veto`: Before `timelock` expiry AND before any `sign_commit` has locked `committed_state_hash` (`409 Conflict` once `sign_commit` is recorded), verifies `MigrationVeto` (`HUMOCO_MIGRATION_VETO_V1`) from an authority distinct from the proposer, blacklists `proposal_hash`, clears `voted_proposal[from_rev]`, and unfreezes the bucket back to `Active`.
-3. **`POST /sync.php?lock_import` (Stateless / Read-Only):** Target server in `proposal.new_servers` verifies `active_manifest.verify_anchor_id(&anchor_id)`, `retain_until_quarter` invariance (and `410 retention_expired` if past `bucket_purge_after_secs`), `lock_max_buckets` budget (`50000` default cap), effective timelock elapsed against both `proposal.proposed_at` and `>= Q_old` snapshot `frozen_at` timestamps, nomination binding, and executes `humoco_proto::resolve_import_union`:
-   - Preserves every single-entry slot, reconciles `bound_root_slot` across snapshots, resolves conflicting slots only when a unique entry holds a valid `QuorumCertificate` across historical committees `origin_rev..=from_rev` (any two distinct competing entries with valid QCs across the same or different revisions lock into `dual_qc_locked`), and tracks `ConflictProvenance` (`root_conflict`, `descendant_quarantine`, `dual_qc_locked`) per conflict group.
-   - Conflicting entries lacking a strict QC winner (as well as `DualQcLocked` ties) stay `CONFLICT([A, B, ...])` (`LOCK_CONFLICTS` table; future `POST ?lock` returns `ConflictSeen` carrying the competing wire entry, while valid children of surviving branches remain unblocked via `(parent_entry_hash, output_branch)` claim tracking and 1-entry `DescendantQuarantine` slots heal only once every quarantined ancestor has strict QCs).
-   - **Zero disk writes:** Never persists staging state (`LOCK_STAGED_IMPORTS` removed), preventing import-flood eviction DoS; signs and returns `ImportAck` (`HUMOCO_IMPORT_ACK_V1`) committing `imported_state_hash` (`HUMOCO_IMPORT_STATE_V1`, including `bound_root_slot` and `ConflictProvenance`).
-4. **`POST /sync.php?lock_commit` (`{"action": ...}`):**
-   - `sign_commit`: Verifies `import_acks` cover every member of `proposal.new_servers` with identical `imported_state_hash`. Persists `committed_state_hash` in `voted_proposals_by_rev[from_rev]`: idempotent retries with the same `imported_state_hash` return the locked `CommitteeSignature` (`200`), while conflicting `imported_state_hash` values are rejected with **`409 Conflict`** (`"error": "commit_state_hash_conflict"`, `"committed_state_hash": "<hex>"`), then returns this server's `CommitteeSignature` (`HUMOCO_MIGRATION_CERT_V1`).
-   - `finalize` (Self-Contained): Verifies completed `new_manifest.verify_anchor_id(&anchor_id)` (up to `8 MiB` JSON body), enforces `lock_max_buckets` when introducing a new bucket record; for `inNew` target servers, reconstructs `AnchorManifest::previous_manifest()` from `migration_chain` and deterministically re-executes `resolve_import_union` directly from the supplied `import_snapshots` + `import_quorum_certificates`, verifying the computed union hash equals `latest_cert.imported_state_hash` before atomically materializing the union into the bucket (`ticket_admitted` preserved on `Lock` batches without resetting dirty flags); stores `new_manifest` for `/anchors/<anchor_id>.bin`, transitions active committee members back to `Active` (except `SelfFrozen`), and marks retired servers `EpochFrozen`.
-5. **Static Discovery (`GET /anchors/<anchor_id>.bin` and `<read_url>/anchors/<anchor_id>.bin`):** Serves the latest verified `AnchorManifest` JSON with `ETag` and `Cache-Control: no-cache`, purged only during bucket retention GC (`quarter_end + 30 d`).
+Operating a single neutral, highly available sync server (`N = 1`, e.g., a regional association or community club) behind one shared `lock_pub` is explicitly supported as a first-class deployment pattern, **subject to one strict consistency rule**:
+
+- **Strictly One Active Writer + Synchronous Replication (`RPO = 0`):** Every `POST ?lock` write MUST be durably committed and synchronously replicated (with leader fencing / STONITH) **before** returning HTTP `200` with a signed `FirstWrite` `LockReceipt`.
+- **No Active-Active Writers & No Asynchronous Failover:**
+  - Two concurrent writers sharing one `lock_pub` can sign conflicting `FirstWrite` receipts for the same `(bucket, slot)`, which produces a cryptographically provable `EquivocationProof` that permanently bans the server's `lock_pub` across the Web of Trust (`ServerOffenderList`).
+  - Failing over to an asynchronously lagging replica that dropped a previously receipted write causes the next client presenting `known_head_receipt` to trigger permanent **`409 bucket_self_frozen`**.
+- **Safe Read Scaling:** Immutable 701-byte static `.lock` files (`Cache-Control: public, max-age=31536000, immutable`) may be freely cached or mirrored across read-only replicas and CDNs without consistency risk.

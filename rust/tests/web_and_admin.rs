@@ -1716,7 +1716,7 @@ async fn test_s09_f4_admin_api_bearer_isolation_downgrade_and_lock_immunity() {
         mig_sk.verifying_key().to_bytes(),
         quarter,
     );
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let bucket = humoco_proto::derive_bucket(&anchor_id, &lock_pub);
     let (t_code, t_json) = fetch_ticket_signed(&srv, &lock_owner_sk, anchor_id, quarter).await;
     assert_eq!(t_code, 200);

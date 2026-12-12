@@ -1037,7 +1037,7 @@ async fn test_s04_static_lock_304_etag_members_capacity_and_fast_fail() {
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
     let quarter = humoco_proto::encode_quarter(2031, 2).unwrap();
     let manifest = build_single_server_manifest(&admin_sk, lock_pub, creator_mig_pub, quarter);
-    let anchor_id = manifest.rev1_anchor_id().unwrap();
+    let anchor_id = manifest.anchor_id().unwrap();
     let bucket = humoco_proto::derive_bucket(&anchor_id, &lock_pub);
 
     let (t_code, t_json) = fetch_ticket_signed(&srv, &user_sk, anchor_id, quarter).await;
@@ -1221,7 +1221,7 @@ async fn test_s04_static_lock_304_etag_members_capacity_and_fast_fail() {
     assert_eq!(
         off_srv
             .client
-            .post(format!("{}/sync.php?lock_import", off_srv.base_url))
+            .post(format!("{}/sync.php?lock", off_srv.base_url))
             .body(b"{\"invalid\":true}".to_vec())
             .send()
             .await
@@ -2699,52 +2699,7 @@ async fn test_parity_zero_media_caps_and_zero_rotation_timestamps() {
             .is_some(),
         "max_channel_mb=0 rejection must NOT evict existing media"
     );
-
-    // 3. Explicit zero timestamps on ?lock_freeze heartbeat/veto -> 400 Bad Request (PHP parity)
     let _ = admin_sk;
-    let anchor_hex = "aa".repeat(32);
-    let zero_hb = srv_seed
-        .client
-        .post(format!("{}/sync.php?lock_freeze", srv_seed.base_url))
-        .json(&serde_json::json!({
-            "action": "heartbeat",
-            "heartbeat": {
-                "anchor_id": anchor_hex,
-                "timestamp_secs": 0,
-                "sig": "11".repeat(64),
-            }
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        zero_hb.status().as_u16(),
-        400,
-        "heartbeat.timestamp_secs=0 must reject with 400 Bad Request (PHP parity)"
-    );
-
-    let zero_veto = srv_seed
-        .client
-        .post(format!("{}/sync.php?lock_freeze", srv_seed.base_url))
-        .json(&serde_json::json!({
-            "action": "veto",
-            "veto": {
-                "anchor_id": anchor_hex,
-                "from_rev": 1,
-                "proposal_hash": "22".repeat(32),
-                "vetoer_pub": "33".repeat(32),
-                "vetoed_at": 0,
-                "sig": "44".repeat(64),
-            }
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        zero_veto.status().as_u16(),
-        400,
-        "veto.vetoed_at=0 must reject with 400 Bad Request (PHP parity)"
-    );
 }
 
 #[tokio::test]
