@@ -667,3 +667,62 @@ async fn enable_admin_ui_decoupled_from_enable_builtin_ui() {
         .unwrap();
     assert!(sc.contains("; Secure"));
 }
+
+#[tokio::test]
+async fn reencrypt_route_ignores_empty_ciphertext_and_updates_valid_label() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let (_sk1, pk1) = gen_keypair();
+    let (_sk2, pk2) = gen_keypair();
+    let admin_secret = "reencrypt-secret";
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.security.admin_token_hash = hash_admin_token(admin_secret).unwrap();
+    let srv = TestServer::start(cfg).await;
+    let now = unix_now();
+
+    let orig_ct1 = format!("v1:{}", URL_SAFE_NO_PAD.encode([0x11u8; 32]));
+    let orig_ct2 = format!("v1:{}", URL_SAFE_NO_PAD.encode([0x22u8; 32]));
+    let next_ct2 = format!("v1:{}", URL_SAFE_NO_PAD.encode([0x33u8; 32]));
+    for (pk, ct) in [(&pk1, &orig_ct1), (&pk2, &orig_ct2)] {
+        srv.state
+            .db
+            .register_or_upgrade_user_admin(
+                &srv.state.config,
+                pk,
+                "free",
+                None,
+                ExpiryUpdate::SetPermanent,
+                LabelUpdate::Set(ct.clone()),
+                now,
+            )
+            .unwrap();
+    }
+
+    let (sess_cookie, csrf) = admin_ui_login(&srv, admin_secret).await;
+    let payload = serde_json::json!([
+        {"pubkey": pk1, "encrypted_admin_label": ""},
+        {"pubkey": pk2, "encrypted_admin_label": next_ct2}
+    ])
+    .to_string();
+    let resp = srv
+        .client
+        .post(format!("{}/admin/users/reencrypt", srv.base_url))
+        .header(reqwest::header::COOKIE, &sess_cookie)
+        .form(&[("csrf", csrf.as_str()), ("items_json", payload.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 303);
+
+    let rec1 = srv.state.db.get_registered_user(&pk1).unwrap().unwrap();
+    assert_eq!(
+        rec1.encrypted_admin_label.as_deref(),
+        Some(orig_ct1.as_str()),
+        "empty ciphertext must never clear existing encrypted_admin_label"
+    );
+    let rec2 = srv.state.db.get_registered_user(&pk2).unwrap().unwrap();
+    assert_eq!(
+        rec2.encrypted_admin_label.as_deref(),
+        Some(next_ct2.as_str()),
+        "valid re-encrypted ciphertext must be persisted"
+    );
+}

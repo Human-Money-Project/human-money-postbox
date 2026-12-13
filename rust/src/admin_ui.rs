@@ -463,6 +463,10 @@ async fn admin_dashboard(
                 el.textContent='Locked (other token)';anyLocked=true;
               }}
             }}
+            if(plainInput&&window.crypto&&window.crypto.subtle){{
+              plainInput.disabled=!currentKey;
+              plainInput.placeholder=currentKey?'Optional browser-encrypted note (name, invoice...)':'Unlock browser notes above first';
+            }}
             if(unlockBox&&(!currentKey||anyLocked)&&window.crypto&&window.crypto.subtle){{
               unlockBox.style.display='block';
             }}else if(unlockBox&&currentKey&&!anyLocked){{
@@ -1904,6 +1908,9 @@ async fn admin_users_reencrypt_submit(
         let Some(pk) = normalize_pubkey_hex(&item.pubkey) else {
             continue;
         };
+        if item.encrypted_admin_label.trim().is_empty() {
+            continue;
+        }
         if state
             .db
             .set_user_admin_label(&state.config, &pk, Some(&item.encrypted_admin_label), now)

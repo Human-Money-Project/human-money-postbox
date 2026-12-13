@@ -95,7 +95,11 @@ verify_sha256_or_die() {
   local expected actual
   expected="$(awk -v name="$match_name" '$2 == name || $2 == ("./" name) { print $1; exit }' "$sums_file")"
   if [[ -z "$expected" ]]; then
-    expected="$(awk 'NR == 1 { print $1; exit }' "$sums_file")"
+    local line_count
+    line_count="$(awk 'NF { c++ } END { print c + 0 }' "$sums_file")"
+    if [[ "$line_count" -eq 1 ]]; then
+      expected="$(awk 'NF { print $1; exit }' "$sums_file")"
+    fi
   fi
   if [[ ! "$expected" =~ ^[0-9a-fA-F]{64}$ ]]; then
     echo "ERROR: Invalid or missing SHA-256 entry in $sums_file" >&2
@@ -169,10 +173,6 @@ else
   "$BIN_DEST" generate-config --mode hybrid > "$CONF_FILE"
   echo "Generated default config at ${CONF_FILE}"
 fi
-chmod 0600 "$CONF_FILE"
-if [[ "$SKIP_SYSTEMD" -eq 0 ]]; then
-  chown humoco-sync:humoco-sync "$CONF_FILE"
-fi
 
 if [[ "$NON_INTERACTIVE" -eq 0 ]]; then
   CURRENT_URL="$(get_toml_string_key "$CONF_FILE" "public_base_url")"
@@ -196,6 +196,11 @@ if [[ "$NON_INTERACTIVE" -eq 0 ]]; then
       echo "Configured security.admin_token_hash."
     fi
   fi
+fi
+
+chmod 0600 "$CONF_FILE"
+if [[ "$SKIP_SYSTEMD" -eq 0 ]]; then
+  chown humoco-sync:humoco-sync "$CONF_FILE"
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
