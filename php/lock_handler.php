@@ -11,6 +11,7 @@ const LOCK_ENTRY_ID_LEN = 693;
 const LOCK_MAX_CHAIN_LEN = 64;
 const LOCK_MAX_POW_BITS = 16;
 const LOCK_MAX_MANIFEST_FUTURE_SKEW_SECS = 7200;
+const LOCK_EXECUTION_DEADLINE_SECS = 30.0;
 const LOCK_SHA3_ABC_KAT = '3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532';
 
 function lock_check_manifest_not_future(array $m, int $now): void {
@@ -222,6 +223,35 @@ function lock_write_json(string $path, mixed $data): void {
     try { $json = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR); }
     catch (\Throwable) { lock_fail(500, 'Failed to encode lock JSON'); }
     if (!lock_atomic_write($path, $json)) lock_fail(500, 'Failed to persist lock JSON');
+}
+function lock_assert_within_deadline(float $lockAcquiredAt, ?float $nowMicro = null): void {
+    if ((($nowMicro ?? microtime(true)) - $lockAcquiredAt) > LOCK_EXECUTION_DEADLINE_SECS) {
+        lock_fail(503, 'Lock execution deadline exceeded');
+    }
+}
+function lock_link_slot_file(string $slotDir, string $slotPath, string $fileHex, string $wireBytes): void {
+    $tmp = "{$slotDir}/.tmp.{$fileHex}." . getmypid() . '.' . bin2hex(random_bytes(4));
+    $fp = @fopen($tmp, 'xb');
+    if ($fp === false) lock_fail(500, 'Failed to allocate temp slot file');
+    $okW = fwrite($fp, $wireBytes) === LOCK_ENTRY_WIRE_LEN && fflush($fp) && fsync($fp);
+    fclose($fp);
+    if (!$okW) { @unlink($tmp); lock_fail(500, 'Failed to flush temp slot file'); }
+    $linked = @link($tmp, $slotPath);
+    if (!$linked) {
+        clearstatcache(true, $tmp);
+        $st = @stat($tmp);
+        if (is_array($st) && (($st['nlink'] ?? 0) >= 2)) $linked = true;
+    }
+    @unlink($tmp);
+    if (!$linked) lock_fail(503, 'Concurrent slot write detected');
+    clearstatcache(true, $slotPath);
+    $disk = @file_get_contents($slotPath);
+    if ($disk === false || $disk !== $wireBytes) lock_fail(500, 'Read-back verification failed');
+}
+function lock_write_new_bucket_json(string $bFile, array $b): void {
+    clearstatcache(true, $bFile);
+    if (is_file($bFile)) lock_fail(503, 'Concurrent bucket creation detected');
+    lock_write_json($bFile, $b);
 }
 function lock_with_lock(string $lockDir, callable $fn): mixed {
     $start = microtime(true);
@@ -673,6 +703,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
     $bFile = $p['meta'] . "/buckets/{$bHex}.json";
 
     $result = lock_with_lock($p['meta'] . "/buckets/{$bHex}.lockdir", static function () use ($cfg, $keys, $p, $req, $entries, $kr, $a32, $b32, $aHex, $bHex, $bFile, $now): array {
+        $lockAcquiredAt = microtime(true);
         $b = lock_read_json($bFile);
         if ($kr !== null) {
             if (lock_is_retention_expired((int)$kr['retain_until_quarter'], $now)) return ['code' => 410, 'body' => ['error' => 'retention_expired']];
@@ -793,6 +824,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
             $pending[] = ['kind' => 'first_write', 'slot' => $e['slot'], 'childLock' => $e['childLock'], 'entryHash' => $e['entryHash'], 'writeSeq' => (int)$b['write_seq'], 'head' => hex2bin($b['bucket_head'])];
         }
 
+        lock_assert_within_deadline($lockAcquiredAt);
         if ($bExisted && ($addedInodes > 0 || (int)$b['write_seq'] !== $preSeq)) {
             $curB = lock_read_json($bFile);
             if ($curB === null || (int)$curB['write_seq'] !== $preSeq || (string)$curB['bucket_head'] !== $preHead) {
@@ -805,23 +837,17 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
 
         $linkedPaths = [];
         try {
+            lock_assert_within_deadline($lockAcquiredAt);
             if (!empty($toWrite)) {
                 if (!is_dir($slotDir) && !mkdir($slotDir, 0755, true) && !is_dir($slotDir)) lock_fail(500, 'Failed to create slot dir');
                 foreach ($toWrite as [$slotPath, $fileHex, $wireBytes]) {
-                    $tmp = "{$slotDir}/.tmp.{$fileHex}." . getmypid() . '.' . bin2hex(random_bytes(4));
-                    $fp = @fopen($tmp, 'xb'); if ($fp === false) lock_fail(500, 'Failed to allocate temp slot file');
-                    $okW = fwrite($fp, $wireBytes) === LOCK_ENTRY_WIRE_LEN && fflush($fp) && fsync($fp); fclose($fp);
-                    if (!$okW) { @unlink($tmp); lock_fail(500, 'Failed to flush temp slot file'); }
-                    $linked = @link($tmp, $slotPath);
-                    if (!$linked) { clearstatcache(true, $tmp); $st = @stat($tmp); if (is_array($st) && (($st['nlink'] ?? 0) >= 2)) $linked = true; }
-                    @unlink($tmp);
-                    if ($linked) $linkedPaths[] = $slotPath;
-                    clearstatcache(true, $slotPath); $disk = @file_get_contents($slotPath);
-                    if ($disk === false || strlen($disk) !== LOCK_ENTRY_WIRE_LEN) lock_fail(500, 'Read-back verification failed');
+                    lock_link_slot_file($slotDir, $slotPath, $fileHex, $wireBytes);
+                    $linkedPaths[] = $slotPath;
                 }
             }
+            lock_assert_within_deadline($lockAcquiredAt);
             if (!$bExisted) {
-                lock_write_json($bFile, $b);
+                lock_write_new_bucket_json($bFile, $b);
             } elseif ($addedInodes > 0) {
                 lock_write_json($bFile, $b);
             }

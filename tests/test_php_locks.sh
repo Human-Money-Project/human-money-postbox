@@ -476,5 +476,46 @@ assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $H
 
 stop_php_server
 
+echo "--- Test 7 (F07): Deterministic PHP lock deadline, link EEXIST 503 & concurrent new-bucket 503 guards ---"
+F07_RES="$(php -r '
+  require $argv[1];
+  $dir = $argv[2] . "/f07_unit";
+  mkdir($dir, 0755, true);
+  $slotPath = $dir . "/slot.lock";
+  $bFile = $dir . "/bucket.json";
+  $wireA = str_repeat("A", LOCK_ENTRY_WIRE_LEN);
+  $wireB = str_repeat("B", LOCK_ENTRY_WIRE_LEN);
+
+  // 1. Positive baseline: fresh slot links & reads back exact bytes
+  lock_link_slot_file($dir, $slotPath, "deadbeef", $wireA);
+  $okLink = (file_get_contents($slotPath) === $wireA);
+
+  // 2. Concurrent slot EEXIST (!linked) must fail with 503 and leave wireA intact
+  $eexistStatus = 0;
+  try { lock_link_slot_file($dir, $slotPath, "deadbeef", $wireB); }
+  catch (LockAbort $e) { $eexistStatus = $e->status; }
+  $intact = (file_get_contents($slotPath) === $wireA);
+
+  // 3. Lock execution deadline (>30s) must fail with 503
+  $deadlineOk = false;
+  try { lock_assert_within_deadline(100.0, 130.0); $deadlineOk = true; }
+  catch (LockAbort $e) { $deadlineOk = false; }
+  $deadlineStatus = 0;
+  try { lock_assert_within_deadline(100.0, 130.1); }
+  catch (LockAbort $e) { $deadlineStatus = $e->status; }
+
+  // 4. Concurrent new-bucket creation (!bExisted && is_file(bFile)) must fail with 503 and leave bFile intact
+  file_put_contents($bFile, "{\"existing\":true}");
+  $bucketStatus = 0;
+  try { lock_write_new_bucket_json($bFile, ["existing" => false]); }
+  catch (LockAbort $e) { $bucketStatus = $e->status; }
+  $bIntact = (file_get_contents($bFile) === "{\"existing\":true}");
+
+  echo ($okLink ? "1" : "0") . ":" . $eexistStatus . ":" . ($intact ? "1" : "0") . ":"
+    . ($deadlineOk ? "1" : "0") . ":" . $deadlineStatus . ":"
+    . $bucketStatus . ":" . ($bIntact ? "1" : "0");
+' "${H_DOC}/lock_handler.php" "$TMP_DIR")"
+assert_eq "$F07_RES" "1:503:1:1:503:503:1" "F07: PHP deadline, link EEXIST & new-bucket guards fail closed (503) without mutating existing files"
+
 echo ""
 echo "All PHP lock concurrency, rollback, quota & GC tests passed! (${PASS} assertions)"
