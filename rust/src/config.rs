@@ -210,7 +210,7 @@ impl Default for StorageConfig {
             max_total_storage_mb: 2048,
             max_free_pool_mb: 1024,
             max_free_users: 10_000,
-            inactive_free_account_days: 120,
+            inactive_free_account_days: 90,
             downgrade_grace_days: 7,
         }
     }

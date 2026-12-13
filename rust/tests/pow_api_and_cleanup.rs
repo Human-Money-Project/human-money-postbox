@@ -1,7 +1,7 @@
 mod common;
 use common::*;
 
-use ed25519_dalek::Signer;
+use ed25519_dalek::{Signer, SigningKey};
 use humoco_sync_server::config::Config;
 use humoco_sync_server::crypto::{
     create_pow_challenge, format_pow_registration_message, leading_zero_bits, sha256_hex, unix_now,
@@ -444,7 +444,8 @@ async fn maintenance_prunes_inactive_empty_free_account_but_preserves_suspended_
 }
 
 #[tokio::test]
-async fn maintenance_preserves_free_account_via_last_activity_or_active_slot_independently() {
+async fn maintenance_prunes_inactive_free_account_with_unexpired_slot_while_preserving_active_one()
+{
     let (_, admin_pk) = gen_keypair();
     let (_, activity_bumped_pk) = gen_keypair();
     let (_, active_slot_pk) = gen_keypair();
@@ -455,7 +456,7 @@ async fn maintenance_preserves_free_account_via_last_activity_or_active_slot_ind
     let db = &srv.state.db;
     let t0 = unix_now();
 
-    // Empty at day 90 (30d post expires day 65), saved ONLY by last_activity_at = day 35 (55d < 60d)
+    // Preserved via write activity at day 35 (55d < 60d)
     db.register_or_upgrade_user(
         &srv.state.config,
         &activity_bumped_pk,
@@ -476,7 +477,7 @@ async fn maintenance_preserves_free_account_via_last_activity_or_active_slot_ind
     )
     .unwrap();
 
-    // Idle 80d (>= 60d), saved ONLY by unexpired 90d backup uploaded day 10 (expires day 100 > 90)
+    // Idle 80d (>= 60d) with an unexpired 90d backup uploaded at day 10 -> Packet A purges both account and slot!
     db.register_or_upgrade_user(
         &srv.state.config,
         &active_slot_pk,
@@ -504,7 +505,16 @@ async fn maintenance_preserves_free_account_via_last_activity_or_active_slot_ind
         .get_registered_user(&activity_bumped_pk)
         .unwrap()
         .is_some());
-    assert!(db.get_registered_user(&active_slot_pk).unwrap().is_some());
+    assert!(db.get_registered_user(&active_slot_pk).unwrap().is_none());
+    assert!(db
+        .get_slot_blob(
+            &srv.state.config,
+            "backup",
+            &active_slot_pk,
+            t0 + 90 * 86_400
+        )
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
@@ -801,4 +811,279 @@ async fn browser_landing_page_serves_html_only_for_explicit_text_html_accept() {
         .await
         .unwrap();
     assert!(root_body.contains("humoco://sync?url="));
+}
+
+#[test]
+fn default_storage_config_uses_90_day_inactive_free_account_retention() {
+    assert_eq!(
+        humoco_sync_server::config::StorageConfig::default().inactive_free_account_days,
+        90
+    );
+}
+
+#[tokio::test]
+async fn maintenance_full_cleanup_purges_slots_media_email_and_pool_at_90_days() {
+    let (_, admin_pk) = gen_keypair();
+    let (_, stale_full_pk) = gen_keypair();
+    let (_, media_fresh_pk) = gen_keypair();
+    let (_, downgrade_pk) = gen_keypair();
+    let (_, replacement_pk) = gen_keypair();
+
+    let mut cfg = pow_api_config(&admin_pk, 6);
+    assert_eq!(cfg.storage.inactive_free_account_days, 90);
+    cfg.storage.max_free_users = 2;
+    cfg.storage.downgrade_grace_days = 7;
+    cfg.media.ttl_days = 0; // Disable media TTL so only 90d account hygiene can purge it
+    if let Some(free_prof) = cfg.profiles.get_mut("free") {
+        for ch_cfg in free_prof.channels.values_mut() {
+            ch_cfg.ttl_days = 365;
+        }
+    }
+    let srv = TestServer::start(cfg).await;
+    let db = &srv.state.db;
+    let t0 = unix_now();
+
+    // 1. Stale free account with backup/post/card slots, media blob, email index, and foreign read touch
+    db.register_or_upgrade_user(
+        &srv.state.config,
+        &stale_full_pk,
+        "free",
+        Some("stale-full@example.org"),
+        None,
+        "email",
+        t0,
+    )
+    .unwrap();
+    for ch in ["backup", "post", "card"] {
+        db.put_slot(
+            &srv.state.config,
+            &stale_full_pk,
+            ch,
+            format!("payload-{ch}").as_bytes(),
+            &ConditionalPrecondition::None,
+            t0,
+        )
+        .unwrap();
+    }
+    let stale_media_id = sha256_hex(b"stale-media-blob");
+    db.put_media(
+        &srv.state.config,
+        &stale_full_pk,
+        &stale_media_id,
+        b"media-bytes-1234",
+        &ConditionalPrecondition::None,
+        t0,
+    )
+    .unwrap();
+    // Foreign read touch at day 80 must NOT keep the inactive account alive
+    db.touch_media_access(&stale_media_id, t0 + 80 * 86_400)
+        .unwrap();
+
+    // 2. Second free account saved ONLY by media.created_at at day 10 (80d < 90d at t0+90d)
+    db.register_or_upgrade_user(
+        &srv.state.config,
+        &media_fresh_pk,
+        "free",
+        None,
+        None,
+        "pow",
+        t0,
+    )
+    .unwrap();
+    let fresh_media_id = sha256_hex(b"fresh-media-blob");
+    db.put_media(
+        &srv.state.config,
+        &media_fresh_pk,
+        &fresh_media_id,
+        b"fresh-media-bytes",
+        &ConditionalPrecondition::None,
+        t0 + 10 * 86_400,
+    )
+    .unwrap();
+
+    // 3. Overdue pro account that downgrades to free inside the same maintenance run -> fresh 90d window
+    db.register_or_upgrade_user(
+        &srv.state.config,
+        &downgrade_pk,
+        "pro",
+        None,
+        Some(82),
+        "code",
+        t0,
+    )
+    .unwrap();
+
+    // Boundary check: at 90d - 1s, stale_full_pk and all its assets must still exist
+    let just_before_90d = t0 + 90 * 86_400 - 1;
+    db.run_maintenance(&srv.state.config, just_before_90d)
+        .unwrap();
+    assert!(db.get_registered_user(&stale_full_pk).unwrap().is_some());
+    assert!(db
+        .get_slot_blob(&srv.state.config, "backup", &stale_full_pk, just_before_90d)
+        .unwrap()
+        .is_some());
+    assert!(db
+        .get_media_blob(&srv.state.config, &stale_media_id, just_before_90d)
+        .unwrap()
+        .is_some());
+
+    // At exact 90d boundary: stale_full_pk + all slots + media + EMAIL_INDEX are purged
+    let at_90d = t0 + 90 * 86_400;
+    db.run_maintenance(&srv.state.config, at_90d).unwrap();
+
+    assert!(db.get_registered_user(&stale_full_pk).unwrap().is_none());
+    for ch in ["backup", "post", "card"] {
+        assert!(
+            db.get_slot_blob(&srv.state.config, ch, &stale_full_pk, at_90d)
+                .unwrap()
+                .is_none(),
+            "slot {ch} must be deleted with inactive free account"
+        );
+    }
+    assert!(db
+        .get_media_blob(&srv.state.config, &stale_media_id, at_90d)
+        .unwrap()
+        .is_none());
+    db.check_email_not_used_by_other("stale-full@example.org", &replacement_pk)
+        .unwrap();
+
+    assert!(db.get_registered_user(&media_fresh_pk).unwrap().is_some());
+    assert!(db
+        .get_media_blob(&srv.state.config, &fresh_media_id, at_90d)
+        .unwrap()
+        .is_some());
+
+    let downgraded = db
+        .get_registered_user(&downgrade_pk)
+        .unwrap()
+        .expect("freshly downgraded pro -> free account must be preserved");
+    assert_eq!(downgraded.profile, "free");
+    assert!(downgraded.valid_until.is_none());
+    assert_eq!(downgraded.updated_at, just_before_90d);
+}
+
+#[tokio::test]
+async fn maintenance_90_day_cleanup_frees_free_pool_cap_and_preserves_locks() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (_, stale_pk) = gen_keypair();
+    let (_, replacement_pk) = gen_keypair();
+
+    let mut cfg = pow_api_config(&admin_pk, 6);
+    cfg.storage.max_free_users = 1;
+    cfg.lock.allow_pow_tickets = true;
+    cfg.lock.ticket_pow_bits = 8;
+    let srv = TestServer::start(cfg).await;
+    let db = &srv.state.db;
+    let t0 = unix_now();
+
+    db.register_or_upgrade_user(&srv.state.config, &stale_pk, "free", None, None, "pow", t0)
+        .unwrap();
+    db.put_slot(
+        &srv.state.config,
+        &stale_pk,
+        "backup",
+        b"stale-backup",
+        &ConditionalPrecondition::None,
+        t0,
+    )
+    .unwrap();
+
+    let lock_pub = db.lock_pubkey_bytes().unwrap();
+    let creator_mig_sk = SigningKey::from_bytes(&[77u8; 32]);
+    let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
+    let manifest = build_single_server_manifest(
+        &admin_sk,
+        lock_pub,
+        creator_mig_sk.verifying_key().to_bytes(),
+        quarter,
+    );
+    let anchor_id = manifest.anchor_id().unwrap();
+    let bucket = humoco_proto::derive_bucket(&anchor_id, &lock_pub);
+    let ticket = issue_pow_ticket_db(&srv, anchor_id, quarter, t0);
+    let g_sk = SigningKey::from_bytes(&[78u8; 32]);
+    let e0 = sign_lock_entry_helper(
+        anchor_id,
+        [0x41; 32],
+        [0u8; 32],
+        0,
+        0,
+        [0x51; 32],
+        &g_sk,
+        [0x61; 32],
+        None,
+        Some(&creator_mig_sk),
+        8,
+    );
+    let lock_resp = srv
+        .client
+        .post(format!("{}/sync.php?lock", srv.base_url))
+        .json(&serde_json::json!({
+            "anchor_id": hex::encode(anchor_id),
+            "bucket": hex::encode(bucket),
+            "recipient_nonce": hex::encode([0xCC; 32]),
+            "entries": [e0.to_wire_hex().unwrap()],
+            "manifest": manifest,
+            "genesis_ticket": ticket,
+            "known_head_receipt": serde_json::Value::Null,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lock_resp.status().as_u16(), 200);
+
+    // Pool cap 1 is full before cleanup
+    let cap_err = db
+        .register_or_upgrade_user(
+            &srv.state.config,
+            &replacement_pk,
+            "free",
+            None,
+            None,
+            "pow",
+            t0 + 90 * 86_400,
+        )
+        .expect_err("max_free_users=1 must block before cleanup");
+    assert!(
+        matches!(
+            cap_err,
+            humoco_sync_server::db::DbError::Http { status: 503, .. }
+        ),
+        "expected HTTP 503 pool cap error, got {:?}",
+        cap_err
+    );
+
+    // 90-day maintenance purges stale_pk + slot, frees pool cap, and leaves LOCK_* intact
+    db.run_maintenance(&srv.state.config, t0 + 90 * 86_400)
+        .unwrap();
+    assert!(db.get_registered_user(&stale_pk).unwrap().is_none());
+    db.register_or_upgrade_user(
+        &srv.state.config,
+        &replacement_pk,
+        "free",
+        None,
+        None,
+        "pow",
+        t0 + 90 * 86_400,
+    )
+    .expect("pool slot must be freed after 90-day cleanup");
+
+    let q_str = humoco_proto::format_quarter(quarter).unwrap();
+    let file_s = hex::encode(humoco_proto::derive_slot_file_id(&e0.slot, &lock_pub));
+    let lock_url = format!(
+        "{}/humoco_sync_data/locks/{}/{}/{}.lock",
+        srv.base_url,
+        q_str,
+        hex::encode(bucket),
+        file_s
+    );
+    assert_eq!(
+        srv.client
+            .get(&lock_url)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
 }
