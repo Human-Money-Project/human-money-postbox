@@ -191,7 +191,7 @@ async fn test_s05_registration_prechecks_pow_replay_and_delete_binding() {
         .unwrap()
         .contains("msg="));
 
-    srv_pow.state.db.delete_account_and_data(&pow_pk).unwrap();
+    srv_pow.state.db.delete_account_as_admin(&pow_pk).unwrap();
     let p_replay = srv_pow
         .client
         .post(format!("{}/register/pow", srv_pow.base_url))
@@ -302,6 +302,21 @@ async fn test_s05_registration_prechecks_pow_replay_and_delete_binding() {
         .to_str()
         .unwrap()
         .contains("err="));
+    let stale_del_token = del_url.split("token=").nth(1).unwrap();
+    let stale_del_post = srv
+        .client
+        .post(format!("{}/register/delete-confirm", srv.base_url))
+        .form(&[("token", stale_del_token)])
+        .send()
+        .await
+        .unwrap();
+    assert!(stale_del_post
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("err="));
     assert!(
         srv.state.db.get_registered_user(&del_pk).unwrap().is_some(),
         "Stale deletion token for old email must NOT delete account bound to new email"
@@ -402,15 +417,20 @@ async fn test_s05_admin_ui_duration_validation_cookie_and_panic_safety() {
             .send()
             .await
             .unwrap();
-        let loc = prof_resp
-            .headers()
-            .get("location")
+        assert_eq!(prof_resp.status().as_u16(), 303);
+        let follow = srv
+            .client
+            .get(format!("{}/admin?tab=users", srv.base_url))
+            .header(reqwest::header::COOKIE, &sess_cookie)
+            .send()
+            .await
             .unwrap()
-            .to_str()
+            .text()
+            .await
             .unwrap();
         assert!(
-            loc.contains("err="),
-            "Invalid duration_days '{bad_dur}' must be rejected, got {loc}"
+            follow.contains("alert err"),
+            "Invalid duration_days '{bad_dur}' must show an error flash alert"
         );
         assert!(
             srv.state
@@ -435,15 +455,20 @@ async fn test_s05_admin_ui_duration_validation_cookie_and_panic_safety() {
             .send()
             .await
             .unwrap();
-        let code_loc = code_resp
-            .headers()
-            .get("location")
+        assert_eq!(code_resp.status().as_u16(), 303);
+        let code_follow = srv
+            .client
+            .get(format!("{}/admin?tab=codes", srv.base_url))
+            .header(reqwest::header::COOKIE, &sess_cookie)
+            .send()
+            .await
             .unwrap()
-            .to_str()
+            .text()
+            .await
             .unwrap();
         assert!(
-            code_loc.contains("err="),
-            "Invalid code duration_days '{bad_dur}' must be rejected, got {code_loc}"
+            code_follow.contains("alert err"),
+            "Invalid code duration_days '{bad_dur}' must show an error flash alert"
         );
         assert!(srv.state.db.list_redeem_codes().unwrap().is_empty());
     }
@@ -462,13 +487,18 @@ async fn test_s05_admin_ui_duration_validation_cookie_and_panic_safety() {
         .send()
         .await
         .unwrap();
-    assert!(ok_perm
-        .headers()
-        .get("location")
+    assert_eq!(ok_perm.status().as_u16(), 303);
+    let ok_follow = srv
+        .client
+        .get(format!("{}/admin?tab=users", srv.base_url))
+        .header(reqwest::header::COOKIE, &sess_cookie)
+        .send()
+        .await
         .unwrap()
-        .to_str()
-        .unwrap()
-        .contains("msg="));
+        .text()
+        .await
+        .unwrap();
+    assert!(ok_follow.contains("alert ok"));
     assert!(srv
         .state
         .db
@@ -710,10 +740,21 @@ async fn test_s05_recheck_admin_api_bounds_and_ui_session_hardening() {
         .unwrap()
         .to_str()
         .unwrap();
-    assert!(
-        over_loc.contains("err="),
-        "POST /admin/codes count=101 must return err=, got {over_loc}"
+    assert_eq!(
+        over_loc, "/admin?tab=codes",
+        "POST /admin/codes count=101 must redirect to /admin?tab=codes without URL error leakage"
     );
+    let over_flash = srv
+        .client
+        .get(format!("{}/admin?tab=codes", srv.base_url))
+        .header(reqwest::header::COOKIE, &sess_cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(over_flash.contains("alert err"));
     assert!(srv.state.db.list_redeem_codes().unwrap().is_empty());
 
     // 5. POST /admin/logout with wrong CSRF must NOT emit Set-Cookie clearing the admin session
@@ -842,10 +883,10 @@ fn test_s08_deployment_hardening_invariants() {
     );
 
     let compose = include_str!("../../docker/docker-compose.yml");
-    assert!(compose.contains("additional_contexts:"));
-    assert!(compose.contains("humoco-proto: ../../humoco-proto"));
-    assert!(compose.contains("127.0.0.1:8080:8080"));
-    assert!(compose.contains(":ro"));
+    assert!(compose.contains("ghcr.io/minutogit/humoco-sync:latest"));
+    assert!(compose.contains("./config.toml:/etc/humoco-sync/config.toml:ro"));
+    assert!(compose.contains("./Caddyfile:/etc/caddy/Caddyfile:ro"));
+    assert!(compose.contains("caddy:2-alpine"));
     assert!(compose.contains("cap_drop:"));
     assert!(compose.contains("ALL"));
     assert!(compose.contains("no-new-privileges:true"));
@@ -1011,12 +1052,28 @@ async fn test_s09_f4_web_registration_email_pow_and_ip_caps() {
         .unwrap();
     assert_eq!(wrong_del.status().as_u16(), 303);
 
-    let ok_confirm = srv
+    // 2-step GET -> POST email confirmation & deletion (GET renders confirmation form without mutating/consuming JTI)
+    let ok_confirm_get = srv
         .client
         .get(format!(
             "{}/register/confirm?token={}",
             srv.base_url, reg_tok
         ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_confirm_get.status().as_u16(), 200);
+    let ok_confirm_html = ok_confirm_get.text().await.unwrap();
+    assert!(ok_confirm_html.contains("method=\"POST\""));
+    assert!(
+        srv.state.db.get_registered_user(&e_pk).unwrap().is_none(),
+        "GET /register/confirm must NOT activate account before POST confirmation"
+    );
+
+    let ok_confirm = srv
+        .client
+        .post(format!("{}/register/confirm", srv.base_url))
+        .form(&[("token", reg_tok.as_str())])
         .send()
         .await
         .unwrap();
@@ -1032,13 +1089,25 @@ async fn test_s09_f4_web_registration_email_pow_and_ip_caps() {
     assert_eq!(e_rec.email_hmac.as_deref(), Some(e_hmac.as_str()));
     assert!(e_rec.encrypted_contact_email.is_none());
 
-    // Valid delete-confirm permanently removes account via verified token
-    let ok_del = srv
+    // Valid delete-confirm GET renders confirmation form; POST permanently removes account via verified token
+    let ok_del_get = srv
         .client
         .get(format!(
             "{}/register/delete-confirm?token={}",
             srv.base_url, del_tok
         ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_del_get.status().as_u16(), 200);
+    assert!(
+        srv.state.db.get_registered_user(&e_pk).unwrap().is_some(),
+        "GET /register/delete-confirm must NOT delete account before POST"
+    );
+    let ok_del = srv
+        .client
+        .post(format!("{}/register/delete-confirm", srv.base_url))
+        .form(&[("token", del_tok.as_str())])
         .send()
         .await
         .unwrap();
@@ -1062,10 +1131,8 @@ async fn test_s09_f4_web_registration_email_pow_and_ip_caps() {
     );
     assert_eq!(
         srv.client
-            .get(format!(
-                "{}/register/confirm?token={}",
-                srv.base_url, pro_tok
-            ))
+            .post(format!("{}/register/confirm", srv.base_url))
+            .form(&[("token", pro_tok.as_str())])
             .send()
             .await
             .unwrap()
@@ -1288,7 +1355,10 @@ async fn test_s09_f4_admin_ui_xss_csrf_and_logout_hardening() {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("form-action 'self'")));
     let unauth_html = unauth_admin.text().await.unwrap();
-    assert!(unauth_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(
+        !unauth_html.contains("alert(1)"),
+        "Arbitrary ?err= query text must NOT be reflected on /admin login page"
+    );
     assert!(!unauth_html.contains("<script>alert(1)</script>"));
 
     // Wrong admin token must NOT set cookie
@@ -1344,7 +1414,7 @@ async fn test_s09_f4_admin_ui_xss_csrf_and_logout_hardening() {
 
     let dash_html = srv
         .client
-        .get(format!("{}/admin", srv.base_url))
+        .get(format!("{}/admin?tab=codes", srv.base_url))
         .header(reqwest::header::COOKIE, &sess_cookie)
         .send()
         .await
@@ -1404,7 +1474,7 @@ async fn test_s09_f4_admin_ui_xss_csrf_and_logout_hardening() {
             .unwrap()
             .to_str()
             .unwrap()
-            .contains("err=Session+expired"));
+            .contains("e=expired"));
     }
     assert_eq!(
         srv.state
@@ -1429,13 +1499,18 @@ async fn test_s09_f4_admin_ui_xss_csrf_and_logout_hardening() {
         .send()
         .await
         .unwrap();
-    assert!(r_stat
-        .headers()
-        .get("location")
+    assert_eq!(r_stat.status().as_u16(), 303);
+    let stat_follow = srv
+        .client
+        .get(format!("{}/admin?tab=users", srv.base_url))
+        .header(reqwest::header::COOKIE, &sess_cookie)
+        .send()
+        .await
         .unwrap()
-        .to_str()
-        .unwrap()
-        .contains("msg="));
+        .text()
+        .await
+        .unwrap();
+    assert!(stat_follow.contains("alert ok"));
     assert_eq!(
         srv.state
             .db
@@ -1459,13 +1534,28 @@ async fn test_s09_f4_admin_ui_xss_csrf_and_logout_hardening() {
         .send()
         .await
         .unwrap();
-    assert!(r_code
-        .headers()
-        .get("location")
+    assert_eq!(r_code.status().as_u16(), 303);
+    assert!(
+        !r_code
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("PRO-"),
+        "Created redeem codes must NEVER appear in redirect Location URL"
+    );
+    let code_follow = srv
+        .client
+        .get(format!("{}/admin?tab=codes", srv.base_url))
+        .header(reqwest::header::COOKIE, &sess_cookie)
+        .send()
+        .await
         .unwrap()
-        .to_str()
-        .unwrap()
-        .contains("msg="));
+        .text()
+        .await
+        .unwrap();
+    assert!(code_follow.contains("newCodesBox"));
 
     let r_del = srv
         .client
@@ -1475,13 +1565,7 @@ async fn test_s09_f4_admin_ui_xss_csrf_and_logout_hardening() {
         .send()
         .await
         .unwrap();
-    assert!(r_del
-        .headers()
-        .get("location")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .contains("msg="));
+    assert_eq!(r_del.status().as_u16(), 303);
     assert!(srv.state.db.get_registered_user(&pow_pk).unwrap().is_none());
 
     // Logout revokes session so reusing cookie falls back to login page
@@ -1819,11 +1903,20 @@ async fn test_s09_f4_admin_login_rate_limit_and_bearer_fallback() {
         .await
         .unwrap();
     assert_eq!(rl_login.status().as_u16(), 303);
-    assert!(rl_login
+    let rl_loc = rl_login
         .headers()
         .get("location")
         .unwrap()
         .to_str()
-        .unwrap()
-        .contains("Rate+limit+exceeded"));
+        .unwrap();
+    assert_eq!(rl_loc, "/admin?e=rate");
+    let rl_resp = srv_rl
+        .client
+        .get(format!("{}{}", srv_rl.base_url, rl_loc))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rl_resp.status().as_u16(), 429);
+    let rl_html = rl_resp.text().await.unwrap();
+    assert!(rl_html.contains("Too many requests"));
 }

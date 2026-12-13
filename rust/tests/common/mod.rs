@@ -28,7 +28,11 @@ impl TestServer {
             .expect("bind ephemeral port");
         let addr = listener.local_addr().expect("local addr");
         cfg.server.bind = addr.to_string();
-        cfg.server.public_base_url = format!("http://{}", addr);
+        if cfg.server.public_base_url.is_empty()
+            || cfg.server.public_base_url == Config::default().server.public_base_url
+        {
+            cfg.server.public_base_url = format!("http://{}", addr);
+        }
         cfg.normalize();
         cfg.validate().expect("valid test config");
 
@@ -48,7 +52,7 @@ impl TestServer {
             .expect("reqwest client");
 
         Self {
-            base_url: state.config.server.public_base_url.clone(),
+            base_url: format!("http://{}", addr),
             state,
             client,
             _dir: dir,

@@ -289,6 +289,13 @@ impl SyncDb {
         };
         let meta: MediaMetaRecord = serde_json::from_slice(meta_guard.value())?;
 
+        if let Some(reg_guard) = reg_table.get(meta.owner_pubkey.as_str())? {
+            let reg: RegisteredUserRecord = serde_json::from_slice(reg_guard.value())?;
+            if reg.status == AccountStatus::Suspended {
+                return Ok(None);
+            }
+        }
+
         let ttl_days = Self::effective_channel_ttl_days_in_txn(
             &admin_table,
             &reg_table,

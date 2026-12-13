@@ -441,7 +441,20 @@ async fn test_4_zero_pii_email_codes_downgrade_and_safe_deletion() {
         .trim()
         .to_string();
 
-    let conf_resp = srv.client.get(&confirm_url).send().await.unwrap();
+    let conf_get = srv.client.get(&confirm_url).send().await.unwrap();
+    assert_eq!(conf_get.status().as_u16(), 200);
+    assert!(
+        srv.state.db.get_registered_user(&k1_pk).unwrap().is_none(),
+        "GET /register/confirm must not mutate before POST"
+    );
+    let conf_tok = confirm_url.split("token=").nth(1).unwrap();
+    let conf_resp = srv
+        .client
+        .post(format!("{}/register/confirm", srv.base_url))
+        .form(&[("token", conf_tok)])
+        .send()
+        .await
+        .unwrap();
     assert_eq!(conf_resp.status().as_u16(), 303);
 
     let post_head = srv
@@ -575,7 +588,20 @@ async fn test_4_zero_pii_email_codes_downgrade_and_safe_deletion() {
         .trim()
         .to_string();
 
-    let del_conf = srv.client.get(&del_url).send().await.unwrap();
+    let del_get = srv.client.get(&del_url).send().await.unwrap();
+    assert_eq!(del_get.status().as_u16(), 200);
+    assert!(
+        srv.state.db.get_registered_user(&k1_pk).unwrap().is_some(),
+        "GET /register/delete-confirm must not delete before POST"
+    );
+    let del_tok = del_url.split("token=").nth(1).unwrap();
+    let del_conf = srv
+        .client
+        .post(format!("{}/register/delete-confirm", srv.base_url))
+        .form(&[("token", del_tok)])
+        .send()
+        .await
+        .unwrap();
     assert_eq!(del_conf.status().as_u16(), 303);
     assert!(srv.state.db.get_registered_user(&k1_pk).unwrap().is_none());
 
@@ -993,8 +1019,20 @@ async fn test_s03_suspended_pool_isolation_empty_put_and_hybrid_prune() {
     assert!(
         db.get_media_blob(&srv.state.config, &pro_media_id, now + 2)
             .unwrap()
+            .is_none(),
+        "Public media read must be blocked while owner is Suspended"
+    );
+    db.set_user_status(
+        &pro_pk,
+        humoco_sync_server::db::AccountStatus::Active,
+        now + 2,
+    )
+    .unwrap();
+    assert!(
+        db.get_media_blob(&srv.state.config, &pro_media_id, now + 2)
+            .unwrap()
             .is_some(),
-        "Suspended pro media must remain intact"
+        "Suspended pro media must remain intact and become readable again upon reactivation"
     );
 
     // 2. SYNC-S03-05: Empty (0-byte) PUT payloads must be rejected with 400 (parity with PHP)
@@ -1034,8 +1072,27 @@ async fn test_s03_suspended_pool_isolation_empty_put_and_hybrid_prune() {
     );
 
     // 3. SYNC-S03-06: PUT ?members removing hybrid_pk must NOT prune suspended registered user's slots/media
+    //    (public reads are blocked while Suspended, and become readable again upon reactivation)
     db.put_admin_members(&srv.state.config, "card", &[], now + 4)
         .unwrap();
+    assert!(
+        db.get_slot_blob(&srv.state.config, "card", &hybrid_pk, now + 4)
+            .unwrap()
+            .is_none(),
+        "Suspended registered user's card slot must be hidden from public reads while Suspended"
+    );
+    assert!(
+        db.get_media_blob(&srv.state.config, &hybrid_media_id, now + 4)
+            .unwrap()
+            .is_none(),
+        "Suspended registered user's media must be hidden from public reads while Suspended"
+    );
+    db.set_user_status(
+        &hybrid_pk,
+        humoco_sync_server::db::AccountStatus::Active,
+        now + 4,
+    )
+    .unwrap();
     assert!(
         db.get_slot_blob(&srv.state.config, "card", &hybrid_pk, now + 4)
             .unwrap()
@@ -1269,10 +1326,11 @@ async fn test_s03_suspended_media_ttl_enforcement() {
         "get_media_blob must enforce free media TTL (60d) on Suspended accounts instead of 90d global fallback"
     );
 
-    // 2. Suspended pro user's 100d-old media (< 365d pro TTL) must remain intact (Some), NOT prematurely treated as expired by 90d global TTL
+    // 2. Suspended pro user's 100d-old media (< 365d pro TTL) is blocked while Suspended,
+    //    NOT purged as expired by 90d global TTL, and becomes readable again once reactivated
     assert!(
-        db.get_media_blob(base_cfg, &m_pro, now).unwrap().is_some(),
-        "get_media_blob must preserve pro media TTL (365d) when owner is Suspended"
+        db.get_media_blob(base_cfg, &m_pro, now).unwrap().is_none(),
+        "get_media_blob must block reads while owner is Suspended"
     );
 
     // 3. head_capability must apply resolved profile media TTL for Suspended accounts (both owner stats and X-Media-Id lookup)
@@ -1310,7 +1368,12 @@ async fn test_s03_suspended_media_ttl_enforcement() {
         1,
         "run_maintenance must prune Suspended free expired media and keep Suspended pro media"
     );
-    assert!(db.get_media_blob(base_cfg, &m_pro, now).unwrap().is_some());
+    db.set_user_status(&pro_pk, humoco_sync_server::db::AccountStatus::Active, now)
+        .unwrap();
+    assert!(
+        db.get_media_blob(base_cfg, &m_pro, now).unwrap().is_some(),
+        "Pro media preserved under 365d TTL must remain readable after reactivation"
+    );
 }
 
 #[tokio::test]
@@ -1868,8 +1931,8 @@ async fn test_s09_f4_grace_period_and_post_grace_downgrade() {
     let q_ok = humoco_proto::encode_quarter(2030, 4).unwrap();
     let (grace_tkt_code, _) = fetch_ticket_signed(&srv, &grace_sk, [0x42; 32], q_ok).await;
     assert_eq!(
-        grace_tkt_code, 403,
-        "Expired user inside grace period must NOT receive new lock tickets"
+        grace_tkt_code, 200,
+        "Active user inside downgrade grace period keeps lock ticket access"
     );
 
     // post_grace_sk registered as pro 9 days ago for 1 day -> valid_until = now - 8d (> 7d grace)
@@ -1913,7 +1976,8 @@ async fn test_s09_f4_grace_period_and_post_grace_downgrade() {
         fetch_ticket_signed(&srv, &post_grace_sk, [0x43; 32], q_ok)
             .await
             .0,
-        403
+        200,
+        "Active user downgraded to free after grace period retains lock ticket access"
     );
 
     // Maintenance finalizes downgrade to free, wipes encrypted_contact_email, preserves email_hmac

@@ -200,17 +200,15 @@ impl SyncDb {
         };
 
         let is_admin_member = !admin_channels.is_empty();
-        let active_reg = reg_rec
-            .as_ref()
-            .filter(|r| cfg.mode.enable_public_registration && r.status == AccountStatus::Active);
-
         if reg_rec
             .as_ref()
             .is_some_and(|r| r.status == AccountStatus::Suspended)
-            && !is_admin_member
         {
             return Ok(None);
         }
+        let active_reg = reg_rec
+            .as_ref()
+            .filter(|r| cfg.mode.enable_public_registration && r.status == AccountStatus::Active);
 
         match (is_admin_member, active_reg) {
             (false, None) => Ok(None),
@@ -255,7 +253,7 @@ impl SyncDb {
                 let (eff_name, eff_prof, in_grace, grace_until) =
                     Self::resolve_registered_profile(rec, cfg, now_secs)?;
                 let mut allowed: BTreeSet<String> = eff_prof.channels.keys().cloned().collect();
-                if cfg.lock.enabled && rec.valid_until.is_none_or(|v| now_secs <= v) {
+                if cfg.lock.enabled {
                     allowed.insert("lock".to_string());
                 }
                 Ok(Some(EffectiveAccess {
@@ -289,7 +287,7 @@ impl SyncDb {
                 for ch in chosen_prof.channels.keys() {
                     allowed.insert(ch.clone());
                 }
-                if cfg.lock.enabled && rec.valid_until.is_none_or(|v| now_secs <= v) {
+                if cfg.lock.enabled {
                     allowed.insert("lock".to_string());
                 }
                 Ok(Some(EffectiveAccess {

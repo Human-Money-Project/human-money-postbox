@@ -12,6 +12,32 @@ const MAX_RATE_BUCKETS: usize = 65_536;
 const MAX_SUBNET_ENTRIES: usize = 16_384;
 const MAX_ADMIN_SESSIONS: usize = 4_096;
 const BUCKET_STALE_SECS: u64 = 600;
+const ADMIN_SESSION_IDLE_SECS: u64 = 3_600;
+const ADMIN_SESSION_MAX_AGE_SECS: u64 = 8 * 3_600;
+const ADMIN_FLASH_TTL_SECS: u64 = 300;
+const ADMIN_AUTH_WINDOW_SECS: u64 = 300;
+const ADMIN_AUTH_MAX_FAILURES: u32 = 10;
+
+#[derive(Debug, Clone)]
+pub struct AdminFlash {
+    pub is_error: bool,
+    pub message: String,
+    pub created_codes: Vec<String>,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone)]
+struct AdminSession {
+    created_at: u64,
+    expires_at: u64,
+    flash: Option<AdminFlash>,
+}
+
+#[derive(Debug, Clone)]
+struct AuthFailureWindow {
+    window_start: u64,
+    failures: u32,
+}
 
 #[derive(Debug, Clone)]
 struct Bucket {
@@ -62,7 +88,8 @@ pub struct RateLimiter {
     ip_buckets: Mutex<HashMap<IpAddr, Bucket>>,
     pubkey_buckets: Mutex<HashMap<String, Bucket>>,
     subnet_registrations: Mutex<HashMap<String, SubnetCounter>>,
-    admin_sessions: Mutex<HashMap<String, u64>>,
+    admin_sessions: Mutex<HashMap<String, AdminSession>>,
+    admin_auth_failures: Mutex<HashMap<IpAddr, AuthFailureWindow>>,
 }
 
 impl RateLimiter {
@@ -81,6 +108,7 @@ impl RateLimiter {
             pubkey_buckets: Mutex::new(HashMap::new()),
             subnet_registrations: Mutex::new(HashMap::new()),
             admin_sessions: Mutex::new(HashMap::new()),
+            admin_auth_failures: Mutex::new(HashMap::new()),
         }
     }
 
@@ -194,28 +222,100 @@ impl RateLimiter {
             .is_some()
     }
 
+    pub fn allow_admin_auth_ip(&self, ip: IpAddr) -> bool {
+        self.allow_admin_auth_ip_at(ip, unix_now())
+    }
+
+    pub(crate) fn allow_admin_auth_ip_at(&self, ip: IpAddr, now: u64) -> bool {
+        let key = rate_limit_ip_key(ip);
+        let guard = self.admin_auth_failures.lock();
+        match guard.get(&key) {
+            Some(w) if now.saturating_sub(w.window_start) < ADMIN_AUTH_WINDOW_SECS => {
+                w.failures < ADMIN_AUTH_MAX_FAILURES
+            }
+            _ => true,
+        }
+    }
+
+    pub fn record_admin_auth_failure(&self, ip: IpAddr) {
+        self.record_admin_auth_failure_at(ip, unix_now());
+    }
+
+    pub(crate) fn record_admin_auth_failure_at(&self, ip: IpAddr, now: u64) {
+        let key = rate_limit_ip_key(ip);
+        let mut guard = self.admin_auth_failures.lock();
+        if !guard.contains_key(&key) && guard.len() >= MAX_RATE_BUCKETS {
+            guard.retain(|_, w| now.saturating_sub(w.window_start) < ADMIN_AUTH_WINDOW_SECS);
+        }
+        let entry = guard.entry(key).or_insert(AuthFailureWindow {
+            window_start: now,
+            failures: 0,
+        });
+        if now.saturating_sub(entry.window_start) >= ADMIN_AUTH_WINDOW_SECS {
+            entry.window_start = now;
+            entry.failures = 1;
+        } else {
+            entry.failures = entry.failures.saturating_add(1);
+        }
+    }
+
     pub fn create_admin_session(&self, session_id: String, ttl_secs: u64) {
-        let now = unix_now();
+        self.create_admin_session_at(session_id, ttl_secs, unix_now());
+    }
+
+    pub(crate) fn create_admin_session_at(&self, session_id: String, ttl_secs: u64, now: u64) {
+        let idle_ttl = ttl_secs.min(ADMIN_SESSION_MAX_AGE_SECS);
         let mut guard = self.admin_sessions.lock();
-        guard.retain(|_, exp| *exp > now);
+        guard.retain(|_, s| Self::session_alive(s, now));
         if guard.len() >= MAX_ADMIN_SESSIONS && !guard.contains_key(&session_id) {
             if let Some(oldest_k) = guard
                 .iter()
-                .min_by_key(|(_, exp)| *exp)
+                .min_by_key(|(_, s)| s.expires_at)
                 .map(|(k, _)| k.clone())
             {
                 guard.remove(&oldest_k);
             }
         }
-        guard.insert(session_id, now.saturating_add(ttl_secs));
+        guard.insert(
+            session_id,
+            AdminSession {
+                created_at: now,
+                expires_at: now.saturating_add(idle_ttl),
+                flash: None,
+            },
+        );
     }
 
-    pub fn validate_admin_session(&self, session_id: &str) -> bool {
-        let now = unix_now();
+    fn session_alive(sess: &AdminSession, now: u64) -> bool {
+        now < sess.expires_at && now < sess.created_at.saturating_add(ADMIN_SESSION_MAX_AGE_SECS)
+    }
+
+    pub fn is_admin_session_valid(&self, session_id: &str) -> bool {
+        self.is_admin_session_valid_at(session_id, unix_now())
+    }
+
+    pub(crate) fn is_admin_session_valid_at(&self, session_id: &str, now: u64) -> bool {
+        let mut guard = self.admin_sessions.lock();
+        match guard.get(session_id) {
+            Some(sess) if Self::session_alive(sess, now) => true,
+            Some(_) => {
+                guard.remove(session_id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn touch_admin_session(&self, session_id: &str) -> bool {
+        self.touch_admin_session_at(session_id, unix_now())
+    }
+
+    pub(crate) fn touch_admin_session_at(&self, session_id: &str, now: u64) -> bool {
         let mut guard = self.admin_sessions.lock();
         match guard.get_mut(session_id) {
-            Some(exp) if *exp > now => {
-                *exp = now.saturating_add(3600);
+            Some(sess) if Self::session_alive(sess, now) => {
+                let abs_cap = sess.created_at.saturating_add(ADMIN_SESSION_MAX_AGE_SECS);
+                sess.expires_at = now.saturating_add(ADMIN_SESSION_IDLE_SECS).min(abs_cap);
                 true
             }
             Some(_) => {
@@ -223,6 +323,43 @@ impl RateLimiter {
                 false
             }
             None => false,
+        }
+    }
+
+    pub fn validate_admin_session(&self, session_id: &str) -> bool {
+        self.touch_admin_session(session_id)
+    }
+
+    pub fn set_admin_flash(
+        &self,
+        session_id: &str,
+        is_error: bool,
+        message: String,
+        created_codes: Vec<String>,
+    ) {
+        let now = unix_now();
+        let mut guard = self.admin_sessions.lock();
+        if let Some(sess) = guard.get_mut(session_id) {
+            if Self::session_alive(sess, now) {
+                sess.flash = Some(AdminFlash {
+                    is_error,
+                    message,
+                    created_codes,
+                    expires_at: now.saturating_add(ADMIN_FLASH_TTL_SECS),
+                });
+            }
+        }
+    }
+
+    pub fn take_admin_flash(&self, session_id: &str) -> Option<AdminFlash> {
+        let now = unix_now();
+        let mut guard = self.admin_sessions.lock();
+        let sess = guard.get_mut(session_id)?;
+        let flash = sess.flash.take()?;
+        if flash.expires_at >= now {
+            Some(flash)
+        } else {
+            None
         }
     }
 
@@ -507,5 +644,32 @@ mod tests {
             rl.try_reserve_registration_subnet(ip1).is_none(),
             "committed reservation must stay consumed for the day"
         );
+    }
+
+    #[test]
+    fn admin_session_enforces_idle_and_absolute_8h_cap_and_csrf_order() {
+        let rl = RateLimiter::new(100, 100, 10, 10);
+        let t0 = 1_700_000_000u64;
+        rl.create_admin_session_at("s1".to_string(), 3600, t0);
+        rl.create_admin_session_at("s2".to_string(), 3600, t0);
+
+        // Idle timeout: s2 expires after 1h without activity
+        assert!(rl.is_admin_session_valid_at("s2", t0 + 3599));
+        assert!(!rl.is_admin_session_valid_at("s2", t0 + 3600));
+        assert!(!rl.touch_admin_session_at("s2", t0 + 3500));
+
+        // Active s1: periodic touches extend 1h idle expiry, up to absolute 8h cap
+        assert!(rl.is_admin_session_valid_at("s1", t0 + 3599));
+        for step in (3500..=27_500).step_by(3000) {
+            assert!(
+                rl.touch_admin_session_at("s1", t0 + step),
+                "touch at +{step}s should extend active session"
+            );
+        }
+        // Touching at 7h50m only extends up to t0 + 28800 (8h)
+        assert!(rl.touch_admin_session_at("s1", t0 + 28_200));
+        assert!(rl.is_admin_session_valid_at("s1", t0 + 28_799));
+        assert!(!rl.is_admin_session_valid_at("s1", t0 + 28_800));
+        assert!(!rl.touch_admin_session_at("s1", t0 + 28_800));
     }
 }

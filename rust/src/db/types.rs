@@ -77,6 +77,8 @@ pub struct RegisteredUserRecord {
     pub email_hmac: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted_contact_email: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_admin_label: Option<String>,
     pub status: AccountStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_until: Option<u64>,
@@ -196,13 +198,74 @@ pub struct AdminUserSummary {
     pub grace_until: Option<u64>,
     pub created_at: u64,
     pub updated_at: u64,
+    pub last_activity_at: u64,
     pub registration_gate: String,
     pub has_email_hmac: bool,
     pub contact_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_admin_label: Option<String>,
     pub is_admin_member: bool,
     pub used_bytes: u64,
     pub slot_count: usize,
     pub media_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminMemberSummary {
+    pub pubkey: String,
+    pub channels: Vec<String>,
+    pub used_bytes: u64,
+    pub slot_count: usize,
+    pub media_count: usize,
+    pub is_registered: bool,
+    pub is_suspended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    pub id: u64,
+    pub timestamp: u64,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpiryUpdate {
+    Keep,
+    SetPermanent,
+    ExtendOrSetDays(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LabelUpdate {
+    Keep,
+    Clear,
+    Set(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteAccountOutcome {
+    pub deleted_slots: usize,
+    pub deleted_media: usize,
+    pub deleted_account: bool,
+    pub deleted_admin_members: usize,
+    pub retained_suspension: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MaintenanceReport {
+    pub pruned_nonces: usize,
+    pub pruned_jtis: usize,
+    pub finalized_downgrades: usize,
+    pub normalized_free_expiries: usize,
+    pub pruned_slots: usize,
+    pub pruned_media: usize,
+    pub pruned_inactive_free: usize,
+    pub pruned_redeem_codes: usize,
+    pub purged_lock_buckets: usize,
+    pub purged_lock_entries: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

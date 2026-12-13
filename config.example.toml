@@ -29,6 +29,7 @@ default_public_profile = "free"
 # Allowed gates: "email", "code", "pow", "open"
 registration_gates = ["email", "code"]
 enable_builtin_ui = true
+enable_admin_ui = true
 service_name = "HuMoCo Community Sync"
 operator_contact = "ops@example.org"
 register_path = "/register"

@@ -267,6 +267,13 @@ impl SyncDb {
         };
         let meta: SlotMetaRecord = serde_json::from_slice(meta_guard.value())?;
 
+        if let Some(reg_guard) = reg_table.get(meta.owner_pubkey.as_str())? {
+            let reg: RegisteredUserRecord = serde_json::from_slice(reg_guard.value())?;
+            if reg.status == AccountStatus::Suspended {
+                return Ok(None);
+            }
+        }
+
         // Respect TTL expiration (including Suspended or inactive accounts via profile fallback)
         let ttl_days = Self::effective_channel_ttl_days_in_txn(
             &admin_table,

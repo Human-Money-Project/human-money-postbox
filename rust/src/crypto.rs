@@ -660,6 +660,17 @@ pub struct TokenVerifierCache {
 }
 
 impl TokenVerifierCache {
+    pub async fn verify_token_async(
+        self: &std::sync::Arc<Self>,
+        configured_hash: String,
+        candidate: String,
+    ) -> bool {
+        let verifier = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || verifier.verify_token(&configured_hash, &candidate))
+            .await
+            .unwrap_or(false)
+    }
+
     pub fn verify_token(&self, configured_hash: &str, candidate: &str) -> bool {
         let cfg = configured_hash.trim();
         if cfg.is_empty() || candidate.is_empty() {

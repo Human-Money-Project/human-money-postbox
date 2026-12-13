@@ -961,14 +961,14 @@ async fn handle_delete_account(state: &AppState, headers: &HeaderMap, body: Body
         Err(e) => return db_err_to_response(e),
     }
 
-    match state.db.delete_account_and_data(&pubkey) {
-        Ok((deleted_slots, deleted_media, _deleted_account)) => (
+    match state.db.delete_account_as_self(&pubkey, now) {
+        Ok(outcome) => (
             StatusCode::OK,
             Json(serde_json::json!({
                 "status": "ok",
                 "deleted_account": pubkey,
-                "deleted_slots": deleted_slots,
-                "deleted_media": deleted_media,
+                "deleted_slots": outcome.deleted_slots,
+                "deleted_media": outcome.deleted_media,
             })),
         )
             .into_response(),

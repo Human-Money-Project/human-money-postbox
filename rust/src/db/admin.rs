@@ -9,61 +9,152 @@ use crate::config::Config;
 use crate::crypto::sha256_hex;
 
 impl SyncDb {
-    /// Deletes a registered account (and removes all slots + media blobs owned by pubkey).
-    pub fn delete_account_and_data(&self, pubkey: &str) -> Result<(usize, usize, bool), DbError> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn delete_account_in_txn(
+        admin_table: &mut redb::Table<&'static str, &'static [u8]>,
+        reg_table: &mut redb::Table<&'static str, &'static [u8]>,
+        email_idx: &mut redb::Table<&'static str, &'static str>,
+        slot_meta: &mut redb::Table<&'static str, &'static [u8]>,
+        slot_data: &mut redb::Table<&'static str, &'static [u8]>,
+        media_meta: &mut redb::Table<&'static str, &'static [u8]>,
+        media_data: &mut redb::Table<&'static str, &'static [u8]>,
+        pubkey: &str,
+        now_secs: u64,
+        is_admin_delete: bool,
+    ) -> Result<DeleteAccountOutcome, DbError> {
+        let reg_rec: Option<RegisteredUserRecord> = match reg_table.get(pubkey)? {
+            Some(g) => Some(serde_json::from_slice(g.value())?),
+            None => None,
+        };
+
+        let mut deleted_account = false;
+        let mut retained_suspension = false;
+        if let Some(mut rec) = reg_rec {
+            if !is_admin_delete && rec.status == AccountStatus::Suspended {
+                // Honor GDPR PII/data erasure while keeping an empty Suspended marker + email index
+                // to block immediate re-registration under the same pubkey or email.
+                rec.encrypted_contact_email = None;
+                rec.encrypted_admin_label = None;
+                rec.updated_at = now_secs;
+                reg_table.insert(pubkey, serde_json::to_vec(&rec)?.as_slice())?;
+                retained_suspension = true;
+            } else {
+                if let Some(ref hmac) = rec.email_hmac {
+                    let owns_index = email_idx
+                        .get(hmac.as_str())?
+                        .is_some_and(|g| g.value() == pubkey);
+                    if owns_index {
+                        let _ = email_idx.remove(hmac.as_str())?;
+                    }
+                }
+                reg_table.remove(pubkey)?;
+                deleted_account = true;
+            }
+        }
+
+        let mut deleted_admin_members = 0usize;
+        if is_admin_delete {
+            let mut admin_keys = Vec::new();
+            for entry in admin_table.iter()? {
+                let (k, _) = entry?;
+                let ks = k.value();
+                if ks == ADMIN_MEDIA_CONFIGURED_KEY {
+                    continue;
+                }
+                if let Some((_, pk)) = ks.split_once(':') {
+                    if pk == pubkey {
+                        admin_keys.push(ks.to_string());
+                    }
+                }
+            }
+            deleted_admin_members = admin_keys.len();
+            for ak in admin_keys {
+                admin_table.remove(ak.as_str())?;
+            }
+        }
+
+        let mut slot_keys = Vec::new();
+        for entry in slot_meta.iter()? {
+            let (k, v) = entry?;
+            let meta: SlotMetaRecord = serde_json::from_slice(v.value())?;
+            if meta.owner_pubkey == pubkey {
+                slot_keys.push(k.value().to_string());
+            }
+        }
+        let deleted_slots = slot_keys.len();
+        for k in slot_keys {
+            slot_meta.remove(k.as_str())?;
+            slot_data.remove(k.as_str())?;
+        }
+
+        let mut media_ids = Vec::new();
+        for entry in media_meta.iter()? {
+            let (k, v) = entry?;
+            let meta: MediaMetaRecord = serde_json::from_slice(v.value())?;
+            if meta.owner_pubkey == pubkey {
+                media_ids.push(k.value().to_string());
+            }
+        }
+        let deleted_media = media_ids.len();
+        for mid in media_ids {
+            media_meta.remove(mid.as_str())?;
+            media_data.remove(mid.as_str())?;
+        }
+
+        Ok(DeleteAccountOutcome {
+            deleted_slots,
+            deleted_media,
+            deleted_account,
+            deleted_admin_members,
+            retained_suspension,
+        })
+    }
+
+    fn delete_account_with_mode(
+        &self,
+        pubkey: &str,
+        now_secs: u64,
+        is_admin_delete: bool,
+    ) -> Result<DeleteAccountOutcome, DbError> {
         let write_txn = self.db.begin_write()?;
-        let (deleted_slots, deleted_media, deleted_account) = {
+        let outcome = {
+            let mut admin_table = write_txn.open_table(ADMIN_MEMBERS)?;
             let mut reg_table = write_txn.open_table(REGISTERED_USERS)?;
             let mut email_idx = write_txn.open_table(EMAIL_INDEX)?;
             let mut slot_meta = write_txn.open_table(SLOT_META)?;
             let mut slot_data = write_txn.open_table(SLOT_DATA)?;
             let mut media_meta = write_txn.open_table(MEDIA_META)?;
             let mut media_data = write_txn.open_table(MEDIA_DATA)?;
-
-            let reg_rec: Option<RegisteredUserRecord> = match reg_table.get(pubkey)? {
-                Some(g) => Some(serde_json::from_slice(g.value())?),
-                None => None,
-            };
-            let deleted_account = reg_rec.is_some();
-            if let Some(rec) = reg_rec {
-                if let Some(ref hmac) = rec.email_hmac {
-                    let _ = email_idx.remove(hmac.as_str())?;
-                }
-                reg_table.remove(pubkey)?;
-            }
-
-            let mut slot_keys = Vec::new();
-            for entry in slot_meta.iter()? {
-                let (k, v) = entry?;
-                let meta: SlotMetaRecord = serde_json::from_slice(v.value())?;
-                if meta.owner_pubkey == pubkey {
-                    slot_keys.push(k.value().to_string());
-                }
-            }
-            let ds = slot_keys.len();
-            for k in slot_keys {
-                slot_meta.remove(k.as_str())?;
-                slot_data.remove(k.as_str())?;
-            }
-
-            let mut media_ids = Vec::new();
-            for entry in media_meta.iter()? {
-                let (k, v) = entry?;
-                let meta: MediaMetaRecord = serde_json::from_slice(v.value())?;
-                if meta.owner_pubkey == pubkey {
-                    media_ids.push(k.value().to_string());
-                }
-            }
-            let dm = media_ids.len();
-            for mid in media_ids {
-                media_meta.remove(mid.as_str())?;
-                media_data.remove(mid.as_str())?;
-            }
-
-            (ds, dm, deleted_account)
+            Self::delete_account_in_txn(
+                &mut admin_table,
+                &mut reg_table,
+                &mut email_idx,
+                &mut slot_meta,
+                &mut slot_data,
+                &mut media_meta,
+                &mut media_data,
+                pubkey,
+                now_secs,
+                is_admin_delete,
+            )?
         };
         write_txn.commit()?;
-        Ok((deleted_slots, deleted_media, deleted_account))
+        Ok(outcome)
+    }
+
+    /// Self-service deletion: wipes all blobs and PII, but retains an empty Suspended marker
+    /// if the account was suspended so self-deletion cannot bypass an operator ban.
+    pub fn delete_account_as_self(
+        &self,
+        pubkey: &str,
+        now_secs: u64,
+    ) -> Result<DeleteAccountOutcome, DbError> {
+        self.delete_account_with_mode(pubkey, now_secs, false)
+    }
+
+    /// Admin deletion: removes all blobs, registered account, email index, and ADMIN_MEMBERS entries.
+    pub fn delete_account_as_admin(&self, pubkey: &str) -> Result<DeleteAccountOutcome, DbError> {
+        self.delete_account_with_mode(pubkey, 0, true)
     }
 
     /// Replaces `ADMIN_MEMBERS` for `channel` ONLY.
@@ -253,10 +344,17 @@ impl SyncDb {
                         )?;
                         owner_access_cache.insert(meta.owner_pubkey.clone(), resolved);
                     }
-                    let ttl_days = owner_access_cache
+                    let Some(resolved) = owner_access_cache
                         .get(&meta.owner_pubkey)
                         .and_then(|opt| opt.as_ref())
-                        .and_then(|a| a.profile.channels.get(&meta.channel).map(|q| q.ttl_days))
+                    else {
+                        continue;
+                    };
+                    let ttl_days = resolved
+                        .profile
+                        .channels
+                        .get(&meta.channel)
+                        .map(|q| q.ttl_days)
                         .unwrap_or(0);
                     if is_ttl_expired(meta.mtime, ttl_days, now_secs) {
                         continue;
@@ -371,5 +469,80 @@ impl SyncDb {
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             runtime: "rust".to_string(),
         })
+    }
+
+    pub fn list_admin_members_summary(&self) -> Result<Vec<AdminMemberSummary>, DbError> {
+        let read_txn = self.db.begin_read()?;
+        let admin_table = read_txn.open_table(ADMIN_MEMBERS)?;
+        let reg_table = read_txn.open_table(REGISTERED_USERS)?;
+        let slot_meta = read_txn.open_table(SLOT_META)?;
+        let media_meta = read_txn.open_table(MEDIA_META)?;
+
+        let mut member_channels: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for entry in admin_table.iter()? {
+            let (k, _) = entry?;
+            let ks = k.value();
+            if ks == ADMIN_MEDIA_CONFIGURED_KEY {
+                continue;
+            }
+            if let Some((ch, pk)) = ks.split_once(':') {
+                member_channels
+                    .entry(pk.to_string())
+                    .or_default()
+                    .insert(ch.to_string());
+            }
+        }
+        if member_channels.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut usage: BTreeMap<String, (u64, usize, usize)> = BTreeMap::new();
+        for entry in slot_meta.iter()? {
+            let (_, v) = entry?;
+            let m: SlotMetaRecord = serde_json::from_slice(v.value())?;
+            if member_channels.contains_key(&m.owner_pubkey) {
+                let u = usage.entry(m.owner_pubkey).or_default();
+                u.0 = u.0.saturating_add(m.size as u64);
+                u.1 += 1;
+            }
+        }
+        for entry in media_meta.iter()? {
+            let (_, v) = entry?;
+            let m: MediaMetaRecord = serde_json::from_slice(v.value())?;
+            if member_channels.contains_key(&m.owner_pubkey) {
+                let u = usage.entry(m.owner_pubkey).or_default();
+                u.0 = u.0.saturating_add(m.size as u64);
+                u.2 += 1;
+            }
+        }
+
+        let mut out = Vec::with_capacity(member_channels.len());
+        for (pk, channels) in member_channels {
+            let reg_rec: Option<RegisteredUserRecord> = match reg_table.get(pk.as_str())? {
+                Some(g) => Some(serde_json::from_slice(g.value())?),
+                None => None,
+            };
+            let is_registered = reg_rec.is_some();
+            let is_suspended = reg_rec
+                .as_ref()
+                .is_some_and(|r| r.status == AccountStatus::Suspended);
+            let (used_bytes, slot_count, media_count) =
+                usage.get(&pk).copied().unwrap_or((0, 0, 0));
+            out.push(AdminMemberSummary {
+                pubkey: pk,
+                channels: channels.into_iter().collect(),
+                used_bytes,
+                slot_count,
+                media_count,
+                is_registered,
+                is_suspended,
+            });
+        }
+        out.sort_by(|a, b| {
+            b.used_bytes
+                .cmp(&a.used_bytes)
+                .then_with(|| a.pubkey.cmp(&b.pubkey))
+        });
+        Ok(out)
     }
 }

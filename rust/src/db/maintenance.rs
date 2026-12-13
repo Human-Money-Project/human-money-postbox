@@ -5,11 +5,19 @@ use redb::ReadableTable;
 use super::*;
 use crate::config::Config;
 
+const REDEEM_CODE_PRUNE_AGE_SECS: u64 = 30 * 86_400;
+
 impl SyncDb {
     /// Background maintenance: prunes expired nonces, expired JTIs, expired TTL slots/media,
-    /// completes overdue paid -> free downgrades past `downgrade_grace_days`, and purges
-    /// inactive active free-pool accounts together with their remaining slots and media blobs.
-    pub fn run_maintenance(&self, cfg: &Config, now_secs: u64) -> Result<(), DbError> {
+    /// completes overdue paid -> free downgrades past `downgrade_grace_days`, normalizes any
+    /// legacy `valid_until` on the default public profile, prunes old expired/exhausted redeem
+    /// codes, and purges inactive active free-pool accounts together with their remaining assets.
+    pub fn run_maintenance(
+        &self,
+        cfg: &Config,
+        now_secs: u64,
+    ) -> Result<MaintenanceReport, DbError> {
+        let mut report = MaintenanceReport::default();
         let write_txn = self.db.begin_write()?;
         {
             let server_meta = write_txn.open_table(SERVER_META)?;
@@ -24,6 +32,7 @@ impl SyncDb {
             let mut slot_data = write_txn.open_table(SLOT_DATA)?;
             let mut media_meta = write_txn.open_table(MEDIA_META)?;
             let mut media_data = write_txn.open_table(MEDIA_DATA)?;
+            let mut redeem_codes = write_txn.open_table(REDEEM_CODES)?;
 
             // 1. Expired nonces
             let mut expired_nonces = Vec::new();
@@ -33,6 +42,7 @@ impl SyncDb {
                     expired_nonces.push(k.value().to_string());
                 }
             }
+            report.pruned_nonces = expired_nonces.len();
             for k in expired_nonces {
                 nonces.remove(k.as_str())?;
             }
@@ -45,11 +55,12 @@ impl SyncDb {
                     expired_jtis.push(k.value().to_string());
                 }
             }
+            report.pruned_jtis = expired_jtis.len();
             for k in expired_jtis {
                 jtis.remove(k.as_str())?;
             }
 
-            // 3. Finalize overdue downgrades after grace period
+            // 3. Finalize overdue downgrades after grace period + normalize default-profile expiry
             let default_prof = &cfg.mode.default_public_profile;
             let default_stores_email = cfg
                 .profiles
@@ -67,13 +78,22 @@ impl SyncDb {
                 let (k, v) = entry?;
                 let mut rec: RegisteredUserRecord = serde_json::from_slice(v.value())?;
                 if let Some(exp) = rec.valid_until {
-                    if rec.profile != *default_prof && now_secs > exp.saturating_add(grace_secs) {
+                    if rec.profile == *default_prof {
+                        rec.valid_until = None;
+                        rec.updated_at = now_secs;
+                        if !default_stores_email {
+                            rec.encrypted_contact_email = None;
+                        }
+                        report.normalized_free_expiries += 1;
+                        updates.push((k.value().to_string(), serde_json::to_vec(&rec)?));
+                    } else if now_secs > exp.saturating_add(grace_secs) {
                         rec.profile = default_prof.clone();
                         rec.valid_until = None;
                         rec.updated_at = now_secs;
                         if !default_stores_email {
                             rec.encrypted_contact_email = None;
                         }
+                        report.finalized_downgrades += 1;
                         updates.push((k.value().to_string(), serde_json::to_vec(&rec)?));
                     }
                 }
@@ -99,6 +119,7 @@ impl SyncDb {
                     exp_slots.push(k.value().to_string());
                 }
             }
+            report.pruned_slots = exp_slots.len();
             for k in exp_slots {
                 slot_meta.remove(k.as_str())?;
                 slot_data.remove(k.as_str())?;
@@ -120,6 +141,7 @@ impl SyncDb {
                     exp_media.push(k.value().to_string());
                 }
             }
+            report.pruned_media = exp_media.len();
             for k in exp_media {
                 media_meta.remove(k.as_str())?;
                 media_data.remove(k.as_str())?;
@@ -185,6 +207,7 @@ impl SyncDb {
                         to_remove.push((rec.pubkey, rec.email_hmac));
                     }
                 }
+                report.pruned_inactive_free = to_remove.len();
                 for (pk, email_hmac) in to_remove {
                     reg_table.remove(pk.as_str())?;
                     if let Some(hmac) = email_hmac {
@@ -207,10 +230,51 @@ impl SyncDb {
                     }
                 }
             }
+
+            // 6. Prune expired/exhausted redeem codes older than 30 days
+            let mut dead_codes = Vec::new();
+            for entry in redeem_codes.iter()? {
+                let (k, v) = entry?;
+                let rec: RedeemCodeRecord = serde_json::from_slice(v.value())?;
+                let expired_old = rec
+                    .expires_at
+                    .is_some_and(|exp| now_secs >= exp.saturating_add(REDEEM_CODE_PRUNE_AGE_SECS));
+                let exhausted_old = rec.used_count >= rec.max_uses
+                    && now_secs >= rec.created_at.saturating_add(REDEEM_CODE_PRUNE_AGE_SECS);
+                if expired_old || exhausted_old {
+                    dead_codes.push(k.value().to_string());
+                }
+            }
+            report.pruned_redeem_codes = dead_codes.len();
+            for code in dead_codes {
+                redeem_codes.remove(code.as_str())?;
+            }
         }
         write_txn.commit()?;
-        let _ = self.run_lock_gc(now_secs)?;
-        Ok(())
+        let (purged_buckets, purged_entries) = self.run_lock_gc(now_secs)?;
+        report.purged_lock_buckets = purged_buckets;
+        report.purged_lock_entries = purged_entries;
+        if report.finalized_downgrades > 0
+            || report.normalized_free_expiries > 0
+            || report.pruned_slots > 0
+            || report.pruned_media > 0
+            || report.pruned_inactive_free > 0
+            || report.pruned_redeem_codes > 0
+            || report.purged_lock_buckets > 0
+        {
+            let detail = format!(
+                "downgrades={}, free_norm={}, slots={}, media={}, inactive_free={}, codes={}, lock_buckets={}",
+                report.finalized_downgrades,
+                report.normalized_free_expiries,
+                report.pruned_slots,
+                report.pruned_media,
+                report.pruned_inactive_free,
+                report.pruned_redeem_codes,
+                report.purged_lock_buckets
+            );
+            let _ = self.append_audit_log("maintenance", "cleanup", "system", &detail, now_secs);
+        }
+        Ok(report)
     }
 }
 

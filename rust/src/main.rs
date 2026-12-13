@@ -261,11 +261,14 @@ async fn run_serve(config_opt: Option<PathBuf>, bind_override: Option<String>) -
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         loop {
             interval.tick().await;
-            if let Err(e) = maint_state
-                .db
-                .run_maintenance(&maint_state.config, unix_now())
-            {
-                error!(error = %e, "Background maintenance pass failed");
+            let st = maint_state.clone();
+            let res =
+                tokio::task::spawn_blocking(move || st.db.run_maintenance(&st.config, unix_now()))
+                    .await;
+            match res {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => error!(error = %e, "Background maintenance pass failed"),
+                Err(e) => error!(error = %e, "Background maintenance task panicked"),
             }
         }
     });
@@ -327,8 +330,9 @@ async fn shutdown_signal() {
 
 fn run_hash_token(token_opt: Option<String>, use_sha256: bool) -> i32 {
     let generated = token_opt.is_none();
-    let raw = token_opt.unwrap_or_else(|| random_hex(32));
-    if raw.trim().is_empty() {
+    let raw_owned = token_opt.unwrap_or_else(|| random_hex(32));
+    let raw = raw_owned.trim();
+    if raw.is_empty() {
         eprintln!("Token cannot be empty");
         return 1;
     }
@@ -339,7 +343,7 @@ fn run_hash_token(token_opt: Option<String>, use_sha256: bool) -> i32 {
         println!("sha256:{}", sha256_hex(raw.as_bytes()));
         0
     } else {
-        match hash_admin_token(&raw) {
+        match hash_admin_token(raw) {
             Ok(h) => {
                 println!("{}", h);
                 0

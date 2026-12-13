@@ -659,22 +659,24 @@ impl SyncDb {
 
                     let is_server_admin = !cfg.server.admin_pubkey.is_empty()
                         && pubkey_hex == cfg.server.admin_pubkey;
+                    let reg_rec: Option<RegisteredUserRecord> = match reg_table.get(pubkey_hex)? {
+                        Some(g) => Some(serde_json::from_slice(g.value())?),
+                        None => None,
+                    };
+                    if reg_rec
+                        .as_ref()
+                        .is_some_and(|rec| rec.status == AccountStatus::Suspended)
+                    {
+                        return Err(DbError::http(403, "Account is suspended"));
+                    }
                     let is_lock_admin_member = cfg.mode.enable_admin_app
                         && admin_table
                             .get(format!("lock:{}", pubkey_hex).as_str())?
                             .is_some();
-                    let is_active_unrestricted_registered = if cfg.mode.enable_public_registration {
-                        match reg_table.get(pubkey_hex)? {
-                            Some(g) => {
-                                let rec: RegisteredUserRecord = serde_json::from_slice(g.value())?;
-                                rec.status == AccountStatus::Active
-                                    && rec.valid_until.is_none_or(|v| now_secs <= v)
-                            }
-                            None => false,
-                        }
-                    } else {
-                        false
-                    };
+                    let is_active_unrestricted_registered = cfg.mode.enable_public_registration
+                        && reg_rec
+                            .as_ref()
+                            .is_some_and(|rec| rec.status == AccountStatus::Active);
 
                     if !is_server_admin
                         && !is_lock_admin_member

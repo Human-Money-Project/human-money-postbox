@@ -171,6 +171,7 @@ pub struct ModeConfig {
     pub default_public_profile: String,
     pub registration_gates: Vec<String>,
     pub enable_builtin_ui: bool,
+    pub enable_admin_ui: bool,
     pub service_name: String,
     pub operator_contact: String,
     pub register_path: String,
@@ -187,6 +188,7 @@ impl Default for ModeConfig {
             default_public_profile: "free".to_string(),
             registration_gates: vec!["email".to_string(), "code".to_string()],
             enable_builtin_ui: true,
+            enable_admin_ui: true,
             service_name: "HuMoCo Sync Service".to_string(),
             operator_contact: String::new(),
             register_path: "/register".to_string(),
@@ -890,6 +892,20 @@ impl Config {
 
     pub fn read_url(&self) -> String {
         format!("{}/{}", self.server.public_base_url, self.server.data_dir)
+    }
+
+    pub fn base_path_prefix(&self) -> String {
+        let Ok(parsed) = url::Url::parse(&self.server.public_base_url) else {
+            return String::new();
+        };
+        let p = parsed.path().trim_end_matches('/');
+        if p.is_empty() || p == "/" {
+            String::new()
+        } else if p.starts_with('/') {
+            p.to_string()
+        } else {
+            format!("/{}", p)
+        }
     }
 
     pub fn register_url(&self) -> Option<String> {

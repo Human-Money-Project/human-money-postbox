@@ -1,0 +1,176 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag (e.g. v0.4.1)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-binaries:
+    name: Build Static Linux Binaries (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            arch: x86_64
+            linker: x86_64-linux-musl-gcc
+            pkg: musl-tools
+          - target: aarch64-unknown-linux-musl
+            arch: aarch64
+            linker: aarch64-linux-musl-gcc
+            pkg: gcc-aarch64-linux-musl
+    steps:
+      - name: Checkout humoco-sync
+        uses: actions/checkout@v4
+        with:
+          path: humoco-sync
+
+      - name: Checkout sibling humoco-proto
+        uses: actions/checkout@v4
+        with:
+          repository: minutogit/humoco-proto
+          path: humoco-proto
+          # Set HUMOCO_PROTO_TOKEN secret (read-only PAT) if minutogit/humoco-proto is private
+          token: ${{ secrets.HUMOCO_PROTO_TOKEN || github.token }}
+
+      - name: Install musl cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ${{ matrix.pkg }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            humoco-sync/rust/target
+          key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('humoco-sync/rust/Cargo.lock') }}
+
+      - name: Build static humoco-sync-server
+        working-directory: humoco-sync/rust
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.linker }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.linker }}
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          mkdir -p ../../artifacts
+          cp target/${{ matrix.target }}/release/humoco-sync-server ../../artifacts/humoco-sync-server-linux-${{ matrix.arch }}
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.arch }}
+          path: artifacts/humoco-sync-server-linux-${{ matrix.arch }}
+
+  package-and-release:
+    name: Package Assets & Publish Release
+    needs: [build-binaries]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout humoco-sync
+        uses: actions/checkout@v4
+        with:
+          path: humoco-sync
+
+      - name: Download built binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded
+          pattern: binary-*
+          merge-multiple: true
+
+      - name: Build PHP release archive and SHA256SUMS
+        run: |
+          mkdir -p release-assets
+          cp downloaded/humoco-sync-server-linux-* release-assets/
+          chmod 0755 release-assets/humoco-sync-server-linux-*
+          bash humoco-sync/scripts/build-php-release.sh release-assets/humoco-sync-php.zip
+          (
+            cd release-assets
+            sha256sum humoco-sync-server-linux-* humoco-sync-php.zip > SHA256SUMS
+          )
+
+      - name: Upload combined release assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets/
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+
+  docker-image:
+    name: Build & Push Multi-Arch Docker Image
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout humoco-sync
+        uses: actions/checkout@v4
+        with:
+          path: humoco-sync
+
+      - name: Checkout sibling humoco-proto
+        uses: actions/checkout@v4
+        with:
+          repository: minutogit/humoco-proto
+          path: humoco-proto
+          token: ${{ secrets.HUMOCO_PROTO_TOKEN || github.token }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute Docker tags
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            echo "tags=ghcr.io/minutogit/humoco-sync:latest,ghcr.io/minutogit/humoco-sync:${TAG}" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${{ github.event.inputs.tag }}" ]]; then
+            echo "tags=ghcr.io/minutogit/humoco-sync:${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tags=ghcr.io/minutogit/humoco-sync:edge" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: humoco-sync
+          file: humoco-sync/Dockerfile
+          build-contexts: |
+            humoco-proto=./humoco-proto
+          platforms: linux/amd64,linux/arm64
+          push: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

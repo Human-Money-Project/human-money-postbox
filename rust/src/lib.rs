@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admin_api;
+pub mod admin_ui;
 pub mod config;
 pub mod crypto;
 pub mod db;
@@ -23,6 +24,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .merge(sync_routes::sync_router(&state.config))
         .merge(web_routes::web_router(&state.config))
+        .merge(admin_ui::admin_ui_router(&state.config))
         .merge(admin_api::admin_api_router())
         // Caps Axum FromRequest extractors (web_routes::Form) without restricting
         // sync_routes / admin_api streaming Body::to_bytes per-endpoint limits.

@@ -193,8 +193,8 @@ async fn pow_api_rejects_whitespace_padded_challenge_and_jti_replay() {
 
     // Remove user account while retaining USED_ACTION_JTIS, then replay the exact same HTTP
     // POST /register/pow/submit request -> must fail with 409 "PoW challenge already used"
-    let (_, _, removed) = srv.state.db.delete_account_and_data(&user_pk).unwrap();
-    assert!(removed);
+    let del_outcome = srv.state.db.delete_account_as_admin(&user_pk).unwrap();
+    assert!(del_outcome.deleted_account);
     let replay_resp = srv
         .client
         .post(format!("{}/register/pow/submit", srv.base_url))
@@ -434,10 +434,13 @@ async fn maintenance_prunes_inactive_empty_free_account_but_preserves_suspended_
             .status,
         AccountStatus::Suspended
     );
-    assert!(db
-        .get_registered_user(&time_limited_free_pk)
-        .unwrap()
-        .is_some());
+    // Assigning default_public_profile ("free") normalizes valid_until = None so zombie free accounts are pruned when inactive
+    assert!(
+        db.get_registered_user(&time_limited_free_pk)
+            .unwrap()
+            .is_none(),
+        "default_public_profile normalizes valid_until=None and is pruned when inactive"
+    );
     assert!(db.get_registered_user(&unlimited_pro_pk).unwrap().is_some());
     assert!(db.get_registered_user(&hybrid_pk).unwrap().is_some());
     assert!(db.get_registered_user(&fresh_pk).unwrap().is_some());
