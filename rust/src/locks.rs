@@ -603,28 +603,41 @@ impl SyncDb {
         req: LockTicketRequest,
         now_secs: u64,
     ) -> Result<GenesisTicket, DbError> {
-        if !cfg.lock.enabled {
-            return Err(DbError::http(404, "Lock channel is disabled"));
-        }
         if decode_quarter(req.retain_until_quarter).is_err() {
             return Err(DbError::http(400, "Invalid retain_until_quarter"));
         }
         if req.bound_root_slot == Some([0u8; 32]) {
             return Err(DbError::http(400, "bound_root_slot must be non-zero"));
         }
-        if is_quarter_retention_expired(req.retain_until_quarter, now_secs) {
-            return Err(DbError::http(410, "retention_expired"));
-        }
-        if req.retain_until_quarter > cfg.lock.max_retention_quarter {
-            return Err(DbError::http(
-                422,
-                "Requested retain_until_quarter exceeds server lock.max_retention_quarter",
-            ));
-        }
 
         let write_txn = self.raw_db().begin_write()?;
         let ticket = {
             let meta = write_txn.open_table(SERVER_META)?;
+            // Enforce revocation inside the write transaction BEFORE `lock.enabled == false`
+            // and before admitting any new ticket, avoiding HTTP-to-DB TOCTOU windows.
+            if let Some(rev_guard) = meta.get("revocation")? {
+                let notice: crate::crypto::RevocationNotice =
+                    serde_json::from_slice(rev_guard.value())?;
+                if notice.effective_at <= now_secs {
+                    return Err(DbError::Revoked(Box::new(notice)));
+                }
+                if !cfg.lock.enabled {
+                    return Err(DbError::http(404, "Lock channel is disabled"));
+                }
+                return Err(DbError::ServerDraining);
+            }
+            if !cfg.lock.enabled {
+                return Err(DbError::http(404, "Lock channel is disabled"));
+            }
+            if is_quarter_retention_expired(req.retain_until_quarter, now_secs) {
+                return Err(DbError::http(410, "retention_expired"));
+            }
+            if req.retain_until_quarter > cfg.lock.max_retention_quarter {
+                return Err(DbError::http(
+                    422,
+                    "Requested retain_until_quarter exceeds server lock.max_retention_quarter",
+                ));
+            }
             let mut nonces = write_txn.open_table(NONCES)?;
             let admin_table = write_txn.open_table(ADMIN_MEMBERS)?;
             let mut reg_table = write_txn.open_table(REGISTERED_USERS)?;

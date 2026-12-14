@@ -86,7 +86,7 @@ Empty body SHA-256 hex digest: `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934c
    ```text
    HUMOCO-DROP-ADMIN-V1\nSTATUS\n\n<timestamp>\n<nonce>\n<sha256_hex('')>
    ```
-   Returns JSON with `used_bytes`, `max_bytes`, `soft_limit_bytes`, `soft_warning`, `slot_count`, `channel_counts`, `admin_pubkey`, `max_members`, `max_user_bytes`, `protocol_version`, `server_version`, and `runtime` (`"php"` or `"rust"`). Note: `server_version` and `runtime` are exposed **only** in admin-signed `GET ?status`, never on public `GET ?info`.
+   Returns JSON with `used_bytes`, `max_bytes`, `soft_limit_bytes`, `soft_warning`, `slot_count`, `channel_counts`, `admin_pubkey`, `max_members`, `max_user_bytes`, `protocol_version`, `server_version`, `runtime` (`"php"` or `"rust"`), and `max_active_lock_quarter` (`u16 | null`, highest non-expired lock quarter or `null`). Note: `server_version` and `runtime` are exposed **only** in admin-signed `GET ?status`, never on public `GET ?info`.
 3. **`PUT ?admin_config`:**
    ```text
    HUMOCO-DROP-ADMIN-V1\nPUT_ADMIN_CONFIG\n\n<timestamp>\n<nonce>\n<sha256_hex(raw_body)>
@@ -567,7 +567,9 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
 
 ### 7.1 Planned Server Move (`PUT ?revoke` & Pubkey-Based Domain Relocation)
 
-1. **Planned Domain / Host Move (`PUT ?revoke`):** When a server revocation notice is active (visible via `GET ?info` and static `<read_url>/revocation.json`), `POST ?lock_ticket` and `POST ?lock` fail closed with **`410 Gone`** carrying the signed `SyncRevocationNotice` (`"revocation": { ... }`) — **even when `lock.enabled = false` or the old private lock key was removed** so retired servers act as clean signposts. Existing static `.lock` blobs remain readable unless decommissioned.
+1. **Planned Domain / Host Move & Orderly Sunset (`PUT ?revoke`):**
+   - **Effective Revocation (`now >= effective_at`):** `HEAD`, `PUT`, `DELETE`, `POST ?lock_ticket`, `POST ?lock`, and `/register*` fail closed with **`410 Gone`** carrying the signed `SyncRevocationNotice` (`"revocation": { ... }`) — **even when `lock.enabled = false` or the old private lock key was removed** so retired servers act as clean signposts. Existing static `.lock` blobs remain readable unless decommissioned.
+   - **Orderly Sunset / Draining Mode (`effective_at > now`):** `GET ?info` and `revocation.json` expose the scheduled notice ahead of time; public registration (`/register*`) immediately returns **`410 Gone`**; `POST ?lock_ticket`, new lock buckets, and new Write-Once `depth == 0` entries in `POST ?lock` return **`422 Unprocessable Entity`** (`{"error": "server_draining"}`); while existing sync/backup (`HEAD`/`PUT`/`DELETE`), lock probes (`probe: true`), and existing-bucket `depth >= 1` locks continue operating normally until `now >= effective_at`. Can be cleared cleanly (`PUT ?revoke` `clear: true`) any time before `effective_at`.
 2. **Key-Pinned Single-Server Relocation:** Because `AnchorManifest` hashes only `(admin_pub, lock_pub)` — never `write_url`/`read_url` — an operator can move a server cleanly to a new domain or host (including PHP ↔ Rust) without breaking existing vouchers:
    - Freeze the old server (`PUT ?revoke`), stop writes, and copy `<data_dir>` (including `.lock_key.php` / `db.redb` and all lock buckets) to the new host.
    - Verify identical `lock_pub`, publish a fresh `HUMOCO-LOCK-DELEGATE-V1` signed by `admin_pub` with the **same `lock_pub`**, the new `write_url`/`read_url`, and a strictly higher `issued_at`, then unrevoke the new server (`PUT ?revoke` `clear: true`).

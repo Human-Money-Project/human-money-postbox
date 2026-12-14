@@ -452,12 +452,15 @@ impl SyncDb {
             .map(|p| p.max_total_bytes)
             .unwrap_or(25 * 1024 * 1024);
 
-        let max_active_lock_quarter = quarter_idx.last()?.and_then(|(k, _)| {
-            k.value()
-                .split(':')
-                .next()
-                .and_then(|q| q.parse::<u16>().ok())
-        });
+        let max_active_lock_quarter = quarter_idx
+            .last()?
+            .and_then(|(k, _)| {
+                k.value()
+                    .split(':')
+                    .next()
+                    .and_then(|q| q.parse::<u16>().ok())
+            })
+            .filter(|&q| !crate::locks::is_quarter_retention_expired(q, now_secs));
 
         Ok(AdminStatusResponse {
             used_bytes,

@@ -1093,7 +1093,7 @@ async fn handle_post_lock_ticket(state: &AppState, headers: &HeaderMap, body: Bo
     // Check active revocation BEFORE `lock.enabled` so retired hosts with `lock.enabled = false`
     // and deleted private lock keys still serve HTTP 410 + signed SyncRevocationNotice.
     match revocation_state_at(state, now) {
-        Ok(RevocationState::Revoked) => return gone_revoked_response(state, false),
+        Ok(RevocationState::Revoked(notice)) => return gone_revoked_response(Some(*notice), false),
         Ok(RevocationState::Draining) => {
             if !state.config.lock.enabled {
                 return json_error(StatusCode::NOT_FOUND, "Lock channel is disabled");
@@ -1162,7 +1162,7 @@ async fn handle_post_lock_ticket(state: &AppState, headers: &HeaderMap, body: Bo
 
     match state
         .db
-        .issue_genesis_ticket(&state.config, caller, req, now)
+        .issue_genesis_ticket(&state.config, caller, req, unix_now())
     {
         Ok(ticket) => (
             StatusCode::OK,
@@ -1438,11 +1438,10 @@ fn not_modified_with_etag(etag: &str, cache_control: &'static str) -> Response {
     resp
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum RevocationState {
     Active,
     Draining,
-    Revoked,
+    Revoked(Box<crate::crypto::RevocationNotice>),
 }
 
 fn revocation_state_at(
@@ -1452,7 +1451,7 @@ fn revocation_state_at(
     match state.db.get_revocation() {
         Ok(None) => Ok(RevocationState::Active),
         Ok(Some(rev)) if rev.effective_at > now_secs => Ok(RevocationState::Draining),
-        Ok(Some(_)) => Ok(RevocationState::Revoked),
+        Ok(Some(rev)) => Ok(RevocationState::Revoked(Box::new(rev))),
         Err(e) => Err(e),
     }
 }
@@ -1463,17 +1462,19 @@ fn check_effectively_revoked_response(
     is_head: bool,
 ) -> Option<Response> {
     match revocation_state_at(state, now_secs) {
-        Ok(RevocationState::Revoked) => Some(gone_revoked_response(state, is_head)),
+        Ok(RevocationState::Revoked(notice)) => Some(gone_revoked_response(Some(*notice), is_head)),
         Ok(RevocationState::Active | RevocationState::Draining) => None,
         Err(e) => Some(db_err_to_response(e)),
     }
 }
 
-fn gone_revoked_response(state: &AppState, is_head: bool) -> Response {
+fn gone_revoked_response(
+    notice: Option<crate::crypto::RevocationNotice>,
+    is_head: bool,
+) -> Response {
     if is_head {
         return StatusCode::GONE.into_response();
     }
-    let notice = state.db.get_revocation().ok().flatten();
     (
         StatusCode::GONE,
         Json(serde_json::json!({

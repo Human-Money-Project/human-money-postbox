@@ -582,8 +582,11 @@ function lock_sign_receipt(string $sk64, string $pk32, string $bucket32, int $q,
 }
 
 function lock_check_revoked(string $dataDir, int $now): bool {
-    $rev = lock_read_json($dataDir . '/revocation.json');
-    if ($rev === null) return false;
+    $revPath = $dataDir . '/revocation.json';
+    clearstatcache(true, $revPath);
+    if (!file_exists($revPath)) return false;
+    $rev = lock_read_json($revPath);
+    if ($rev === null) lock_fail(500, 'Corrupted revocation.json');
     $eff = isset($rev['effective_at']) ? (int)$rev['effective_at'] : 0;
     if ($eff > $now) return true;
     lock_fail(410, 'This sync service has been revoked', ['revocation' => $rev]);
@@ -712,8 +715,10 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
     $bHex = bin2hex($b32); $aHex = bin2hex($a32);
     $bFile = $p['meta'] . "/buckets/{$bHex}.json";
 
-    $result = lock_with_lock($p['meta'] . "/buckets/{$bHex}.lockdir", static function () use ($cfg, $keys, $p, $req, $entries, $kr, $a32, $b32, $aHex, $bHex, $bFile, $now, $isDraining): array {
+    $result = lock_with_lock($p['meta'] . "/buckets/{$bHex}.lockdir", static function () use ($cfg, $keys, $dataDir, $p, $req, $entries, $kr, $a32, $b32, $aHex, $bHex, $bFile, $now, $isDraining): array {
         $lockAcquiredAt = microtime(true);
+        // Re-check revocation inside the bucket lock to prevent TOCTOU across body read / lock wait.
+        $isDraining = lock_check_revoked($dataDir, time()) || $isDraining;
         $b = lock_read_json($bFile);
         if ($kr !== null) {
             if (lock_is_retention_expired((int)$kr['retain_until_quarter'], $now)) return ['code' => 410, 'body' => ['error' => 'retention_expired']];
@@ -867,6 +872,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
             }
         } catch (\Throwable $t) {
             foreach ($linkedPaths as $lp) @unlink($lp);
+            if (!$bExisted && is_dir($slotDir)) @rmdir($slotDir);
             throw $t;
         }
 

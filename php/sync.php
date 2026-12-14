@@ -1076,12 +1076,17 @@ function build_admin_status_payload($dataDir, array $channels, array $state, $ma
     }
 
     $maxActiveLockQuarter = null;
+    $nowSecs = time();
     $locksRoot = $dataDir . DIRECTORY_SEPARATOR . 'locks';
     if (is_dir($locksRoot)) {
         $qEntries = @scandir($locksRoot);
         if ($qEntries !== false) {
             foreach ($qEntries as $qName) {
                 if (!preg_match('/\A(\d{4})-Q([1-4])\z/', $qName, $m)) {
+                    continue;
+                }
+                $qIdx = ((int)$m[1]) * 4 + ((int)$m[2] - 1);
+                if (lock_is_retention_expired($qIdx, $nowSecs)) {
                     continue;
                 }
                 $qDir = $locksRoot . DIRECTORY_SEPARATOR . $qName;
@@ -1092,7 +1097,10 @@ function build_admin_status_payload($dataDir, array $channels, array $state, $ma
                 $hasBucket = false;
                 if ($bEntries !== false) {
                     foreach ($bEntries as $bName) {
-                        if ($bName !== '.' && $bName !== '..') {
+                        if (
+                            preg_match('/\A[0-9a-f]{64}\z/', $bName) === 1
+                            && is_file($dataDir . '/.locks_meta/buckets/' . $bName . '.json')
+                        ) {
                             $hasBucket = true;
                             break;
                         }
@@ -1101,7 +1109,6 @@ function build_admin_status_payload($dataDir, array $channels, array $state, $ma
                 if (!$hasBucket) {
                     continue;
                 }
-                $qIdx = ((int)$m[1]) * 4 + ((int)$m[2] - 1);
                 if ($maxActiveLockQuarter === null || $qIdx > $maxActiveLockQuarter) {
                     $maxActiveLockQuarter = $qIdx;
                 }

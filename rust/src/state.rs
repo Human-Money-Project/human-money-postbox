@@ -101,6 +101,19 @@ pub fn db_err_to_response(err: DbError) -> Response {
             let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             json_error(code, &message)
         }
+        DbError::Revoked(notice) => (
+            StatusCode::GONE,
+            Json(serde_json::json!({
+                "error": "This sync service has been revoked",
+                "revocation": notice,
+            })),
+        )
+            .into_response(),
+        DbError::ServerDraining => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({ "error": "server_draining" })),
+        )
+            .into_response(),
         other => {
             tracing::error!(error = %other, "Database internal error");
             json_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal storage error")

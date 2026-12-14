@@ -656,10 +656,11 @@ assert_eq "$(issue_ticket "$D_URL" "$D_ADMIN_SK" "$D_ADMIN_PK" "$D_ANC" "$D_QTR"
 "$SERVER_BIN" sign-test make-lock-sample --lock-pub "$D_LP" --admin-pub "$D_ADMIN_PK" --admin-sk "$D_ADMIN_SK" --quarter "$D_QTR" --ticket-json "$TMP_DIR/d_tkt.json" --anchor-tag "d-existing" --variant seq:1 > "$TMP_DIR/d_seq1_new0.json"
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/d_seq0.json" "${D_URL}/sync.php?lock")" "200" "PHP accepted initial depth=0 before draining"
 
+mkdir -p "${D_DOC}/humoco_sync_data/locks/2099-Q4/orphan_non_bucket"
 D_ST2_TS="$(date +%s)"; D_ST2_N="$(rand_nonce)"
 D_ST2_SIG="$("$SERVER_BIN" sign-test sign-admin --sk "$D_ADMIN_SK" --action STATUS --ts "$D_ST2_TS" --nonce "$D_ST2_N")"
 D_STATUS1="$(curl -sf -H "X-Drop-Pubkey: $D_ADMIN_PK" -H "X-Drop-Timestamp: $D_ST2_TS" -H "X-Drop-Nonce: $D_ST2_N" -H "X-Drop-Signature: $D_ST2_SIG" "${D_URL}/sync.php?status")"
-assert_contains "$D_STATUS1" "\"max_active_lock_quarter\":${D_QTR}" "PHP GET ?status reports exact max_active_lock_quarter"
+assert_contains "$D_STATUS1" "\"max_active_lock_quarter\":${D_QTR}" "PHP GET ?status reports exact max_active_lock_quarter (ignoring orphan dir)"
 
 # Install future effective_at revocation (draining mode)
 D_NOW="$(date +%s)"
@@ -701,6 +702,10 @@ D_C_SIG="$("$SERVER_BIN" sign-test sign-admin --sk "$D_ADMIN_SK" --action PUT_RE
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $D_ADMIN_PK" -H "X-Drop-Timestamp: $D_C_TS" -H "X-Drop-Nonce: $D_C_N" -H "X-Drop-Signature: $D_C_SIG" --data-binary "@$TMP_DIR/d_closed.json" "${D_URL}/sync.php?revoke")" "200" "PHP updated revocation to immediate sunset"
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -I -H "X-Drop-Pubkey: $D_MEM_PK" "${D_URL}/sync.php")" "410" "PHP returns 410 on HEAD once now >= effective_at"
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"probe":true,"client_nonce":"1111111111111111111111111111111111111111111111111111111111111111"}' "${D_URL}/sync.php?lock")" "410" "PHP returns 410 on ?lock once now >= effective_at"
+
+# Corrupted revocation.json fails closed with HTTP 500 instead of silently reopening locks
+printf '{corrupted-json' > "${D_DOC}/humoco_sync_data/revocation.json"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"probe":true,"client_nonce":"1111111111111111111111111111111111111111111111111111111111111111"}' "${D_URL}/sync.php?lock")" "500" "PHP corrupt revocation.json fails closed with HTTP 500"
 
 stop_php_server
 

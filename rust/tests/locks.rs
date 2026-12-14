@@ -3215,4 +3215,80 @@ async fn test_admin_status_reports_exact_max_active_lock_quarter() {
 
     let filled = fetch_status().await;
     assert_eq!(filled["max_active_lock_quarter"], q_high);
+
+    // Direct SyncDb::issue_genesis_ticket enforces draining/revoked inside write_txn (no HTTP bypass)
+    let notice_drain = humoco_sync_server::crypto::RevocationNotice {
+        drop_pub: admin_pk.clone(),
+        write_url: format!("{}/sync.php", srv.base_url),
+        issued_at: now + 10,
+        effective_at: now + 3600,
+        reason: Some("draining".to_string()),
+        replacement: None,
+        signature: "00".repeat(64),
+    };
+    srv.state.db.set_revocation(Some(&notice_drain)).unwrap();
+    let (cr_sk2, _) = gen_keypair();
+    let man2 = humoco_proto::AnchorManifest {
+        server: server_entry_for_test(&srv, &admin_sk),
+        creator_root_pub: cr_sk2.verifying_key().to_bytes(),
+        issued_at_ms: (now + 10) * 1000,
+        retain_until_quarter: q_high,
+    };
+    let aid2 = man2.anchor_id().unwrap();
+    let err_drain = srv
+        .state
+        .db
+        .issue_genesis_ticket(
+            &srv.state.config,
+            humoco_sync_server::locks::TicketCallerAuth::UnauthenticatedPow,
+            humoco_sync_server::locks::LockTicketRequest {
+                anchor_id: aid2,
+                retain_until_quarter: q_high,
+                bound_root_slot: None,
+                pow_nonce: None,
+                pow_timestamp: None,
+            },
+            now + 20,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_drain,
+        humoco_sync_server::db::DbError::ServerDraining
+    ));
+
+    let notice_rev = humoco_sync_server::crypto::RevocationNotice {
+        effective_at: now + 15,
+        issued_at: now + 15,
+        ..notice_drain
+    };
+    srv.state.db.set_revocation(Some(&notice_rev)).unwrap();
+    let err_rev = srv
+        .state
+        .db
+        .issue_genesis_ticket(
+            &srv.state.config,
+            humoco_sync_server::locks::TicketCallerAuth::UnauthenticatedPow,
+            humoco_sync_server::locks::LockTicketRequest {
+                anchor_id: aid2,
+                retain_until_quarter: q_high,
+                bound_root_slot: None,
+                pow_nonce: None,
+                pow_timestamp: None,
+            },
+            now + 20,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_rev,
+        humoco_sync_server::db::DbError::Revoked(_)
+    ));
+
+    // Once past q_high + 30d purge boundary, admin_status returns max_active_lock_quarter: None
+    let purge_after = humoco_proto::bucket_purge_after_secs(q_high).unwrap();
+    let st_after = srv
+        .state
+        .db
+        .admin_status(&srv.state.config, purge_after)
+        .unwrap();
+    assert_eq!(st_after.max_active_lock_quarter, None);
 }

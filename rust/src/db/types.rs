@@ -15,6 +15,10 @@ pub enum DbError {
     Json(#[from] serde_json::Error),
     #[error("{status}: {message}")]
     Http { status: u16, message: String },
+    #[error("This sync service has been revoked")]
+    Revoked(Box<crate::crypto::RevocationNotice>),
+    #[error("server_draining")]
+    ServerDraining,
 }
 
 impl From<redb::Error> for DbError {
