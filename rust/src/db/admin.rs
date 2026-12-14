@@ -18,6 +18,8 @@ impl SyncDb {
         slot_data: &mut redb::Table<&'static str, &'static [u8]>,
         media_meta: &mut redb::Table<&'static str, &'static [u8]>,
         media_data: &mut redb::Table<&'static str, &'static [u8]>,
+        post_acl: &mut redb::Table<&'static str, &'static [u8]>,
+        post_inboxes: &mut redb::Table<&'static str, &'static [u8]>,
         pubkey: &str,
         now_secs: u64,
         is_admin_delete: bool,
@@ -100,9 +102,11 @@ impl SyncDb {
             media_meta.remove(mid.as_str())?;
             media_data.remove(mid.as_str())?;
         }
+        let had_post_inbox = post_inboxes.remove(pubkey)?.is_some();
+        let _ = post_acl.remove(pubkey)?;
 
         Ok(DeleteAccountOutcome {
-            deleted_slots,
+            deleted_slots: deleted_slots + usize::from(had_post_inbox),
             deleted_media,
             deleted_account,
             deleted_admin_members,
@@ -125,6 +129,8 @@ impl SyncDb {
             let mut slot_data = write_txn.open_table(SLOT_DATA)?;
             let mut media_meta = write_txn.open_table(MEDIA_META)?;
             let mut media_data = write_txn.open_table(MEDIA_DATA)?;
+            let mut post_acl = write_txn.open_table(POST_ACL)?;
+            let mut post_inboxes = write_txn.open_table(POST_INBOXES)?;
             Self::delete_account_in_txn(
                 &mut admin_table,
                 &mut reg_table,
@@ -133,6 +139,8 @@ impl SyncDb {
                 &mut slot_data,
                 &mut media_meta,
                 &mut media_data,
+                &mut post_acl,
+                &mut post_inboxes,
                 pubkey,
                 now_secs,
                 is_admin_delete,
@@ -188,6 +196,8 @@ impl SyncDb {
             let mut slot_data = write_txn.open_table(SLOT_DATA)?;
             let mut media_meta = write_txn.open_table(MEDIA_META)?;
             let mut media_data = write_txn.open_table(MEDIA_DATA)?;
+            let mut post_acl = write_txn.open_table(POST_ACL)?;
+            let mut post_inboxes = write_txn.open_table(POST_INBOXES)?;
 
             let prefix = format!("{}:", channel);
             let mut old_pubkeys = Vec::new();
@@ -260,6 +270,25 @@ impl SyncDb {
                     slot_meta.remove(sk.as_str())?;
                     slot_data.remove(sk.as_str())?;
                 }
+                if channel == "post" {
+                    for rm_pk in &removed_set {
+                        if reg_table.get(rm_pk.as_str())?.is_some() {
+                            continue;
+                        }
+                        let still_authorized = Self::resolve_member_access_in_txn(
+                            &admin_table,
+                            &reg_table,
+                            cfg,
+                            rm_pk,
+                            now_secs,
+                        )?
+                        .is_some_and(|a| a.allowed_channels.contains("post"));
+                        if !still_authorized {
+                            post_acl.remove(rm_pk.as_str())?;
+                            post_inboxes.remove(rm_pk.as_str())?;
+                        }
+                    }
+                }
             }
 
             // Prune orphaned media when `card` or `media` membership changes (matching PHP sync.php)
@@ -322,7 +351,7 @@ impl SyncDb {
                 let meta: SlotMetaRecord = serde_json::from_slice(v.value())?;
                 if !matches!(
                     meta.channel.as_str(),
-                    "card" | "card_delta" | "wot" | "post"
+                    "card" | "card_delta" | "wot"
                 ) {
                     continue;
                 }
@@ -388,6 +417,8 @@ impl SyncDb {
         let reg_table = read_txn.open_table(REGISTERED_USERS)?;
         let slot_meta = read_txn.open_table(SLOT_META)?;
         let media_meta = read_txn.open_table(MEDIA_META)?;
+        let post_acl = read_txn.open_table(POST_ACL)?;
+        let post_inboxes = read_txn.open_table(POST_INBOXES)?;
         let quarter_idx = read_txn.open_table(LOCK_QUARTER_INDEX)?;
 
         let mut admin_unique_pks = BTreeSet::new();
@@ -441,6 +472,38 @@ impl SyncDb {
                 now_secs,
             )? {
                 free_pool_used_bytes = free_pool_used_bytes.saturating_add(m.size as u64);
+            }
+        }
+        for entry in post_acl.iter()? {
+            let (k, v) = entry?;
+            let sz = v.value().len() as u64;
+            used_bytes = used_bytes.saturating_add(sz);
+            if is_owner_free_pool(
+                cfg,
+                &admin_table,
+                &reg_table,
+                &mut owner_free_cache,
+                k.value(),
+                now_secs,
+            )? {
+                free_pool_used_bytes = free_pool_used_bytes.saturating_add(sz);
+            }
+        }
+        for entry in post_inboxes.iter()? {
+            let (k, v) = entry?;
+            let sz = v.value().len() as u64;
+            used_bytes = used_bytes.saturating_add(sz);
+            slot_count += 1;
+            *channel_counts.entry("post".to_string()).or_insert(0) += 1;
+            if is_owner_free_pool(
+                cfg,
+                &admin_table,
+                &reg_table,
+                &mut owner_free_cache,
+                k.value(),
+                now_secs,
+            )? {
+                free_pool_used_bytes = free_pool_used_bytes.saturating_add(sz);
             }
         }
 

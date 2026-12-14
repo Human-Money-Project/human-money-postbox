@@ -1505,7 +1505,7 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
                     },
                 ),
                 (
-                    "post".to_string(),
+                    "wot".to_string(),
                     ChannelQuotaConfig {
                         max_bytes: 50_000,
                         ttl_days: 30,
@@ -1634,7 +1634,7 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
         507
     );
 
-    for ch in ["backup", "post", "lock"] {
+    for ch in ["backup", "wot", "lock"] {
         srv.state
             .db
             .put_admin_members(
@@ -1668,7 +1668,7 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
         "HEAD with X-Channel: lock must NOT emit X-Slot-Occupied"
     );
 
-    // 4. Upload card, expired post (ttl=30d), and expired media (ttl=30d); check TTL expiry in HEAD & HTTP index.json
+    // 4. Upload card, expired wot (ttl=30d), and expired media (ttl=30d); check TTL expiry in HEAD & HTTP index.json
     let expired_upload_ts = now_u.saturating_sub(31 * 86_400);
     srv.state
         .db
@@ -1686,8 +1686,8 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
         .put_slot(
             &srv.state.config,
             &friend_pk,
-            "post",
-            b"post-expiring",
+            "wot",
+            b"wot-expiring",
             &ConditionalPrecondition::None,
             expired_upload_ts,
         )
@@ -1744,7 +1744,7 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
     assert_eq!(
         idx_exp.len(),
         1,
-        "index.json must omit TTL-expired post slot and retain non-expiring card"
+        "index.json must omit TTL-expired wot slot and retain non-expiring card"
     );
     assert_eq!(idx_exp[0]["channel"], "card");
 
@@ -2742,7 +2742,7 @@ async fn test_delta_channels_inheritance_pruning_index_and_revocation_write_url(
     }
 
     // 2. Authorize member on card and backup -> inherits card_delta and backup_delta
-    for ch in ["card", "backup", "post"] {
+    for ch in ["card", "backup", "wot"] {
         let members_body = serde_json::json!({ "pubkeys": [&member_pk] }).to_string();
         let nonce = random_hex(16);
         let msg =

@@ -956,7 +956,7 @@ function lock_maybe_handle_cli_router(string $dataDir, string $dataDirSetting, s
     $rawPath = (string)(parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/');
     $path = rawurldecode($rawPath);
     if (str_contains($path, '..') || str_contains($path, '\\') || str_contains($path, "\0")) { http_response_code(404); exit; }
-    if (preg_match('#/(?:\.[^/]*|[^/]*\.tmp[^/]*|[^/]*\.lockdir[^/]*|config\.php|lock_handler\.php|ratelimit\.bin\.php|members\.[^/]+\.php)(?:/|\z)#', $path) === 1 || str_contains($path, '/.locks_meta/')) { http_response_code(403); exit; }
+    if (preg_match('#/(?:\.[^/]*|[^/]*\.tmp[^/]*|[^/]*\.lockdir[^/]*|[^/]*\.post_acl\.php|[^/]*\.post\.lock|[^/]*\.post\.bin|config\.php|lock_handler\.php|ratelimit\.bin\.php|members\.[^/]+\.php)(?:/|\z)#', $path) === 1 || str_contains($path, '/.locks_meta/')) { http_response_code(403); exit; }
     $m = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
     $baseData = trim(str_replace('\\', '/', $dataDirSetting), '/');
     if ($baseData !== '' && preg_match('#^/' . preg_quote($baseData, '#') . '/locks/(\d{4}-Q[1-4])/([0-9a-f]{64})/([0-9a-f]{64})\.lock$#', $path, $lx)) {

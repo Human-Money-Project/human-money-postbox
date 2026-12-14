@@ -32,6 +32,8 @@ impl SyncDb {
             let mut slot_data = write_txn.open_table(SLOT_DATA)?;
             let mut media_meta = write_txn.open_table(MEDIA_META)?;
             let mut media_data = write_txn.open_table(MEDIA_DATA)?;
+            let mut post_acl = write_txn.open_table(POST_ACL)?;
+            let mut post_inboxes = write_txn.open_table(POST_INBOXES)?;
             let mut redeem_codes = write_txn.open_table(REDEEM_CODES)?;
 
             // 1. Expired nonces
@@ -147,6 +149,33 @@ impl SyncDb {
                 media_data.remove(k.as_str())?;
             }
 
+            // 4b. Prune expired (> 90d) post inbox entries
+            let mut post_updates: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+            for entry in post_inboxes.iter()? {
+                let (k, v) = entry?;
+                let mut inbox = super::post_inbox::decode_stored_post_inbox(v.value())?;
+                if super::post_inbox::prune_expired_post_entries(&mut inbox.entries, now_secs) {
+                    if inbox.entries.is_empty() {
+                        post_updates.push((k.value().to_string(), None));
+                    } else {
+                        post_updates.push((
+                            k.value().to_string(),
+                            Some(super::post_inbox::encode_stored_post_inbox(&inbox)?),
+                        ));
+                    }
+                }
+            }
+            for (k, next_opt) in post_updates {
+                match next_opt {
+                    Some(bytes) => {
+                        post_inboxes.insert(k.as_str(), bytes.as_slice())?;
+                    }
+                    None => {
+                        post_inboxes.remove(k.as_str())?;
+                    }
+                }
+            }
+
             // 5. Prune inactive active free-pool accounts (including remaining slots & media)
             //    after inactive_free_account_days
             if cfg.storage.inactive_free_account_days > 0 {
@@ -228,6 +257,8 @@ impl SyncDb {
                             media_data.remove(mid.as_str())?;
                         }
                     }
+                    let _ = post_acl.remove(pk.as_str())?;
+                    let _ = post_inboxes.remove(pk.as_str())?;
                 }
             }
 

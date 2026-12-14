@@ -87,7 +87,7 @@ impl<'de> Visitor<'de> for StrictJsonCheck {
 
 /// Parses `bytes` as strict RFC-8259 JSON, rejecting duplicate object keys at any
 /// nesting level, recursion deeper than 128, and trailing tokens after the root value.
-fn parse_json_strict<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
+pub(crate) fn parse_json_strict<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
     let mut de = serde_json::Deserializer::from_slice(bytes);
     StrictJsonCheck { depth: 0 }.deserialize(&mut de)?;
     de.end()?;
@@ -161,6 +161,14 @@ async fn handle_sync_endpoint(
                 handle_get_status(&state, &headers).await
             } else if query_params.contains_key("lock_selftest") && query_params.len() == 1 {
                 handle_get_lock_selftest(&state).await
+            } else if query_params.contains_key("post_salt")
+                && query_params.contains_key("slot")
+                && query_params.len() == 2
+            {
+                let slot = query_params.get("slot").map(String::as_str).unwrap_or("");
+                handle_get_post_salt(&state, slot).await
+            } else if query_params.contains_key("post_inbox") && query_params.len() == 1 {
+                handle_get_post_inbox(&state, &headers).await
             } else {
                 method_not_allowed()
             }
@@ -188,6 +196,8 @@ async fn handle_sync_endpoint(
                 handle_put_revoke(&state, &headers, body).await
             } else if query_params.contains_key("lock_delegate") && query_params.len() == 1 {
                 handle_put_lock_delegate(&state, &headers, body).await
+            } else if query_params.contains_key("post_acl") && query_params.len() == 1 {
+                handle_put_post_acl(&state, &headers, body).await
             } else if query_params.is_empty() {
                 handle_put_slot(&state, &headers, body).await
             } else {
@@ -201,6 +211,14 @@ async fn handle_sync_endpoint(
                 handle_post_lock_selftest(&state, &headers, body).await
             } else if query_params.contains_key("lock") && query_params.len() == 1 {
                 handle_post_lock(&state, body).await
+            } else if query_params.contains_key("post_deposit")
+                && query_params.contains_key("slot")
+                && query_params.len() == 2
+            {
+                let slot = query_params.get("slot").map(String::as_str).unwrap_or("");
+                handle_post_deposit(&state, &headers, slot, body).await
+            } else if query_params.contains_key("post_ack") && query_params.len() == 1 {
+                handle_post_ack(&state, &headers, body).await
             } else {
                 method_not_allowed()
             }
@@ -668,6 +686,12 @@ async fn handle_put_slot(state: &AppState, headers: &HeaderMap, body: Body) -> R
     else {
         return json_error(StatusCode::BAD_REQUEST, "Missing or invalid X-Channel");
     };
+    if channel == "post" {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Channel 'post' uses ?post_acl and ?post_deposit",
+        );
+    }
 
     if !check_timestamp_window(ts, now) {
         return json_error(StatusCode::UNAUTHORIZED, "Timestamp outside allowed window");
@@ -844,6 +868,9 @@ async fn handle_delete_slot(state: &AppState, headers: &HeaderMap, body: Body) -
     else {
         return json_error(StatusCode::BAD_REQUEST, "Missing or invalid X-Channel");
     };
+    if channel == "post" {
+        return json_error(StatusCode::BAD_REQUEST, "Channel 'post' uses ?post_ack");
+    }
 
     if !check_timestamp_window(ts, now) {
         return json_error(StatusCode::UNAUTHORIZED, "Timestamp outside allowed window");
@@ -1361,7 +1388,7 @@ async fn handle_static_data(
 
     if !matches!(
         channel,
-        "card" | "card_delta" | "wot" | "backup" | "backup_delta" | "post"
+        "card" | "card_delta" | "wot" | "backup" | "backup_delta"
     ) {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -1555,5 +1582,210 @@ fn insert_header_str(headers: &mut HeaderMap, name: &'static str, value: &str) {
         HeaderValue::from_str(value),
     ) {
         headers.insert(hn, hv);
+    }
+}
+
+async fn verify_member_drop_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &str,
+    target: &str,
+    body: Body,
+    max_body_bytes: usize,
+    is_read_only: bool,
+) -> Result<(String, Vec<u8>, u64), Response> {
+    let now = unix_now();
+    if let Some(resp) = check_effectively_revoked_response(state, now, is_read_only) {
+        return Err(resp);
+    }
+    let Ok((pubkey, ts, nonce, sig)) = extract_drop_auth_headers(headers) else {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Missing or invalid auth headers",
+        ));
+    };
+    if !check_timestamp_window(ts, now) {
+        return Err(json_error(
+            StatusCode::UNAUTHORIZED,
+            "Timestamp outside allowed window",
+        ));
+    }
+    let bytes = match axum::body::to_bytes(body, max_body_bytes).await {
+        Ok(b) => b.to_vec(),
+        Err(_) => {
+            return Err(json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Request body too large",
+            ));
+        }
+    };
+    let body_hash = sha256_hex(&bytes);
+    let canonical = parse_member_message(method, target, ts, &nonce, &body_hash);
+    if !verify_ed25519_hex(&pubkey, &sig, canonical.as_bytes()) {
+        return Err(json_error(StatusCode::UNAUTHORIZED, "Invalid signature"));
+    }
+    if !state.rate_limiter.allow_pubkey(&pubkey) {
+        return Err(json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Pubkey rate limit exceeded",
+        ));
+    }
+    match state.db.check_and_consume_nonce(&nonce, now) {
+        Ok(true) => Ok((pubkey, bytes, now)),
+        Ok(false) => Err(json_error(StatusCode::CONFLICT, "Nonce already used")),
+        Err(e) => Err(db_err_to_response(e)),
+    }
+}
+
+async fn handle_put_post_acl(state: &AppState, headers: &HeaderMap, body: Body) -> Response {
+    let (pubkey, bytes, now) = match verify_member_drop_request(
+        state,
+        headers,
+        "PUT",
+        "post_acl",
+        body,
+        crate::db::post_inbox::POST_ACL_MAX_BODY_BYTES,
+        false,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match state.db.put_post_acl(&state.config, &pubkey, &bytes, now) {
+        Ok((ticket_hashes, open_token_hashes)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "ticket_hashes": ticket_hashes,
+                "open_token_hashes": open_token_hashes,
+            })),
+        )
+            .into_response(),
+        Err(e) => db_err_to_response(e),
+    }
+}
+
+async fn handle_get_post_salt(state: &AppState, raw_slot: &str) -> Response {
+    let Some(slot_pk) = normalize_pubkey_hex(raw_slot) else {
+        return json_error(StatusCode::BAD_REQUEST, "Missing or invalid slot parameter");
+    };
+    if raw_slot != slot_pk {
+        return json_error(StatusCode::BAD_REQUEST, "Slot parameter must be lowercase hex");
+    }
+    match state.db.get_post_salt(&state.config, &slot_pk, unix_now()) {
+        Ok(Some(salt_resp)) => {
+            let mut resp = (StatusCode::OK, Json(salt_resp)).into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "Post inbox ACL not found"),
+        Err(e) => db_err_to_response(e),
+    }
+}
+
+async fn handle_post_deposit(
+    state: &AppState,
+    headers: &HeaderMap,
+    raw_slot: &str,
+    body: Body,
+) -> Response {
+    let now = unix_now();
+    if let Some(resp) = check_effectively_revoked_response(state, now, false) {
+        return resp;
+    }
+    let Some(slot_pk) = normalize_pubkey_hex(raw_slot) else {
+        return json_error(StatusCode::BAD_REQUEST, "Missing or invalid slot parameter");
+    };
+    if raw_slot != slot_pk {
+        return json_error(StatusCode::BAD_REQUEST, "Slot parameter must be lowercase hex");
+    }
+    let bytes = match axum::body::to_bytes(body, crate::db::post_inbox::POST_INBOX_MAX_ENTRY_BYTES)
+        .await
+    {
+        Ok(b) => b,
+        Err(_) => return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large"),
+    };
+    let raw_ticket = headers
+        .get("x-post-ticket")
+        .and_then(|v| v.to_str().ok());
+    match state
+        .db
+        .deposit_post_entry(&state.config, &slot_pk, raw_ticket, &bytes, now)
+    {
+        Ok(out) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "tag": out.tag_hex,
+                "idempotent": out.idempotent,
+            })),
+        )
+            .into_response(),
+        Err(e) => db_err_to_response(e),
+    }
+}
+
+async fn handle_get_post_inbox(state: &AppState, headers: &HeaderMap) -> Response {
+    let (pubkey, bytes, now) = match verify_member_drop_request(
+        state,
+        headers,
+        "GET",
+        "post_inbox",
+        Body::empty(),
+        0,
+        true,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if !bytes.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "GET ?post_inbox body must be empty");
+    }
+    match state.db.get_post_inbox(&state.config, &pubkey, now) {
+        Ok((hmpost02, etag)) => {
+            if if_none_match_matches(headers, &etag) {
+                return not_modified_with_etag(&etag, "no-store");
+            }
+            binary_or_json_response(
+                Method::GET,
+                "application/octet-stream",
+                &etag,
+                "no-store",
+                hmpost02,
+            )
+        }
+        Err(e) => db_err_to_response(e),
+    }
+}
+
+async fn handle_post_ack(state: &AppState, headers: &HeaderMap, body: Body) -> Response {
+    let (pubkey, bytes, now) = match verify_member_drop_request(
+        state,
+        headers,
+        "POST",
+        "post_ack",
+        body,
+        16 * 1024,
+        true,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match state.db.ack_post_entries(&state.config, &pubkey, &bytes, now) {
+        Ok(acked) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "acked": acked,
+            })),
+        )
+            .into_response(),
+        Err(e) => db_err_to_response(e),
     }
 }

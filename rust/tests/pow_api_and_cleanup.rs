@@ -353,8 +353,8 @@ async fn maintenance_prunes_inactive_empty_free_account_but_preserves_suspended_
     db.put_slot(
         &srv.state.config,
         &stale_pk,
-        "post",
-        b"old-post",
+        "wot",
+        b"old-wot",
         &ConditionalPrecondition::None,
         t0,
     )
@@ -473,8 +473,8 @@ async fn maintenance_prunes_inactive_free_account_with_unexpired_slot_while_pres
     db.put_slot(
         &srv.state.config,
         &activity_bumped_pk,
-        "post",
-        b"short-post",
+        "wot",
+        b"short-wot",
         &ConditionalPrecondition::None,
         t0 + 35 * 86_400,
     )
@@ -857,7 +857,7 @@ async fn maintenance_full_cleanup_purges_slots_media_email_and_pool_at_90_days()
         t0,
     )
     .unwrap();
-    for ch in ["backup", "post", "card"] {
+    for ch in ["backup", "wot", "card"] {
         db.put_slot(
             &srv.state.config,
             &stale_full_pk,
@@ -935,7 +935,7 @@ async fn maintenance_full_cleanup_purges_slots_media_email_and_pool_at_90_days()
     db.run_maintenance(&srv.state.config, at_90d).unwrap();
 
     assert!(db.get_registered_user(&stale_full_pk).unwrap().is_none());
-    for ch in ["backup", "post", "card"] {
+    for ch in ["backup", "wot", "card"] {
         assert!(
             db.get_slot_blob(&srv.state.config, ch, &stale_full_pk, at_90d)
                 .unwrap()

@@ -15,6 +15,7 @@ mod admin;
 mod config_access;
 mod maintenance;
 mod media;
+pub(crate) mod post_inbox;
 mod quota;
 mod slots;
 mod types;
@@ -37,6 +38,8 @@ pub(super) const SLOT_META: TableDefinition<&str, &[u8]> = TableDefinition::new(
 pub(super) const SLOT_DATA: TableDefinition<&str, &[u8]> = TableDefinition::new("slot_data");
 pub(super) const MEDIA_META: TableDefinition<&str, &[u8]> = TableDefinition::new("media_meta");
 pub(super) const MEDIA_DATA: TableDefinition<&str, &[u8]> = TableDefinition::new("media_data");
+pub(super) const POST_ACL: TableDefinition<&str, &[u8]> = TableDefinition::new("post_acl");
+pub(super) const POST_INBOXES: TableDefinition<&str, &[u8]> = TableDefinition::new("post_inboxes");
 pub(super) const REDEEM_CODES: TableDefinition<&str, &[u8]> = TableDefinition::new("redeem_codes");
 pub(super) const USED_ACTION_JTIS: TableDefinition<&str, u64> =
     TableDefinition::new("used_action_jtis");
@@ -90,6 +93,8 @@ impl SyncDb {
             let _ = write_txn.open_table(SLOT_DATA)?;
             let _ = write_txn.open_table(MEDIA_META)?;
             let _ = write_txn.open_table(MEDIA_DATA)?;
+            let _ = write_txn.open_table(POST_ACL)?;
+            let _ = write_txn.open_table(POST_INBOXES)?;
             let _ = write_txn.open_table(REDEEM_CODES)?;
             let _ = write_txn.open_table(USED_ACTION_JTIS)?;
             let lock_buckets = write_txn.open_table(LOCK_BUCKETS)?;

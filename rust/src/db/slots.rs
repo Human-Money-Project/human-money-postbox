@@ -70,6 +70,8 @@ impl SyncDb {
             let mut slot_data = write_txn.open_table(SLOT_DATA)?;
             let mut media_meta = write_txn.open_table(MEDIA_META)?;
             let mut media_data = write_txn.open_table(MEDIA_DATA)?;
+            let post_acl = write_txn.open_table(POST_ACL)?;
+            let post_inboxes = write_txn.open_table(POST_INBOXES)?;
 
             let access = Self::resolve_member_access_in_txn(
                 &admin_table,
@@ -150,6 +152,8 @@ impl SyncDb {
                     &admin_table,
                     &reg_table,
                     &slot_meta,
+                    &post_acl,
+                    &post_inboxes,
                     &mut media_meta,
                     &mut media_data,
                     pubkey,

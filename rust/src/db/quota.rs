@@ -10,11 +10,15 @@ pub(super) fn ensure_quota_with_media_eviction<
     R1: ReadableTable<&'static str, &'static [u8]>,
     R2: ReadableTable<&'static str, &'static [u8]>,
     R3: ReadableTable<&'static str, &'static [u8]>,
+    R4: ReadableTable<&'static str, &'static [u8]>,
+    R5: ReadableTable<&'static str, &'static [u8]>,
 >(
     cfg: &Config,
     admin_table: &R1,
     reg_table: &R2,
     slot_meta: &R3,
+    post_acl: &R4,
+    post_inboxes: &R5,
     media_meta: &mut redb::Table<&str, &[u8]>,
     media_data: &mut redb::Table<&str, &[u8]>,
     pubkey: &str,
@@ -25,7 +29,7 @@ pub(super) fn ensure_quota_with_media_eviction<
 ) -> Result<usize, DbError> {
     let mut evicted = 0usize;
 
-    // 1. Account total bytes budget (`profile.max_total_bytes`)
+    // 1. Account total bytes budget (`profile.max_total_bytes` — owner-uploaded slots + media + post_acl)
     loop {
         let mut acct_used = 0u64;
         for entry in slot_meta.iter()? {
@@ -34,6 +38,9 @@ pub(super) fn ensure_quota_with_media_eviction<
             if m.owner_pubkey == pubkey {
                 acct_used = acct_used.saturating_add(m.size as u64);
             }
+        }
+        if let Some(acl_g) = post_acl.get(pubkey)? {
+            acct_used = acct_used.saturating_add(acl_g.value().len() as u64);
         }
         let mut acct_media = Vec::new();
         for entry in media_meta.iter()? {
@@ -81,6 +88,19 @@ pub(super) fn ensure_quota_with_media_eviction<
                     free_used = free_used.saturating_add(m.size as u64);
                 }
             }
+            for entry in post_acl.iter()? {
+                let (k, v) = entry?;
+                if is_owner_free_pool(
+                    cfg,
+                    admin_table,
+                    reg_table,
+                    &mut free_cache,
+                    k.value(),
+                    now_secs,
+                )? {
+                    free_used = free_used.saturating_add(v.value().len() as u64);
+                }
+            }
             for entry in media_meta.iter()? {
                 let (_, v) = entry?;
                 let m: MediaMetaRecord = serde_json::from_slice(v.value())?;
@@ -113,6 +133,46 @@ pub(super) fn ensure_quota_with_media_eviction<
     }
 
     // 3. Global total storage limit (`storage.max_total_storage_mb`)
+    evicted += ensure_global_storage_quota_with_media_eviction(
+        cfg,
+        admin_table,
+        reg_table,
+        slot_meta,
+        post_acl,
+        post_inboxes,
+        media_meta,
+        media_data,
+        access.profile.is_free_pool,
+        delta_bytes,
+        skip_media_id,
+        now_secs,
+    )?;
+
+    Ok(evicted)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ensure_global_storage_quota_with_media_eviction<
+    R1: ReadableTable<&'static str, &'static [u8]>,
+    R2: ReadableTable<&'static str, &'static [u8]>,
+    R3: ReadableTable<&'static str, &'static [u8]>,
+    R4: ReadableTable<&'static str, &'static [u8]>,
+    R5: ReadableTable<&'static str, &'static [u8]>,
+>(
+    cfg: &Config,
+    admin_table: &R1,
+    reg_table: &R2,
+    slot_meta: &R3,
+    post_acl: &R4,
+    post_inboxes: &R5,
+    media_meta: &mut redb::Table<&str, &[u8]>,
+    media_data: &mut redb::Table<&str, &[u8]>,
+    caller_is_free_pool: bool,
+    delta_bytes: u64,
+    skip_media_id: Option<&str>,
+    now_secs: u64,
+) -> Result<usize, DbError> {
+    let mut evicted = 0usize;
     let global_cap = cfg.max_total_bytes();
     loop {
         let mut total_used = 0u64;
@@ -123,6 +183,14 @@ pub(super) fn ensure_quota_with_media_eviction<
             let (_, v) = entry?;
             let m: SlotMetaRecord = serde_json::from_slice(v.value())?;
             total_used = total_used.saturating_add(m.size as u64);
+        }
+        for entry in post_acl.iter()? {
+            let (_, v) = entry?;
+            total_used = total_used.saturating_add(v.value().len() as u64);
+        }
+        for entry in post_inboxes.iter()? {
+            let (_, v) = entry?;
+            total_used = total_used.saturating_add(v.value().len() as u64);
         }
         for entry in media_meta.iter()? {
             let (_, v) = entry?;
@@ -154,7 +222,7 @@ pub(super) fn ensure_quota_with_media_eviction<
             )
         });
         if let Some((victim, victim_free)) = candidates.first() {
-            if access.profile.is_free_pool && !*victim_free {
+            if caller_is_free_pool && !*victim_free {
                 return Err(DbError::http(507, "Server storage limit reached"));
             }
             media_meta.remove(victim.media_id.as_str())?;
@@ -164,7 +232,6 @@ pub(super) fn ensure_quota_with_media_eviction<
             return Err(DbError::http(507, "Server storage limit reached"));
         }
     }
-
     Ok(evicted)
 }
 

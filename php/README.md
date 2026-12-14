@@ -39,7 +39,8 @@ php/
 `<data_dir>` contains:
 - `index.json`: Public catalog of published slots (`[{"id": "<pubkey64>", "channel": "<ch>", "mtime": <int>, "size": <int>, "etag": "<sha256>"}]`).
 - `revocation.json`: Optional signed `SyncRevocationNotice` served statically on planned server moves.
-- `<pubkey64>.<channel>.bin`: Encrypted binary slot files.
+- `<pubkey64>.<channel>.bin`: Encrypted binary slot files (`card`, `card_delta`, `wot`, `backup`, `backup_delta`; excluded from direct reads for `post`).
+- `<pubkey64>.post_acl.php`, `<pubkey64>.post.bin`, `<pubkey64>.post.lock`: Encrypted recipient mailbox files protected against direct HTTP access via `.htaccess` (`403`).
 - `<blob_id>.media.bin`: Encrypted Priority-3 media blobs (excluded from `index.json`).
 - `.lock_key.php`: Server-generated Ed25519 lock signing key (`<?php __halt_compiler(); ?>`), isolated from slot state.
 - `locks/<YYYY-QN>/<B_S>/<file_S>.lock`: Immutable 701-byte write-once lock entries served statically with immutable cache headers.
@@ -70,7 +71,7 @@ return [
         'wot'          => ['max_bytes' => 524288,  'ttl_days' => 30],
         'backup'       => ['max_bytes' => 5242880, 'ttl_days' => 180],
         'backup_delta' => ['max_bytes' => 524288,  'ttl_days' => 180],
-        'post'         => ['max_bytes' => 524288,  'ttl_days' => 21],
+        'post'         => ['max_bytes' => 524288,  'ttl_days' => 90],
         'media'        => [
             'max_bytes'      => 524288,  // max 512 KB per encrypted image blob
             'max_user_count' => 12,      // max 12 images per member
@@ -107,7 +108,12 @@ All mutating requests must use custom HTTP headers:
 | `HEAD sync.php` | `X-Drop-Pubkey` *(optional: `X-Channel`, `X-Media-Id`)* | Capability check: returns `200 OK` with `X-Drop-Authorized: true\|false`, `X-Drop-Channels`, `X-Channel-Max-Bytes`, `X-Channel-Ttl-Days`, `X-Slot-Occupied`, `ETag`, and `X-Media-*` headers (`400` on invalid header syntax). |
 | `PUT sync.php` | `X-Drop-Pubkey`, `X-Channel`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature`, optional `If-Match`, optional `X-Media-Id` | Raw binary slot or media upload. Enforces content length, replay nonce, `If-Match` concurrency, and quota/LRU eviction. |
 | `DELETE sync.php` | `X-Drop-Pubkey`, `X-Channel`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature` | Member slot or media deletion (`X-Media-Id`). |
-| `DELETE sync.php?account` | `X-Drop-Pubkey`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature` | Wipes caller slots, media blobs, and memberships (Lock Channel entries stay immune until `retain_until_quarter + 30d`). |
+| `DELETE sync.php?account` | `X-Drop-Pubkey`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature` | Wipes caller slots, mailbox files, media blobs, and memberships (Lock Channel entries stay immune until `retain_until_quarter + 30d`). |
+| `PUT sync.php?post_acl` | `X-Drop-Pubkey`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature`, Body: `{"salt_b64": ..., "ticket_hashes_hex": [...], "open_token_hashes_hex": [...]}` | Owner uploads mailbox salt + 16-byte SHA-256 ticket/open-token ACL. |
+| `GET sync.php?post_salt&slot=<hex64>` | – | Public lookup of a recipient's 16-byte mailbox salt (`Cache-Control: no-store`). |
+| `POST sync.php?post_deposit&slot=<hex64>` | `X-Post-Ticket`, Binary `PostBoxEntry` body | Public ticket-authenticated deposit into recipient's mailbox (`90d` TTL, fail-closed `507` quotas). |
+| `GET sync.php?post_inbox` | `X-Drop-Pubkey`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature`, optional `If-None-Match` | Owner pulls trimmed `HMPOST02` inbox container (`ETag` / `304 Not Modified`). |
+| `POST sync.php?post_ack` | `X-Drop-Pubkey`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature`, Body: `{"tags": [...]}` | Owner acknowledges and deletes processed inbox entry `tag16`s atomically. |
 | `PUT sync.php?members&channel=<name>` | `X-Drop-Pubkey`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature`, Body: `{"pubkeys": [...]}` | Admin updates member list (`card`, `wot`, `backup`, `post`, `media`, `lock`; `card_delta` and `backup_delta` inherit membership and pruning from `card` and `backup`). |
 | `PUT sync.php?admin_config` | `X-Drop-Pubkey`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature`, Body: `{"max_total_storage_mb": ..., "max_members": ..., "max_user_storage_mb": ...}` | Admin updates storage and member limits live and returns updated status JSON. |
 | `PUT sync.php?revoke` | `X-Drop-Pubkey`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature`, Body: signed `SyncRevocationNotice` or clear JSON | Admin publishes or clears `<read_url>/revocation.json` (`410 Gone` enforcement on locks). |

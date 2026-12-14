@@ -427,7 +427,7 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                     "post".to_string(),
                     ChannelQuotaConfig {
                         max_bytes: 262_144,
-                        ttl_days: 30,
+                        ttl_days: 90,
                         max_user_count: None,
                         max_user_bytes: None,
                     },

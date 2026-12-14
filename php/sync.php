@@ -23,7 +23,26 @@ if (!function_exists('sodium_crypto_sign_verify_detached') || !in_array('sha3-25
 define('HUMOCO_SYNC_PROTOCOL_VERSION', 1);
 define('HUMOCO_SYNC_SERVER_VERSION', '0.4.1');
 define('HUMOCO_SYNC_ADMIN_MEMBER_CHANNELS', ['card', 'wot', 'backup', 'post', 'media', 'lock']);
-define('HUMOCO_SYNC_INDEX_CHANNELS', ['card', 'card_delta', 'wot', 'post']);
+define('HUMOCO_SYNC_INDEX_CHANNELS', ['card', 'card_delta', 'wot']);
+
+define('HUMOCO_POST_INBOX_TTL_SECS', 90 * 86400);
+define('HUMOCO_POST_INBOX_MAX_ENTRIES', 32);
+define('HUMOCO_POST_INBOX_MAX_TOTAL_BYTES', 4 * 1024 * 1024);
+define('HUMOCO_POST_INBOX_MAX_ENTRY_BYTES', 524288);
+define('HUMOCO_POST_INBOX_PERSONAL_MAX_ENTRIES', 4);
+define('HUMOCO_POST_INBOX_PERSONAL_MAX_BYTES', 524288);
+define('HUMOCO_POST_INBOX_OPEN_TOKEN_MAX_ENTRIES', 8);
+define('HUMOCO_POST_INBOX_OPEN_TOKEN_MAX_BYTES', 1048576);
+define('HUMOCO_POST_ACL_MAX_TICKET_HASHES', 2000);
+define('HUMOCO_POST_ACL_MAX_OPEN_TOKEN_HASHES', 2);
+define('HUMOCO_POST_ACL_MAX_BODY_BYTES', 256 * 1024);
+define('HUMOCO_POST_ACK_MAX_TAGS', 64);
+define('HUMOCO_POST_SLOT_MAGIC', 'HMPOST02');
+define('HUMOCO_POST_DB_MAGIC', "HMPOSTDB1\0");
+define('HUMOCO_POST_ENTRY_HEADER_BYTES', 76);
+define('HUMOCO_POST_BOX_TIERS', [4096, 16384, 65536, 262144, 524202]);
+define('HUMOCO_POST_SOURCE_PERSONAL', 0);
+define('HUMOCO_POST_SOURCE_OPEN_TOKEN', 1);
 
 // Load configuration
 $configFile = __DIR__ . '/config.php';
@@ -131,7 +150,8 @@ function sync_atomic_write(string $path, string $bytes): bool {
 }
 
 $dataHtaccess = $dataDir . DIRECTORY_SEPARATOR . '.htaccess';
-if (!file_exists($dataHtaccess)) {
+$existingHtaccess = file_exists($dataHtaccess) ? @file_get_contents($dataHtaccess) : false;
+if (!file_exists($dataHtaccess) || !is_string($existingHtaccess) || !str_contains($existingHtaccess, 'post_acl')) {
     $htaccessContent = "# Disable PHP execution and script handlers in data directory\n"
         . "Options -Indexes\n\n"
         . "<IfModule mod_php7.c>\n"
@@ -146,8 +166,8 @@ if (!file_exists($dataHtaccess)) {
         . "    AddType application/octet-stream .bin .lock\n"
         . "    AddType application/json .json\n"
         . "</IfModule>\n\n"
-        . "# Deny direct access to lock and temporary files\n"
-        . "<FilesMatch \"^(\\..*|.*\\.tmp.*|.*\\.lockdir.*)\">\n"
+        . "# Deny direct access to lock, mailbox, and temporary files\n"
+        . "<FilesMatch \"^(\\..*|.*\\.tmp.*|.*\\.lockdir.*|.*\\.post_acl\\.php|.*\\.post\\.lock|.*\\.post\\.bin)\">\n"
         . "    <IfModule mod_authz_core.c>\n"
         . "        Require all denied\n"
         . "    </IfModule>\n"
@@ -631,6 +651,15 @@ if (!isset($state['used_bytes'])) {
             }
         }
     }
+    $existingAcls = glob($dataDir . DIRECTORY_SEPARATOR . '*.post_acl.php');
+    if ($existingAcls !== false) {
+        foreach ($existingAcls as $af) {
+            $sz = filesize($af);
+            if ($sz !== false) {
+                $totalUsed += $sz;
+            }
+        }
+    }
     $state['used_bytes'] = $totalUsed;
     $stateNeedsSave = true;
 }
@@ -868,43 +897,194 @@ function rebuild_index($dataDir, array $channels) {
     }
 }
 
+function sync_post_base64url_decode(string $raw): ?string {
+    if ($raw === '' || preg_match('/\A[A-Za-z0-9_-]+\z/', $raw) !== 1) {
+        return null;
+    }
+    $rem = strlen($raw) % 4;
+    if ($rem === 1) {
+        return null;
+    }
+    $padded = $rem > 0 ? $raw . str_repeat('=', 4 - $rem) : $raw;
+    $bin = base64_decode(strtr($padded, '-_', '+/'), true);
+    return ($bin === false) ? null : $bin;
+}
+
+function sync_post_base64url_encode(string $bin): string {
+    return rtrim(strtr(base64_encode($bin), '+/', '-_'), '=');
+}
+
+function sync_with_post_lock(string $dataDir, string $slotHex, callable $fn): mixed {
+    $lockPath = $dataDir . DIRECTORY_SEPARATOR . $slotHex . '.post.lock';
+    $fp = @fopen($lockPath, 'c+b');
+    if ($fp === false) {
+        throw new \RuntimeException('Failed to open post inbox lock file');
+    }
+    if (!flock($fp, LOCK_EX)) {
+        fclose($fp);
+        throw new \RuntimeException('Failed to lock post inbox lock file');
+    }
+    try {
+        return $fn();
+    } finally {
+        flock($fp, LOCK_UN);
+        fclose($fp);
+    }
+}
+
+function sync_decode_post_db(string $raw): ?array {
+    $len = strlen($raw);
+    if ($len < 12 || substr($raw, 0, 10) !== HUMOCO_POST_DB_MAGIC) {
+        return null;
+    }
+    $hdr = unpack('ncount', substr($raw, 10, 2));
+    $count = $hdr['count'];
+    $pos = 12;
+    $entries = [];
+    for ($i = 0; $i < $count; $i++) {
+        if ($pos + 29 > $len) {
+            return null;
+        }
+        $meta = unpack('Jreceived_at/Csource_kind', substr($raw, $pos, 9));
+        $sourceHash16 = substr($raw, $pos + 9, 16);
+        $lenData = unpack('Nraw_len', substr($raw, $pos + 25, 4));
+        $rawLen = $lenData['raw_len'];
+        $pos += 29;
+        if ($rawLen < HUMOCO_POST_ENTRY_HEADER_BYTES || $pos + $rawLen > $len) {
+            return null;
+        }
+        $rawEntry = substr($raw, $pos, $rawLen);
+        $pos += $rawLen;
+        $entries[] = [
+            'received_at'   => (int)$meta['received_at'],
+            'source_kind'   => (int)$meta['source_kind'],
+            'source_hash16' => $sourceHash16,
+            'tag16'         => substr($rawEntry, 56, 16),
+            'raw_entry'     => $rawEntry,
+        ];
+    }
+    if ($pos !== $len) {
+        return null;
+    }
+    return $entries;
+}
+
+function sync_encode_post_db(array $entries): string {
+    $out = HUMOCO_POST_DB_MAGIC . pack('n', count($entries));
+    foreach ($entries as $e) {
+        $out .= pack('JC', (int)$e['received_at'], (int)$e['source_kind'])
+            . $e['source_hash16']
+            . pack('N', strlen($e['raw_entry']))
+            . $e['raw_entry'];
+    }
+    return $out;
+}
+
+function sync_prune_post_entries(array &$entries, int $now): bool {
+    $kept = [];
+    $pruned = false;
+    foreach ($entries as $e) {
+        if ($now >= $e['received_at'] && ($now - $e['received_at']) >= HUMOCO_POST_INBOX_TTL_SECS) {
+            $pruned = true;
+            continue;
+        }
+        $kept[] = $e;
+    }
+    if ($pruned) {
+        $entries = $kept;
+    }
+    return $pruned;
+}
+
+function sync_read_post_acl_file(string $aclPath): ?array {
+    if (!is_file($aclPath)) {
+        return null;
+    }
+    $raw = @file_get_contents($aclPath);
+    if ($raw === false || strlen($raw) <= 28) {
+        return null;
+    }
+    $decoded = json_decode(substr($raw, 28), true);
+    if (!is_array($decoded) || !isset($decoded['salt_hex'], $decoded['ticket_hashes_hex'], $decoded['open_token_hashes_hex'])) {
+        return null;
+    }
+    return $decoded;
+}
+
+function sync_respond_json_error(int $statusCode, $lockFp, ?string $stateFile, ?array $state, string $msg, array $commonHeaders): never {
+    $payload = json_encode(['error' => $msg], JSON_UNESCAPED_SLASHES);
+    $hdrs = array_merge($commonHeaders, ['Content-Type' => 'application/json; charset=utf-8']);
+    if ($stateFile !== null && $state !== null) {
+        sync_save_and_respond($statusCode, $lockFp, $stateFile, $state, $payload, $hdrs);
+    }
+    sync_respond($statusCode, $lockFp, $payload, $hdrs);
+}
+
 // Lazy prune expired slots
 function lazy_prune_slots($dataDir, array $channels, array &$state, $now) {
     $binFiles = glob($dataDir . DIRECTORY_SEPARATOR . '*.*.bin');
-    if ($binFiles === false || empty($binFiles)) {
-        return;
-    }
-    $changed = false;
-    foreach ($binFiles as $file) {
-        $base = basename($file);
-        $parsed = parse_slot_filename($base);
-        if ($parsed === null) {
-            continue;
-        }
-        $id = $parsed['id'];
-        $ch = $parsed['channel'];
-        if (!isset($channels[$ch]['ttl_days'])) {
-            continue;
-        }
-        $ttlDays = (int)$channels[$ch]['ttl_days'];
-        if ($ttlDays <= 0) {
-            continue;
-        }
-        clearstatcache(true, $file);
-        $mtime = filemtime($file);
-        if ($mtime !== false && ($now - $mtime > $ttlDays * 86400)) {
-            $size = filesize($file);
-            @unlink($file);
-            if ($size !== false) {
-                $state['used_bytes'] = max(0, $state['used_bytes'] - $size);
+    if ($binFiles !== false && !empty($binFiles)) {
+        $changed = false;
+        foreach ($binFiles as $file) {
+            $base = basename($file);
+            $parsed = parse_slot_filename($base);
+            if ($parsed === null) {
+                continue;
             }
-            if ($ch === 'media') {
-                if (isset($state['media_blobs'][$id])) {
-                    unset($state['media_blobs'][$id]);
+            $id = $parsed['id'];
+            $ch = $parsed['channel'];
+            if ($ch === 'post') {
+                sync_with_post_lock($dataDir, $id, static function () use ($file, &$state, $now) {
+                    $raw = @file_get_contents($file);
+                    if ($raw === false) {
+                        return;
+                    }
+                    $entries = sync_decode_post_db($raw);
+                    if ($entries === null) {
+                        return;
+                    }
+                    if (!sync_prune_post_entries($entries, (int)$now)) {
+                        return;
+                    }
+                    $oldSz = strlen($raw);
+                    if (empty($entries)) {
+                        @unlink($file);
+                        $state['used_bytes'] = max(0, $state['used_bytes'] - $oldSz);
+                    } else {
+                        $newRaw = sync_encode_post_db($entries);
+                        if (sync_atomic_write($file, $newRaw)) {
+                            $state['used_bytes'] = max(0, $state['used_bytes'] + (strlen($newRaw) - $oldSz));
+                        }
+                    }
+                });
+                continue;
+            }
+            if (!isset($channels[$ch]['ttl_days'])) {
+                continue;
+            }
+            $ttlDays = (int)$channels[$ch]['ttl_days'];
+            if ($ttlDays <= 0) {
+                continue;
+            }
+            clearstatcache(true, $file);
+            $mtime = filemtime($file);
+            if ($mtime !== false && ($now - $mtime > $ttlDays * 86400)) {
+                $size = filesize($file);
+                @unlink($file);
+                if ($size !== false) {
+                    $state['used_bytes'] = max(0, $state['used_bytes'] - $size);
                 }
-            } else {
-                $changed = true;
+                if ($ch === 'media') {
+                    if (isset($state['media_blobs'][$id])) {
+                        unset($state['media_blobs'][$id]);
+                    }
+                } else {
+                    $changed = true;
+                }
             }
+        }
+        if ($changed) {
+            rebuild_index($dataDir, $channels);
         }
     }
     // Clean up any entries in $state['media_blobs'] whose file <data_dir>/<id>.media.bin no longer exists on disk
@@ -917,9 +1097,6 @@ function lazy_prune_slots($dataDir, array $channels, array &$state, $now) {
                 unset($state['media_blobs'][$mId]);
             }
         }
-    }
-    if ($changed) {
-        rebuild_index($dataDir, $channels);
     }
 }
 
@@ -993,11 +1170,21 @@ function ensure_user_quota_with_media_eviction($dataDir, array &$state, $pubkey,
                 continue;
             }
             $parsed = parse_slot_filename($base);
-            if ($parsed !== null && $parsed['id'] === $pubkey && $parsed['channel'] !== 'media') {
+            if ($parsed !== null && $parsed['id'] === $pubkey && $parsed['channel'] !== 'media' && $parsed['channel'] !== 'post') {
                 $sz = filesize($uf);
                 if ($sz !== false) {
                     $userNonMedia += $sz;
                 }
+            }
+        }
+    }
+    $aclFileBase = $pubkey . '.post_acl.php';
+    if ($skipSlotBase !== $aclFileBase) {
+        $aclPath = $dataDir . DIRECTORY_SEPARATOR . $aclFileBase;
+        if (is_file($aclPath)) {
+            $sz = filesize($aclPath);
+            if ($sz !== false) {
+                $userNonMedia += $sz;
             }
         }
     }
@@ -1365,7 +1552,7 @@ if ($method === 'HEAD' && empty($_GET)) {
                         $respHeaders['ETag'] = '"' . $mediaEtag . '"';
                     }
                 }
-            } else {
+            } elseif ($channel !== 'post') {
                 $slotPath = $dataDir . DIRECTORY_SEPARATOR . build_slot_filename($pubkey, $channel);
                 $occupied = false;
                 $slotEtag = null;
@@ -1469,7 +1656,26 @@ if ($method === 'PUT' && isset($_GET['members']) && empty(array_diff(array_keys(
         $pruneChannels = ($channel === 'card')
             ? ['card', 'card_delta']
             : (($channel === 'backup') ? ['backup', 'backup_delta'] : [$channel]);
-        if ($channel !== 'media') {
+        if ($channel === 'post') {
+            $memberSet = array_flip($newMemberPubkeys);
+            foreach (['*.post.bin', '*.post_acl.php', '*.post.lock'] as $pat) {
+                $existingPost = glob($dataDir . DIRECTORY_SEPARATOR . $pat);
+                if ($existingPost !== false) {
+                    foreach ($existingPost as $pFile) {
+                        $bName = basename($pFile);
+                        $dot = strpos($bName, '.');
+                        $pk = ($dot !== false) ? substr($bName, 0, $dot) : '';
+                        if (preg_match('/\A[0-9a-f]{64}\z/', $pk) === 1 && !isset($memberSet[$pk])) {
+                            $sz = filesize($pFile);
+                            @unlink($pFile);
+                            if ($sz !== false && !str_ends_with($bName, '.post.lock')) {
+                                $state['used_bytes'] = max(0, $state['used_bytes'] - $sz);
+                            }
+                        }
+                    }
+                }
+            }
+        } elseif ($channel !== 'media') {
             $memberSet = array_flip($newMemberPubkeys);
             foreach ($pruneChannels as $pCh) {
                 $existingSlots = glob($dataDir . DIRECTORY_SEPARATOR . '*.' . $pCh . '.bin');
@@ -1828,6 +2034,13 @@ if ($method === 'PUT' && empty($_GET)) {
     $channel = isset($_SERVER['HTTP_X_CHANNEL']) ? trim((string)$_SERVER['HTTP_X_CHANNEL']) : '';
     if (!preg_match('/\A[a-z0-9_]{1,32}\z/', $channel) || !isset($channels[$channel])) {
         sync_respond(400, $lockFp, 'Bad Request: Missing or invalid X-Channel', $commonHeaders);
+    }
+    if ($channel === 'post') {
+        sync_fail_ip_and_respond(400, $lockFp, "Bad Request: Channel 'post' uses ?post_ack", $commonHeaders);
+    }
+
+    if ($channel === 'post') {
+        sync_fail_ip_and_respond(400, $lockFp, "Bad Request: Channel 'post' uses ?post_acl and ?post_deposit", $commonHeaders);
     }
 
     if ($channel !== 'media' && isset($_SERVER['HTTP_X_MEDIA_ID']) && trim((string)$_SERVER['HTTP_X_MEDIA_ID']) !== '') {
@@ -2251,6 +2464,16 @@ if ($method === 'DELETE' && isset($_GET['account']) && count($_GET) === 1) {
             }
         }
     }
+    foreach (['.post_acl.php', '.post.lock'] as $postSuffix) {
+        $pFile = $dataDir . DIRECTORY_SEPARATOR . $pubkey . $postSuffix;
+        if (is_file($pFile)) {
+            $sz = filesize($pFile);
+            @unlink($pFile);
+            if ($sz !== false && $postSuffix === '.post_acl.php') {
+                $state['used_bytes'] = max(0, $state['used_bytes'] - $sz);
+            }
+        }
+    }
 
     if (isset($state['media_blobs']) && is_array($state['media_blobs'])) {
         foreach ($state['media_blobs'] as $mId => $mInfo) {
@@ -2294,6 +2517,9 @@ if ($method === 'DELETE' && empty($_GET)) {
     $channel = isset($_SERVER['HTTP_X_CHANNEL']) ? trim((string)$_SERVER['HTTP_X_CHANNEL']) : '';
     if (!preg_match('/\A[a-z0-9_]{1,32}\z/', $channel) || !isset($channels[$channel])) {
         sync_respond(400, $lockFp, 'Bad Request: Missing or invalid X-Channel', $commonHeaders);
+    }
+    if ($channel === 'post') {
+        sync_fail_ip_and_respond(400, $lockFp, "Bad Request: Channel 'post' uses ?post_ack", $commonHeaders);
     }
 
     $pubkey = isset($_SERVER['HTTP_X_DROP_PUBKEY']) ? strtolower(trim((string)$_SERVER['HTTP_X_DROP_PUBKEY'])) : '';
@@ -2446,6 +2672,554 @@ if ($method === 'DELETE' && empty($_GET)) {
     sync_save_and_respond(200, $lockFp, $stateFile, $state, json_encode([
         'status'  => 'ok',
         'channel' => $channel,
+    ], JSON_UNESCAPED_SLASHES), array_merge($commonHeaders, [
+        'Content-Type' => 'application/json; charset=utf-8',
+    ]));
+}
+
+// =========================================================================
+// MAILBOX ROUTE A: PUT sync.php?post_acl (Owner Upload Post Inbox ACL)
+// =========================================================================
+if ($method === 'PUT' && isset($_GET['post_acl']) && count($_GET) === 1) {
+    respond_if_revoked($state, $now, $lockFp, $commonHeaders);
+
+    $pubkey = isset($_SERVER['HTTP_X_DROP_PUBKEY']) ? strtolower(trim((string)$_SERVER['HTTP_X_DROP_PUBKEY'])) : '';
+    $timestampRaw = isset($_SERVER['HTTP_X_DROP_TIMESTAMP']) ? trim((string)$_SERVER['HTTP_X_DROP_TIMESTAMP']) : '';
+    $nonce = isset($_SERVER['HTTP_X_DROP_NONCE']) ? strtolower(trim((string)$_SERVER['HTTP_X_DROP_NONCE'])) : '';
+    $signature = isset($_SERVER['HTTP_X_DROP_SIGNATURE']) ? strtolower(trim((string)$_SERVER['HTTP_X_DROP_SIGNATURE'])) : '';
+
+    if ($timestampRaw === '' || !sync_is_int_timestamp($timestampRaw) || !preg_match('/\A[0-9a-f]{32}\z/', $nonce) || !preg_match('/\A[0-9a-f]{128}\z/', $signature) || !preg_match('/\A[0-9a-f]{64}\z/', $pubkey)) {
+        sync_fail_ip_and_respond(400, $lockFp, 'Bad Request: Invalid auth headers', $commonHeaders);
+    }
+    $timestamp = (int)$timestampRaw;
+    if (abs($now - $timestamp) > 60) {
+        sync_fail_ip_and_respond(401, $lockFp, 'Unauthorized: Timestamp outside allowed window', $commonHeaders);
+    }
+
+    $rawBody = sync_read_bounded_body(HUMOCO_POST_ACL_MAX_BODY_BYTES, $lockFp, $commonHeaders, 'Payload Too Large: post_acl exceeds limit');
+    $canonicalMsg = "HUMOCO-DROP-REQ-V1\nPUT\npost_acl\n{$timestamp}\n{$nonce}\n" . hash('sha256', $rawBody);
+    if (!verify_ed25519_detached($signature, $canonicalMsg, $pubkey)) {
+        sync_fail_ip_and_respond(401, $lockFp, 'Unauthorized: Invalid request signature', $commonHeaders);
+    }
+    if (!isset($channels['post']) || !in_array($pubkey, load_channel_members($configFile, 'post'), true)) {
+        sync_consume_ip_token_and_respond(403, $lockFp, 'Forbidden', $commonHeaders);
+    }
+    sync_check_member_ratelimit($disableRateLimit, $lockFp, $stateFile, $state, $pubkey, $now, $commonHeaders);
+    if (isset($state['nonces'][$nonce])) {
+        sync_save_and_respond(409, $lockFp, $stateFile, $state, 'Conflict: Replay detected', $commonHeaders);
+    }
+    $state['nonces'][$nonce] = $now;
+
+    $req = lock_json_decode_strict($rawBody, $jsonOk);
+    if (!$jsonOk || !is_array($req) || array_diff(array_keys($req), ['salt_b64', 'ticket_hashes_hex', 'open_token_hashes_hex']) !== []
+        || !isset($req['salt_b64'], $req['ticket_hashes_hex'], $req['open_token_hashes_hex'])
+        || !is_string($req['salt_b64'])
+        || !is_array($req['ticket_hashes_hex']) || !array_is_list($req['ticket_hashes_hex'])
+        || !is_array($req['open_token_hashes_hex']) || !array_is_list($req['open_token_hashes_hex'])) {
+        sync_respond_json_error(400, $lockFp, $stateFile, $state, 'Invalid post_acl JSON', $commonHeaders);
+    }
+    $saltRaw = (strlen($req['salt_b64']) === 22) ? sync_post_base64url_decode($req['salt_b64']) : null;
+    if ($saltRaw === null || strlen($saltRaw) !== 16) {
+        sync_respond_json_error(400, $lockFp, $stateFile, $state, 'salt_b64 must decode to 16 bytes', $commonHeaders);
+    }
+    if (count($req['ticket_hashes_hex']) > HUMOCO_POST_ACL_MAX_TICKET_HASHES) {
+        sync_respond_json_error(400, $lockFp, $stateFile, $state, 'Too many ticket_hashes_hex (max 2000)', $commonHeaders);
+    }
+    if (count($req['open_token_hashes_hex']) > HUMOCO_POST_ACL_MAX_OPEN_TOKEN_HASHES) {
+        sync_respond_json_error(400, $lockFp, $stateFile, $state, 'Too many open_token_hashes_hex (max 2)', $commonHeaders);
+    }
+
+    $ticketSet = [];
+    foreach ($req['ticket_hashes_hex'] as $h) {
+        if (!is_string($h)) {
+            sync_respond_json_error(400, $lockFp, $stateFile, $state, 'Invalid hex identifier', $commonHeaders);
+        }
+        $tr = trim($h);
+        if (preg_match('/\A[0-9a-fA-F]{32}\z/', $tr) !== 1) {
+            sync_respond_json_error(400, $lockFp, $stateFile, $state, 'Invalid hex identifier length or chars', $commonHeaders);
+        }
+        $ticketSet[strtolower($tr)] = true;
+    }
+    $ticketHashes = array_keys($ticketSet);
+    sort($ticketHashes, SORT_STRING);
+
+    $openSet = [];
+    $openHashes = [];
+    foreach ($req['open_token_hashes_hex'] as $h) {
+        if (!is_string($h)) {
+            sync_respond_json_error(400, $lockFp, $stateFile, $state, 'Invalid hex identifier', $commonHeaders);
+        }
+        $tr = trim($h);
+        if (preg_match('/\A[0-9a-fA-F]{32}\z/', $tr) !== 1) {
+            sync_respond_json_error(400, $lockFp, $stateFile, $state, 'Invalid hex identifier length or chars', $commonHeaders);
+        }
+        $low = strtolower($tr);
+        if (!isset($openSet[$low])) {
+            $openSet[$low] = true;
+            $openHashes[] = $low;
+        }
+    }
+
+    $aclPayload = json_encode([
+        'salt_hex'              => bin2hex($saltRaw),
+        'ticket_hashes_hex'     => $ticketHashes,
+        'open_token_hashes_hex' => $openHashes,
+        'updated_at'            => $now,
+    ], JSON_UNESCAPED_SLASHES);
+    if ($aclPayload === false) {
+        sync_respond_json_error(500, $lockFp, $stateFile, $state, 'Failed to serialize post_acl', $commonHeaders);
+    }
+    $aclFileContent = "<?php __halt_compiler(); ?>\n" . $aclPayload;
+    $aclPath = $dataDir . DIRECTORY_SEPARATOR . $pubkey . '.post_acl.php';
+    $oldAclSize = is_file($aclPath) ? (filesize($aclPath) ?: 0) : 0;
+    $newAclSize = strlen($aclFileContent);
+    $deltaAcl = $newAclSize - $oldAclSize;
+
+    $totalAllMediaBytes = 0;
+    if (isset($state['media_blobs']) && is_array($state['media_blobs'])) {
+        foreach ($state['media_blobs'] as $mId => $mInfo) {
+            $mFile = $dataDir . DIRECTORY_SEPARATOR . $mId . '.media.bin';
+            $totalAllMediaBytes += file_exists($mFile) ? (filesize($mFile) ?: 0) : (int)($mInfo['size'] ?? 0);
+        }
+    }
+    if ($deltaAcl > 0) {
+        if (($state['used_bytes'] - $totalAllMediaBytes) + $deltaAcl > $maxTotalBytes) {
+            sync_respond_json_error(507, $lockFp, $stateFile, $state, 'Global sync quota exceeded', $commonHeaders);
+        }
+        if (!ensure_user_quota_with_media_eviction($dataDir, $state, $pubkey, $newAclSize, $maxUserBytesLimit, $pubkey . '.post_acl.php')) {
+            sync_respond_json_error(507, $lockFp, $stateFile, $state, 'Account total quota exceeded', $commonHeaders);
+        }
+        if ($state['used_bytes'] + $deltaAcl > $maxTotalBytes && !evict_oldest_media_for_space($dataDir, $state, $deltaAcl, $maxTotalBytes)) {
+            sync_respond_json_error(507, $lockFp, $stateFile, $state, 'Global sync quota exceeded', $commonHeaders);
+        }
+    }
+
+    if (!sync_atomic_write($aclPath, $aclFileContent)) {
+        sync_respond_json_error(500, $lockFp, $stateFile, $state, 'Failed to persist post_acl', $commonHeaders);
+    }
+    $state['used_bytes'] = max(0, $state['used_bytes'] + $deltaAcl);
+
+    sync_save_and_respond(200, $lockFp, $stateFile, $state, json_encode([
+        'status'            => 'ok',
+        'ticket_hashes'     => count($ticketHashes),
+        'open_token_hashes' => count($openHashes),
+    ], JSON_UNESCAPED_SLASHES), array_merge($commonHeaders, [
+        'Content-Type' => 'application/json; charset=utf-8',
+    ]));
+}
+
+// =========================================================================
+// MAILBOX ROUTE B: GET sync.php?post_salt&slot=<hex64> (Public Salt Fetch)
+// =========================================================================
+if ($method === 'GET' && isset($_GET['post_salt'], $_GET['slot']) && count($_GET) === 2) {
+    if (!$disableRateLimit) {
+        if (ip_is_locked($bucket, $now)) {
+            sync_respond(429, $lockFp, 'Too Many Requests', array_merge($commonHeaders, ['Retry-After' => '900']));
+        }
+        if ($bucket['tokens'] < 1.0) {
+            write_ip_bucket($rlFp, $ipBucketIdx, $bucket);
+            sync_respond(429, $lockFp, 'Too Many Requests', array_merge($commonHeaders, ['Retry-After' => '2']));
+        }
+        $bucket['tokens'] -= 1.0;
+        write_ip_bucket($rlFp, $ipBucketIdx, $bucket);
+    }
+
+    $rawSlot = is_string($_GET['slot']) ? $_GET['slot'] : '';
+    if (preg_match('/\A[0-9a-f]{64}\z/', $rawSlot) !== 1) {
+        sync_respond_json_error(400, $lockFp, null, null, 'Missing or invalid lowercase slot parameter', $commonHeaders);
+    }
+    if (!isset($channels['post']) || !in_array($rawSlot, load_channel_members($configFile, 'post'), true)) {
+        sync_respond_json_error(404, $lockFp, null, null, 'Post inbox ACL not found', $commonHeaders);
+    }
+    $acl = sync_read_post_acl_file($dataDir . DIRECTORY_SEPARATOR . $rawSlot . '.post_acl.php');
+    if ($acl === null || !preg_match('/\A[0-9a-f]{32}\z/', (string)$acl['salt_hex'])) {
+        sync_respond_json_error(404, $lockFp, null, null, 'Post inbox ACL not found', $commonHeaders);
+    }
+    $saltBin = hex2bin($acl['salt_hex']);
+    if ($saltBin === false || strlen($saltBin) !== 16) {
+        sync_respond_json_error(500, $lockFp, null, null, 'Corrupt stored post_acl salt', $commonHeaders);
+    }
+    sync_respond(200, $lockFp, json_encode([
+        'salt_b64'        => sync_post_base64url_encode($saltBin),
+        'max_entry_bytes' => HUMOCO_POST_INBOX_MAX_ENTRY_BYTES,
+    ], JSON_UNESCAPED_SLASHES), array_merge($commonHeaders, [
+        'Content-Type'  => 'application/json; charset=utf-8',
+        'Cache-Control' => 'no-store',
+    ]));
+}
+
+// =========================================================================
+// MAILBOX ROUTE C: POST sync.php?post_deposit&slot=<hex64> (Public Ticket Deposit)
+// =========================================================================
+if ($method === 'POST' && isset($_GET['post_deposit'], $_GET['slot']) && count($_GET) === 2) {
+    respond_if_revoked($state, $now, $lockFp, $commonHeaders);
+    if (!$disableRateLimit) {
+        if (ip_is_locked($bucket, $now)) {
+            sync_respond(429, $lockFp, 'Too Many Requests', array_merge($commonHeaders, ['Retry-After' => '900']));
+        }
+        if ($bucket['tokens'] < 1.0) {
+            write_ip_bucket($rlFp, $ipBucketIdx, $bucket);
+            sync_respond(429, $lockFp, 'Too Many Requests', array_merge($commonHeaders, ['Retry-After' => '2']));
+        }
+        $bucket['tokens'] -= 1.0;
+        write_ip_bucket($rlFp, $ipBucketIdx, $bucket);
+    }
+
+    $rawSlot = is_string($_GET['slot']) ? $_GET['slot'] : '';
+    if (preg_match('/\A[0-9a-f]{64}\z/', $rawSlot) !== 1) {
+        sync_respond_json_error(400, $lockFp, null, null, 'Missing or invalid lowercase slot parameter', $commonHeaders);
+    }
+
+    $rawEntry = sync_read_bounded_body(HUMOCO_POST_INBOX_MAX_ENTRY_BYTES, $lockFp, $commonHeaders, 'Payload too large');
+    if ($rawEntry === '') {
+        sync_respond_json_error(400, $lockFp, null, null, 'Empty payload', $commonHeaders);
+    }
+
+    if (!isset($channels['post']) || !in_array($rawSlot, load_channel_members($configFile, 'post'), true)) {
+        sync_respond_json_error(403, $lockFp, null, null, 'Forbidden', $commonHeaders);
+    }
+    $acl = sync_read_post_acl_file($dataDir . DIRECTORY_SEPARATOR . $rawSlot . '.post_acl.php');
+    if ($acl === null) {
+        sync_respond_json_error(403, $lockFp, null, null, 'Forbidden', $commonHeaders);
+    }
+
+    $rawTicketHdr = isset($_SERVER['HTTP_X_POST_TICKET']) ? trim((string)$_SERVER['HTTP_X_POST_TICKET']) : '';
+    $ticketBytes = null;
+    if ($rawTicketHdr !== '') {
+        $tLen = strlen($rawTicketHdr);
+        if (($tLen === 32 || $tLen === 64) && preg_match('/\A[0-9a-fA-F]+\z/', $rawTicketHdr) === 1) {
+            $ticketBytes = hex2bin($rawTicketHdr);
+        } else {
+            $ticketBytes = sync_post_base64url_decode($rawTicketHdr);
+        }
+    }
+    if (!is_string($ticketBytes) || strlen($ticketBytes) < 16 || strlen($ticketBytes) > 64) {
+        sync_respond_json_error(403, $lockFp, null, null, 'Forbidden', $commonHeaders);
+    }
+
+    $hash16Bin = substr(hash('sha256', $ticketBytes, true), 0, 16);
+    $hash16Hex = bin2hex($hash16Bin);
+    $matchedPersonal = false;
+    foreach ($acl['ticket_hashes_hex'] as $cand) {
+        if (is_string($cand) && strlen($cand) === 32 && hash_equals($cand, $hash16Hex)) {
+            $matchedPersonal = true;
+        }
+    }
+    $matchedOpen = false;
+    foreach ($acl['open_token_hashes_hex'] as $cand) {
+        if (is_string($cand) && strlen($cand) === 32 && hash_equals($cand, $hash16Hex)) {
+            $matchedOpen = true;
+        }
+    }
+    if (!$matchedPersonal && !$matchedOpen) {
+        sync_respond_json_error(403, $lockFp, null, null, 'Forbidden', $commonHeaders);
+    }
+    $sourceKind = $matchedPersonal ? HUMOCO_POST_SOURCE_PERSONAL : HUMOCO_POST_SOURCE_OPEN_TOKEN;
+
+    if (strlen($rawEntry) < HUMOCO_POST_ENTRY_HEADER_BYTES) {
+        sync_respond_json_error(400, $lockFp, null, null, 'PostBoxEntry shorter than 76-byte header', $commonHeaders);
+    }
+    $ctLenData = unpack('Nct_len', substr($rawEntry, 72, 4));
+    $ctLen = $ctLenData['ct_len'];
+    if (!in_array($ctLen, HUMOCO_POST_BOX_TIERS, true) || strlen($rawEntry) !== HUMOCO_POST_ENTRY_HEADER_BYTES + $ctLen) {
+        sync_respond_json_error(400, $lockFp, null, null, 'PostBoxEntry ct_len or length mismatch', $commonHeaders);
+    }
+    $tag16 = substr($rawEntry, 56, 16);
+
+    $depositResult = sync_with_post_lock($dataDir, $rawSlot, static function () use (
+        $dataDir, $rawSlot, $rawEntry, $sourceKind, $hash16Bin, $tag16, $now, &$state, $maxTotalBytes
+    ) {
+        $inboxFile = $dataDir . DIRECTORY_SEPARATOR . $rawSlot . '.post.bin';
+        $oldFileBytes = is_file($inboxFile) ? (filesize($inboxFile) ?: 0) : 0;
+        $entries = [];
+        if (is_file($inboxFile)) {
+            $rawDb = @file_get_contents($inboxFile);
+            if ($rawDb === false) {
+                return ['status' => 500, 'error' => 'Failed to read inbox'];
+            }
+            $decoded = sync_decode_post_db($rawDb);
+            if ($decoded === null) {
+                return ['status' => 500, 'error' => 'Corrupt post inbox file'];
+            }
+            $entries = $decoded;
+        }
+        $pruned = sync_prune_post_entries($entries, (int)$now);
+
+        foreach ($entries as $e) {
+            if ($e['tag16'] === $tag16) {
+                if ($pruned) {
+                    if (empty($entries)) {
+                        @unlink($inboxFile);
+                        $state['used_bytes'] = max(0, $state['used_bytes'] - $oldFileBytes);
+                    } else {
+                        $enc = sync_encode_post_db($entries);
+                        if (sync_atomic_write($inboxFile, $enc)) {
+                            $state['used_bytes'] = max(0, $state['used_bytes'] + (strlen($enc) - $oldFileBytes));
+                        }
+                    }
+                }
+                return ['status' => 200, 'idempotent' => true, 'tag' => bin2hex($tag16)];
+            }
+        }
+
+        $curTotalBytes = 0;
+        foreach ($entries as $e) {
+            $curTotalBytes += strlen($e['raw_entry']);
+        }
+        $entryLen = strlen($rawEntry);
+        if (count($entries) >= HUMOCO_POST_INBOX_MAX_ENTRIES || ($curTotalBytes + $entryLen) > HUMOCO_POST_INBOX_MAX_TOTAL_BYTES) {
+            return ['status' => 507, 'error' => 'inbox_full'];
+        }
+
+        if ($sourceKind === HUMOCO_POST_SOURCE_PERSONAL) {
+            $pCount = 0;
+            $pBytes = 0;
+            foreach ($entries as $e) {
+                if ($e['source_kind'] === HUMOCO_POST_SOURCE_PERSONAL && $e['source_hash16'] === $hash16Bin) {
+                    $pCount++;
+                    $pBytes += strlen($e['raw_entry']);
+                }
+            }
+            if ($pCount >= HUMOCO_POST_INBOX_PERSONAL_MAX_ENTRIES || ($pBytes + $entryLen) > HUMOCO_POST_INBOX_PERSONAL_MAX_BYTES) {
+                return ['status' => 507, 'error' => 'ticket_quota_exceeded'];
+            }
+        } else {
+            $oCount = 0;
+            $oBytes = 0;
+            foreach ($entries as $e) {
+                if ($e['source_kind'] === HUMOCO_POST_SOURCE_OPEN_TOKEN) {
+                    $oCount++;
+                    $oBytes += strlen($e['raw_entry']);
+                }
+            }
+            if ($oCount >= HUMOCO_POST_INBOX_OPEN_TOKEN_MAX_ENTRIES || ($oBytes + $entryLen) > HUMOCO_POST_INBOX_OPEN_TOKEN_MAX_BYTES) {
+                return ['status' => 507, 'error' => 'ticket_quota_exceeded'];
+            }
+        }
+
+        $entries[] = [
+            'received_at'   => (int)$now,
+            'source_kind'   => $sourceKind,
+            'source_hash16' => $hash16Bin,
+            'tag16'         => $tag16,
+            'raw_entry'     => $rawEntry,
+        ];
+        $encoded = sync_encode_post_db($entries);
+        $deltaBytes = strlen($encoded) - $oldFileBytes;
+
+        $totalAllMediaBytes = 0;
+        if (isset($state['media_blobs']) && is_array($state['media_blobs'])) {
+            foreach ($state['media_blobs'] as $mId => $mInfo) {
+                $mFile = $dataDir . DIRECTORY_SEPARATOR . $mId . '.media.bin';
+                $totalAllMediaBytes += file_exists($mFile) ? (filesize($mFile) ?: 0) : (int)($mInfo['size'] ?? 0);
+            }
+        }
+        if ($deltaBytes > 0) {
+            if (($state['used_bytes'] - $totalAllMediaBytes) + $deltaBytes > $maxTotalBytes) {
+                return ['status' => 507, 'error' => 'inbox_full'];
+            }
+            if ($state['used_bytes'] + $deltaBytes > $maxTotalBytes && !evict_oldest_media_for_space($dataDir, $state, $deltaBytes, $maxTotalBytes)) {
+                return ['status' => 507, 'error' => 'inbox_full'];
+            }
+        }
+
+        if (!sync_atomic_write($inboxFile, $encoded)) {
+            return ['status' => 500, 'error' => 'Failed to persist post inbox'];
+        }
+        $state['used_bytes'] = max(0, $state['used_bytes'] + $deltaBytes);
+        return ['status' => 200, 'idempotent' => false, 'tag' => bin2hex($tag16)];
+    });
+
+    if ($depositResult['status'] !== 200) {
+        sync_respond_json_error($depositResult['status'], $lockFp, $stateFile, $state, $depositResult['error'], $commonHeaders);
+    }
+    sync_save_and_respond(200, $lockFp, $stateFile, $state, json_encode([
+        'status'     => 'ok',
+        'tag'        => $depositResult['tag'],
+        'idempotent' => $depositResult['idempotent'],
+    ], JSON_UNESCAPED_SLASHES), array_merge($commonHeaders, [
+        'Content-Type' => 'application/json; charset=utf-8',
+    ]));
+}
+
+// =========================================================================
+// MAILBOX ROUTE D: GET sync.php?post_inbox (Owner Pull Post Inbox HMPOST02)
+// =========================================================================
+if ($method === 'GET' && isset($_GET['post_inbox']) && count($_GET) === 1) {
+    $pubkey = isset($_SERVER['HTTP_X_DROP_PUBKEY']) ? strtolower(trim((string)$_SERVER['HTTP_X_DROP_PUBKEY'])) : '';
+    $timestampRaw = isset($_SERVER['HTTP_X_DROP_TIMESTAMP']) ? trim((string)$_SERVER['HTTP_X_DROP_TIMESTAMP']) : '';
+    $nonce = isset($_SERVER['HTTP_X_DROP_NONCE']) ? strtolower(trim((string)$_SERVER['HTTP_X_DROP_NONCE'])) : '';
+    $signature = isset($_SERVER['HTTP_X_DROP_SIGNATURE']) ? strtolower(trim((string)$_SERVER['HTTP_X_DROP_SIGNATURE'])) : '';
+
+    if ($timestampRaw === '' || !sync_is_int_timestamp($timestampRaw) || !preg_match('/\A[0-9a-f]{32}\z/', $nonce) || !preg_match('/\A[0-9a-f]{128}\z/', $signature) || !preg_match('/\A[0-9a-f]{64}\z/', $pubkey)) {
+        sync_fail_ip_and_respond(400, $lockFp, 'Bad Request: Invalid auth headers', $commonHeaders);
+    }
+    $timestamp = (int)$timestampRaw;
+    if (abs($now - $timestamp) > 60) {
+        sync_fail_ip_and_respond(401, $lockFp, 'Unauthorized: Timestamp outside allowed window', $commonHeaders);
+    }
+    $rawBody = sync_read_bounded_body(16, $lockFp, $commonHeaders, 'GET ?post_inbox body must be empty');
+    if ($rawBody !== '') {
+        sync_respond_json_error(400, $lockFp, null, null, 'GET ?post_inbox body must be empty', $commonHeaders);
+    }
+    $canonicalMsg = "HUMOCO-DROP-REQ-V1\nGET\npost_inbox\n{$timestamp}\n{$nonce}\n" . hash('sha256', '');
+    if (!verify_ed25519_detached($signature, $canonicalMsg, $pubkey)) {
+        sync_fail_ip_and_respond(401, $lockFp, 'Unauthorized: Invalid request signature', $commonHeaders);
+    }
+    if (!isset($channels['post']) || !in_array($pubkey, load_channel_members($configFile, 'post'), true)) {
+        sync_consume_ip_token_and_respond(403, $lockFp, 'Forbidden', $commonHeaders);
+    }
+    sync_check_member_ratelimit($disableRateLimit, $lockFp, $stateFile, $state, $pubkey, $now, $commonHeaders);
+    if (isset($state['nonces'][$nonce])) {
+        sync_save_and_respond(409, $lockFp, $stateFile, $state, 'Conflict: Replay detected', $commonHeaders);
+    }
+    $state['nonces'][$nonce] = $now;
+
+    $inboxFile = $dataDir . DIRECTORY_SEPARATOR . $pubkey . '.post.bin';
+    $entries = [];
+    if (is_file($inboxFile)) {
+        $rawDb = @file_get_contents($inboxFile);
+        if ($rawDb === false) {
+            sync_respond_json_error(500, $lockFp, $stateFile, $state, 'Failed to read inbox', $commonHeaders);
+        }
+        $decoded = sync_decode_post_db($rawDb);
+        if ($decoded === null) {
+            sync_respond_json_error(500, $lockFp, $stateFile, $state, 'Corrupt post inbox file', $commonHeaders);
+        }
+        $entries = $decoded;
+    }
+    $valid = [];
+    foreach ($entries as $e) {
+        if ($now < $e['received_at'] || ($now - $e['received_at']) < HUMOCO_POST_INBOX_TTL_SECS) {
+            $valid[] = $e['raw_entry'];
+        }
+    }
+    $hmpost02 = HUMOCO_POST_SLOT_MAGIC . pack('n', count($valid)) . implode('', $valid);
+    $etag = hash('sha256', $hmpost02);
+
+    if (isset($_SERVER['HTTP_IF_NONE_MATCH'])) {
+        $rawInm = (string)$_SERVER['HTTP_IF_NONE_MATCH'];
+        foreach (explode(',', $rawInm) as $part) {
+            $cand = trim($part);
+            if ($cand === '*' || ($cand !== '' && hash_equals($etag, sync_normalize_etag_token($cand)))) {
+                sync_save_and_respond(304, $lockFp, $stateFile, $state, null, array_merge($commonHeaders, [
+                    'ETag'          => '"' . $etag . '"',
+                    'Cache-Control' => 'no-store',
+                ]));
+            }
+        }
+    }
+
+    if (!save_state($stateFile, $state)) {
+        sync_respond(500, $lockFp, 'Internal Server Error: Failed to persist state', []);
+    }
+    if ($lockFp !== null && is_resource($lockFp)) {
+        flock($lockFp, LOCK_UN);
+        fclose($lockFp);
+    }
+    http_response_code(200);
+    foreach ($commonHeaders as $k => $v) {
+        header($k . ': ' . $v);
+    }
+    header('Content-Type: application/octet-stream');
+    header('ETag: "' . $etag . '"');
+    header('Cache-Control: no-store');
+    echo $hmpost02;
+    exit;
+}
+
+// =========================================================================
+// MAILBOX ROUTE E: POST sync.php?post_ack (Owner Acknowledge Tag Deletions)
+// =========================================================================
+if ($method === 'POST' && isset($_GET['post_ack']) && count($_GET) === 1) {
+    $pubkey = isset($_SERVER['HTTP_X_DROP_PUBKEY']) ? strtolower(trim((string)$_SERVER['HTTP_X_DROP_PUBKEY'])) : '';
+    $timestampRaw = isset($_SERVER['HTTP_X_DROP_TIMESTAMP']) ? trim((string)$_SERVER['HTTP_X_DROP_TIMESTAMP']) : '';
+    $nonce = isset($_SERVER['HTTP_X_DROP_NONCE']) ? strtolower(trim((string)$_SERVER['HTTP_X_DROP_NONCE'])) : '';
+    $signature = isset($_SERVER['HTTP_X_DROP_SIGNATURE']) ? strtolower(trim((string)$_SERVER['HTTP_X_DROP_SIGNATURE'])) : '';
+
+    if ($timestampRaw === '' || !sync_is_int_timestamp($timestampRaw) || !preg_match('/\A[0-9a-f]{32}\z/', $nonce) || !preg_match('/\A[0-9a-f]{128}\z/', $signature) || !preg_match('/\A[0-9a-f]{64}\z/', $pubkey)) {
+        sync_fail_ip_and_respond(400, $lockFp, 'Bad Request: Invalid auth headers', $commonHeaders);
+    }
+    $timestamp = (int)$timestampRaw;
+    if (abs($now - $timestamp) > 60) {
+        sync_fail_ip_and_respond(401, $lockFp, 'Unauthorized: Timestamp outside allowed window', $commonHeaders);
+    }
+
+    $rawBody = sync_read_bounded_body(16 * 1024, $lockFp, $commonHeaders, 'Payload Too Large: post_ack exceeds limit');
+    $canonicalMsg = "HUMOCO-DROP-REQ-V1\nPOST\npost_ack\n{$timestamp}\n{$nonce}\n" . hash('sha256', $rawBody);
+    if (!verify_ed25519_detached($signature, $canonicalMsg, $pubkey)) {
+        sync_fail_ip_and_respond(401, $lockFp, 'Unauthorized: Invalid request signature', $commonHeaders);
+    }
+    if (!isset($channels['post']) || !in_array($pubkey, load_channel_members($configFile, 'post'), true)) {
+        sync_consume_ip_token_and_respond(403, $lockFp, 'Forbidden', $commonHeaders);
+    }
+    sync_check_member_ratelimit($disableRateLimit, $lockFp, $stateFile, $state, $pubkey, $now, $commonHeaders);
+    if (isset($state['nonces'][$nonce])) {
+        sync_save_and_respond(409, $lockFp, $stateFile, $state, 'Conflict: Replay detected', $commonHeaders);
+    }
+    $state['nonces'][$nonce] = $now;
+
+    $req = lock_json_decode_strict($rawBody, $jsonOk);
+    if (!$jsonOk || !is_array($req) || array_diff(array_keys($req), ['tags']) !== [] || !isset($req['tags']) || !is_array($req['tags']) || !array_is_list($req['tags'])) {
+        sync_respond_json_error(400, $lockFp, $stateFile, $state, 'Invalid post_ack JSON', $commonHeaders);
+    }
+    if (count($req['tags']) > HUMOCO_POST_ACK_MAX_TAGS) {
+        sync_respond_json_error(400, $lockFp, $stateFile, $state, 'Too many tags in post_ack (max 64)', $commonHeaders);
+    }
+    $ackSet = [];
+    foreach ($req['tags'] as $t) {
+        if (!is_string($t)) {
+            sync_respond_json_error(400, $lockFp, $stateFile, $state, 'Invalid tag hex', $commonHeaders);
+        }
+        $tr = trim($t);
+        if (preg_match('/\A[0-9a-fA-F]{32}\z/', $tr) !== 1) {
+            sync_respond_json_error(400, $lockFp, $stateFile, $state, 'Invalid hex identifier length or chars', $commonHeaders);
+        }
+        $ackSet[hex2bin(strtolower($tr))] = true;
+    }
+
+    $ackResult = sync_with_post_lock($dataDir, $pubkey, static function () use ($dataDir, $pubkey, $ackSet, $now, &$state) {
+        $inboxFile = $dataDir . DIRECTORY_SEPARATOR . $pubkey . '.post.bin';
+        if (!is_file($inboxFile)) {
+            return ['status' => 200, 'acked' => 0];
+        }
+        $rawDb = @file_get_contents($inboxFile);
+        if ($rawDb === false) {
+            return ['status' => 500, 'error' => 'Failed to read inbox'];
+        }
+        $entries = sync_decode_post_db($rawDb);
+        if ($entries === null) {
+            return ['status' => 500, 'error' => 'Corrupt post inbox file'];
+        }
+        $oldBytes = strlen($rawDb);
+        $pruned = sync_prune_post_entries($entries, (int)$now);
+        $before = count($entries);
+        $kept = [];
+        foreach ($entries as $e) {
+            if (!isset($ackSet[$e['tag16']])) {
+                $kept[] = $e;
+            }
+        }
+        $acked = $before - count($kept);
+        if (empty($kept)) {
+            @unlink($inboxFile);
+            $state['used_bytes'] = max(0, $state['used_bytes'] - $oldBytes);
+        } elseif ($acked > 0 || $pruned) {
+            $encoded = sync_encode_post_db($kept);
+            if (!sync_atomic_write($inboxFile, $encoded)) {
+                return ['status' => 500, 'error' => 'Failed to persist post inbox'];
+            }
+            $state['used_bytes'] = max(0, $state['used_bytes'] + (strlen($encoded) - $oldBytes));
+        }
+        return ['status' => 200, 'acked' => $acked];
+    });
+
+    if ($ackResult['status'] !== 200) {
+        sync_respond_json_error($ackResult['status'], $lockFp, $stateFile, $state, $ackResult['error'], $commonHeaders);
+    }
+    sync_save_and_respond(200, $lockFp, $stateFile, $state, json_encode([
+        'status' => 'ok',
+        'acked'  => $ackResult['acked'],
     ], JSON_UNESCAPED_SLASHES), array_merge($commonHeaders, [
         'Content-Type' => 'application/json; charset=utf-8',
     ]));

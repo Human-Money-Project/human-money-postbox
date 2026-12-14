@@ -509,6 +509,8 @@ impl SyncDb {
             let mut slot_data = write_txn.open_table(SLOT_DATA)?;
             let mut media_meta = write_txn.open_table(MEDIA_META)?;
             let mut media_data = write_txn.open_table(MEDIA_DATA)?;
+            let mut post_acl = write_txn.open_table(POST_ACL)?;
+            let mut post_inboxes = write_txn.open_table(POST_INBOXES)?;
             let mut jtis = write_txn.open_table(USED_ACTION_JTIS)?;
 
             if let Some(prev_exp) = jtis.get(jti)?.map(|g| g.value()) {
@@ -535,6 +537,8 @@ impl SyncDb {
                 &mut slot_data,
                 &mut media_meta,
                 &mut media_data,
+                &mut post_acl,
+                &mut post_inboxes,
                 pubkey,
                 now_secs,
                 false,

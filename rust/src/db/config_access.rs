@@ -488,7 +488,7 @@ impl SyncDb {
                     (None, None)
                 }
             }
-            Some(ch) if ch != "lock" => {
+            Some(ch) if ch != "lock" && ch != "post" => {
                 let skey = slot_key(ch, pubkey);
                 if let Some(g) = slot_meta.get(skey.as_str())? {
                     let meta: SlotMetaRecord = serde_json::from_slice(g.value())?;

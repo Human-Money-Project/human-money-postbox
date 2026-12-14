@@ -1375,6 +1375,254 @@ run_blackbox_protocol_suite() {
     "${endpoint}?account")" "200" "DELETE ?account succeeds without touching Lock Channel"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${lock_read_rel}")" "200" "Static 701B .lock file survives DELETE ?account"
 
+  echo "=== Group 14 (${label}): Post Mailbox Endpoints, Quotas, Rotation & Concurrency ==="
+  # Legacy PUT / DELETE on X-Channel: post must be rejected with 400; index.json must exclude post
+  printf 'legacy-post-body' > "$TMP_ROOT/legacy_post_${label}.bin"
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel post --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/legacy_post_${label}.bin")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: post" \
+    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
+    --data-binary "@$TMP_ROOT/legacy_post_${label}.bin" "$endpoint")" "400" "Legacy PUT X-Channel: post rejected with 400"
+
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method DELETE --channel post --ts "$ts" --nonce "$nonce")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE \
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: post" \
+    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
+    "$endpoint")" "400" "Legacy DELETE X-Channel: post rejected with 400"
+
+  if [[ "$(curl -sf "${data_url}/index.json")" == *"\"channel\":\"post\""* ]]; then
+    fail "index.json must NEVER include post channel"
+  else
+    ok "index.json omits post channel"
+  fi
+
+  # Drive full mailbox parity + concurrency + quotas + PHP static 403 via Python helper
+  python3 - "$endpoint" "$data_url" "$helper_bin" "$friend_sk" "$friend_pk" "$intruder_pk" "$label" "$TMP_ROOT" <<'PYEOF'
+import base64, concurrent.futures, hashlib, json, os, subprocess, sys, time, urllib.error, urllib.request
+
+endpoint, data_url, helper_bin, friend_sk, friend_pk, intruder_pk, label, tmp_root = sys.argv[1:9]
+
+def rand_hex(nbytes):
+    return os.urandom(nbytes).hex()
+
+def sha256_hex(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+def hash16_hex(b: bytes) -> str:
+    return hashlib.sha256(b).digest()[:16].hex()
+
+def b64u(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+def make_entry(seed: int, ct_len: int = 4096):
+    tag16 = hashlib.sha256(f"bb-tag-{label}-{seed}".encode()).digest()[:16]
+    raw = (b"\x11" * 32) + (b"\x22" * 24) + tag16 + ct_len.to_bytes(4, "big") + bytes([seed % 256]) * ct_len
+    return raw, tag16.hex()
+
+def sign_member(method: str, target: str, body: bytes):
+    ts = str(int(time.time()))
+    nonce = rand_hex(16)
+    bf = os.path.join(tmp_root, f"sign_{label}_{os.getpid()}_{nonce}.bin")
+    with open(bf, "wb") as f:
+        f.write(body)
+    try:
+        args = [helper_bin, "sign-test", "sign-member", "--sk", friend_sk, "--method", method, "--channel", target, "--ts", ts, "--nonce", nonce]
+        if body:
+            args.extend(["--body-file", bf])
+        sig = subprocess.check_output(args, text=True).strip()
+    finally:
+        if os.path.exists(bf):
+            os.remove(bf)
+    return {
+        "X-Drop-Pubkey": friend_pk,
+        "X-Drop-Timestamp": ts,
+        "X-Drop-Nonce": nonce,
+        "X-Drop-Signature": sig,
+    }
+
+def http_req(url: str, method: str = "GET", headers: dict = None, body: bytes = None):
+    req = urllib.request.Request(url, data=body, method=method)
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read()
+
+def parse_hmpost02_tags(data: bytes):
+    assert len(data) >= 10 and data[:8] == b"HMPOST02", f"bad HMPOST02 header: {data[:16]!r}"
+    cnt = int.from_bytes(data[8:10], "big")
+    pos = 10
+    tags = []
+    for _ in range(cnt):
+        tag_hex = data[pos + 56 : pos + 72].hex()
+        ct_len = int.from_bytes(data[pos + 72 : pos + 76], "big")
+        pos += 76 + ct_len
+        tags.append(tag_hex)
+    assert pos == len(data), "trailing HMPOST02 bytes"
+    return tags
+
+def put_acl(salt: bytes, ticket_hashes, open_hashes):
+    body = json.dumps({
+        "salt_b64": b64u(salt),
+        "ticket_hashes_hex": ticket_hashes,
+        "open_token_hashes_hex": open_hashes,
+    }).encode()
+    hdrs = sign_member("PUT", "post_acl", body)
+    hdrs["Content-Type"] = "application/json"
+    st, _, resp = http_req(f"{endpoint}?post_acl", "PUT", hdrs, body)
+    assert st == 200, f"PUT ?post_acl failed {st}: {resp}"
+    return json.loads(resp)
+
+# 1. Missing ACL -> ?post_salt 404, ?post_deposit 403
+st, _, _ = http_req(f"{endpoint}?post_salt&slot={friend_pk}")
+assert st == 404, f"expected 404 before ACL upload, got {st}"
+e0, t0 = make_entry(1)
+st, _, _ = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": rand_hex(32)}, e0)
+assert st == 403, f"expected 403 before ACL upload, got {st}"
+
+# 2. Upload ACL with salt1, 10 personal tickets + 2 open_tokens
+salt1 = bytes(range(1, 17))
+tickets1 = [hashlib.sha256(salt1 + bytes([i])).digest() for i in range(10)]
+tok1 = b"\xAA" * 16
+tok2 = b"\xBB" * 16
+acl_res = put_acl(salt1, [hash16_hex(t) for t in tickets1], [hash16_hex(tok1), hash16_hex(tok2)])
+assert acl_res["ticket_hashes"] == 10 and acl_res["open_token_hashes"] == 2
+
+st, hdrs, salt_body = http_req(f"{endpoint}?post_salt&slot={friend_pk}")
+assert st == 200, f"GET ?post_salt failed {st}"
+assert json.loads(salt_body)["salt_b64"] == b64u(salt1)
+assert "no-store" in (hdrs.get("Cache-Control", "") or hdrs.get("cache-control", "")).lower()
+
+# 3. Wrong ticket & submitting raw 16B ACL hash itself as X-Post-Ticket -> MUST be 403
+st, _, _ = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": rand_hex(32)}, e0)
+assert st == 403, f"wrong ticket must be 403, got {st}"
+raw_acl_hash = hash16_hex(tickets1[0])
+st, _, _ = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": raw_acl_hash}, e0)
+assert st == 403, f"submitting stored 16B ACL hash must be 403, got {st}"
+
+# 4. Valid deposit + idempotency + ETag/304 + Salt rotation + open_token rotation
+st, _, dep0 = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": b64u(tickets1[0])}, e0)
+assert st == 200 and json.loads(dep0)["idempotent"] is False
+st, _, dep0_dup = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tickets1[0].hex()}, e0)
+assert st == 200 and json.loads(dep0_dup)["idempotent"] is True
+
+salt2 = bytes(range(17, 33))
+tickets2 = [hashlib.sha256(salt2 + bytes([i])).digest() for i in range(10)]
+put_acl(salt2, [hash16_hex(t) for t in tickets2], [hash16_hex(tok1), hash16_hex(tok2)])
+e1, t1 = make_entry(2)
+st, _, _ = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tickets1[0].hex()}, e1)
+assert st == 403, f"old salt ticket must fail 403 after salt rotation, got {st}"
+st, _, _ = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tickets2[0].hex()}, e1)
+assert st == 200, "recomputed ticket from salt2 must succeed"
+
+# open_token rotation: both tok1 & tok2 work -> remove tok1 -> tok1 403, tok2 200
+e2, t2 = make_entry(3)
+e3, t3 = make_entry(4)
+assert http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": b64u(tok1)}, e2)[0] == 200
+assert http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": b64u(tok2)}, e3)[0] == 200
+put_acl(salt2, [hash16_hex(t) for t in tickets2], [hash16_hex(tok2)])
+e4, t4 = make_entry(5)
+assert http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": b64u(tok1)}, e4)[0] == 403
+assert http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": b64u(tok2)}, e4)[0] == 200
+
+# 5. PHP direct static access protections (.post_acl.php, .post.lock, .post.bin -> 403)
+if label == "php":
+    for suffix in (".post_acl.php", ".post.lock", ".post.bin"):
+        st, _, _ = http_req(f"{data_url}/{friend_pk}{suffix}")
+        assert st == 403, f"PHP static GET {suffix} must be 403, got {st}"
+    ht_path = os.path.join(tmp_root, "php_docroot", "humoco_sync_data", ".htaccess")
+    with open(ht_path, "r") as hf:
+        ht = hf.read()
+    assert "post_acl" in ht and "post\\.lock" in ht and "post\\.bin" in ht, ".htaccess must block mailbox files"
+
+# 6. GET ?post_inbox ETag / 304 + POST ?post_ack + Concurrent deposit/ack race
+st, inhdrs, inbox_raw = http_req(f"{endpoint}?post_inbox", "GET", sign_member("GET", "post_inbox", b""))
+assert st == 200
+assert set(parse_hmpost02_tags(inbox_raw)) == {t0, t1, t2, t3, t4}
+etag = inhdrs.get("ETag") or inhdrs.get("etag")
+st304, _, _ = http_req(f"{endpoint}?post_inbox", "GET", {**sign_member("GET", "post_inbox", b""), "If-None-Match": etag})
+assert st304 == 304, f"expected 304 Not Modified, got {st304}"
+
+# Fire 10 concurrent deposits interleaved with 2 acks deleting initial 5 tags
+new_tags = set()
+concurrent_ops = []
+for i in range(10):
+    ent, tag_hex = make_entry(20 + i)
+    new_tags.add(tag_hex)
+    concurrent_ops.append(("dep", tickets2[2 + (i // 3)], ent))
+ack_chunks = [[t0, t1, t2], [t3, t4]]
+
+def run_op(op):
+    kind = op[0]
+    if kind == "dep":
+        _, tick, ent = op
+        s, _, b = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tick.hex()}, ent)
+        assert s == 200, f"concurrent deposit failed {s}: {b}"
+    else:
+        _, tags = op
+        body = json.dumps({"tags": tags}).encode()
+        h = sign_member("POST", "post_ack", body)
+        h["Content-Type"] = "application/json"
+        s, _, b = http_req(f"{endpoint}?post_ack", "POST", h, body)
+        assert s == 200, f"concurrent ack failed {s}: {b}"
+
+tasks = concurrent_ops + [("ack", c) for c in ack_chunks]
+with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+    list(ex.map(run_op, tasks))
+
+st, _, after_race = http_req(f"{endpoint}?post_inbox", "GET", sign_member("GET", "post_inbox", b""))
+assert st == 200
+assert set(parse_hmpost02_tags(after_race)) == new_tags, "concurrency race lost deposit or failed ack"
+
+# Drain inbox before quota tests
+ack_all = json.dumps({"tags": list(new_tags)}).encode()
+st, _, _ = http_req(f"{endpoint}?post_ack", "POST", {**sign_member("POST", "post_ack", ack_all), "Content-Type": "application/json"}, ack_all)
+assert st == 200
+
+# 7. Quotas: 4 per personal ticket (507 ticket_quota_exceeded), 8 open_token (507), 32 total (507 inbox_full, 0 FIFO eviction)
+for i in range(4):
+    ent, _ = make_entry(50 + i)
+    assert http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tickets2[0].hex()}, ent)[0] == 200
+ent5, _ = make_entry(55)
+st507, _, b507 = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tickets2[0].hex()}, ent5)
+assert st507 == 507 and json.loads(b507)["error"] == "ticket_quota_exceeded"
+# Other ticket still works
+assert http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tickets2[1].hex()}, ent5)[0] == 200
+
+# 8 open_token entries cap -> 9th is 507 ticket_quota_exceeded
+for i in range(8):
+    ent, _ = make_entry(70 + i)
+    assert http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": b64u(tok2)}, ent)[0] == 200
+ent_o9, _ = make_entry(79)
+sto, _, bo = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": b64u(tok2)}, ent_o9)
+assert sto == 507 and json.loads(bo)["error"] == "ticket_quota_exceeded"
+
+# Fill remaining 19 slots up to 32 across personal tickets 1..=9 -> 33rd is 507 inbox_full, 0 FIFO eviction
+# (Already in box: 4 on tickets2[0], 1 on tickets2[1], 8 on tok2 => 13 entries; need 19 more)
+for idx in range(19):
+    ent, _ = make_entry(100 + idx)
+    tick = tickets2[2 + (idx // 3)]
+    stx, _, bx = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tick.hex()}, ent)
+    assert stx == 200, f"fill {idx} failed {stx}: {bx}"
+
+ent33, _ = make_entry(199)
+st_full, _, b_full = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tickets2[9].hex()}, ent33)
+assert st_full == 507 and json.loads(b_full)["error"] == "inbox_full"
+
+st, _, final_raw = http_req(f"{endpoint}?post_inbox", "GET", sign_member("GET", "post_inbox", b""))
+final_tags = parse_hmpost02_tags(final_raw)
+assert len(final_tags) == 32 and ent33[56:72].hex() not in final_tags
+
+# Clean up inbox & post member
+ack_final = json.dumps({"tags": final_tags}).encode()
+assert http_req(f"{endpoint}?post_ack", "POST", {**sign_member("POST", "post_ack", ack_final), "Content-Type": "application/json"}, ack_final)[0] == 200
+print(f"OK Group 14 ({label}) all post-mailbox parity, quota, and concurrency checks passed")
+PYEOF
+
 }
 
 run_php_s06_security_regression_tests() {
@@ -2076,7 +2324,7 @@ return [
         'wot'          => ['max_bytes' => 131072,  'ttl_days' => 0],
         'backup'       => ['max_bytes' => 4194304, 'ttl_days' => 0],
         'backup_delta' => ['max_bytes' => 524288,  'ttl_days' => 0],
-        'post'         => ['max_bytes' => 131072,  'ttl_days' => 30],
+        'post'         => ['max_bytes' => 524288,  'ttl_days' => 90],
         'media'        => ['max_bytes' => 524288, 'max_user_count' => 12, 'max_user_bytes' => 3145728, 'max_channel_mb' => 32, 'ttl_days' => 90],
     ],
     'lock' => [

@@ -111,8 +111,8 @@ ttl_days = 90
 
 [profiles.free.channels.post]
 max_bytes = 262144
-# Inbox message retention (21d PHP default; 30d here; see docs/OPERATOR_GUIDE.md for offline moves)
-ttl_days = 30
+# Inbox message retention (90 days per PLAN-07)
+ttl_days = 90
 
 [profiles.free.channels.media]
 max_bytes = 524288

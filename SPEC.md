@@ -22,6 +22,11 @@ Both `/sync.php` and `/sync` accept identical query parameters and HTTP methods.
 | Delete slot or media | `DELETE /sync.php` | Member Ed25519 signature |
 | Delete entire account & blobs | `DELETE /sync.php?account` | Account Ed25519 signature |
 | Update friend member list | `PUT /sync.php?members&channel=<ch>` | Admin Ed25519 signature |
+| Upload post-inbox ACL | `PUT /sync.php?post_acl` | Member Ed25519 signature (`HUMOCO-DROP-REQ-V1` `channel="post_acl"`) |
+| Fetch public inbox salt | `GET /sync.php?post_salt&slot=<hex64>` | Public (IP rate-limited) |
+| Deposit encrypted post box entry | `POST /sync.php?post_deposit&slot=<hex64>` | Public (`X-Post-Ticket`, IP rate-limited) |
+| Pull own post inbox (`HMPOST02`) | `GET /sync.php?post_inbox` | Owner Ed25519 signature (`HUMOCO-DROP-REQ-V1` `channel="post_inbox"`, `ETag`/`304`) |
+| Acknowledge deleted post tags | `POST /sync.php?post_ack` | Owner Ed25519 signature (`HUMOCO-DROP-REQ-V1` `channel="post_ack"`) |
 | Update admin storage & member limits | `PUT /sync.php?admin_config` | Admin Ed25519 signature |
 | Fetch storage dashboard | `GET /sync.php?status` | Admin Ed25519 signature |
 | Publish or clear revocation | `PUT /sync.php?revoke` | Admin Ed25519 signature |
@@ -47,7 +52,7 @@ All cryptographic identifiers use **lowercase hexadecimal** strings:
 - `X-Drop-Timestamp`: Unix epoch seconds (must be within $\pm 60$ seconds of server time).
 - `X-Drop-Nonce`: 32 lowercase hex chars (16 random bytes; single-use within a 120s window, `409 Conflict` on replay).
 - `X-Drop-Signature`: 128 lowercase hex chars (64-byte detached Ed25519 signature).
-- `X-Channel`: `[a-z0-9_]{1,32}` (`card`, `card_delta`, `wot`, `backup`, `backup_delta`, `post`, `media`, `lock`). Missing, malformed, or unknown/unconfigured channels on `HEAD ?`, `PUT ?`, `DELETE ?`, and `PUT ?members` uniformly return `400 Bad Request`. Note: `card_delta` inherits membership & pruning from `card` and `backup_delta` inherits membership & pruning from `backup` (`ADMIN_MEMBER_CHANNELS` remains `card`, `wot`, `backup`, `post`, `media`, `lock`; `PUT ?members&channel=card_delta|backup_delta` is rejected with `400 Bad Request`); `lock` uses `PUT ?members&channel=lock` for friend Genesis-Ticket authorization and `POST ?lock_ticket` / `POST ?lock` instead of binary `PUT` slots.
+- `X-Channel`: `[a-z0-9_]{1,32}` (`card`, `card_delta`, `wot`, `backup`, `backup_delta`, `post`, `media`, `lock`). Missing, malformed, or unknown/unconfigured channels on `HEAD ?`, `PUT ?`, `DELETE ?`, and `PUT ?members` uniformly return `400 Bad Request`. Channel `post` does not accept legacy binary `PUT ?` / `DELETE ?` slots (`400 Bad Request`); it exclusively uses `?post_acl`, `?post_salt`, `?post_deposit`, `?post_inbox`, and `?post_ack`. Note: `card_delta` inherits membership & pruning from `card` and `backup_delta` inherits membership & pruning from `backup` (`ADMIN_MEMBER_CHANNELS` remains `card`, `wot`, `backup`, `post`, `media`, `lock`; `PUT ?members&channel=card_delta|backup_delta` is rejected with `400 Bad Request`); `lock` uses `PUT ?members&channel=lock` for friend Genesis-Ticket authorization and `POST ?lock_ticket` / `POST ?lock` instead of binary `PUT` slots.
 - `X-Media-Id` *(required on `PUT media`, optional on `DELETE media`)*: 64 lowercase hex chars.
 
 Empty body SHA-256 hex digest: `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`.
@@ -166,8 +171,29 @@ HUMOCO-SLOT-ACK-V1\n<lock_pub>\n<pubkey>\n<channel>\n<etag>\n<timestamp>
 
 ## 3. Channel Priorities, Quotas & Eviction
 
-- **Priority 1 (`backup`, `backup_delta`, `post`, `wot`)** and **Priority 2 (`card`, `card_delta`)**: Protected. When storage quota is tight, uploading Prio 1/2 slots automatically evicts the oldest **Priority 3 (`media`)** blobs via LRU before returning `507 Insufficient Storage`.
+- **Priority 1 (`backup`, `backup_delta`, `post`, `wot`)** and **Priority 2 (`card`, `card_delta`)**: Protected. When storage quota is tight, uploading Prio 1/2 slots (and post-inbox ACLs / deposits) automatically evicts the oldest **Priority 3 (`media`)** blobs via LRU before returning `507 Insufficient Storage`.
 - **Priority 3 (`media`)**: Ephemeral encrypted image blobs (`max_user_count`, `max_user_bytes`, `max_channel_mb`, plus `max_total_storage_mb`). While `ttl_days = 0` disables expiry, media capacity limits (`max_user_count`, `max_user_bytes`, `max_channel_mb`) are strict fail-closed bounds (`0` immediately rejects `PUT media` with `507 Insufficient Storage` in both PHP and Rust without evicting existing blobs). Acts as a 3-stage ring buffer in both PHP and Rust: uploading a new `media` blob after upfront size feasibility checks automatically evicts the caller's oldest `media` blobs for per-user `max_user_count`/`max_user_bytes`, and globally oldest `media` blobs for `max_channel_mb` and `max_total_storage_mb`. Ownership is tracked per `media_id` (`403` if another or unauthorized pubkey attempts overwrite/delete). Never included in `index.json`.
+
+### 3.1 Recipient Mailbox Protocol (`post`: `?post_acl`, `?post_salt`, `?post_deposit`, `?post_inbox`, `?post_ack`)
+
+Instead of polling foreign slots via `index.json`, callers deposit encrypted `PostBoxEntry` items directly into the recipient's inbox (`<slot_hex64>`):
+
+- **Wire Format (`HMPOST02`):** `GET ?post_inbox` returns `"HMPOST02"` + `count (u16 BE)` + raw `PostBoxEntry` frames. Each `PostBoxEntry` has a `76`-byte header (`ephemeral_pk [32B] || msg_nonce [24B] || tag16 [16B] || ct_len [4B BE]`) followed by `ct_len` bytes of padded AEAD ciphertext, where `ct_len` MUST belong to `POST_BOX_TIERS = [4_096, 16_384, 65_536, 262_144, 524_202]` (max raw entry size `524_288` bytes = `512 KiB`).
+- **PHP Data Files (`.htaccess` & `cli-server` `403`-protected against direct HTTP GET):**
+  - `<slot_hex64>.post_acl.php`: 16-byte random `salt`, sorted 16-byte SHA-256 `ticket_hashes` (max `2000`), and `0..=2` 16-byte SHA-256 `open_token_hashes`.
+  - `<slot_hex64>.post.bin` (`HMPOSTDB1\0`): binary container holding server-assigned `received_at (u64 BE)`, `source_kind` (`0 = personal`, `1 = open_token`), `source_hash16`, and `PostBoxEntry` bytes.
+  - `<slot_hex64>.post.lock`: persistent 0-byte `flock(LOCK_EX)` mutex locked strictly **after** global `.lock` on deposit, ack, and TTL pruning.
+- **Quotas & Fail-Closed Limits (`507 Insufficient Storage` with zero FIFO overwrite):**
+  - **Server-side Retention TTL:** `90` days (`7_776_000` s) per entry measured from server `received_at`; expired entries are pruned before quota checks, on `GET ?post_inbox`, and during maintenance.
+  - **Inbox Total Limit:** max `32` entries **and** max `4 MiB` (`4_194_304` B) payload sum → `507` (`{"error":"inbox_full"}`).
+  - **Per Personal Ticket Hash:** max `4` entries **and** max `512 KiB` (`524_288` B) → `507` (`{"error":"ticket_quota_exceeded"}`).
+  - **All `open_token` Hashes Combined:** max `8` entries **and** max `1 MiB` (`1_048_576` B) → `507` (`{"error":"ticket_quota_exceeded"}`), guaranteeing at least `24` slots / `3 MiB` reserved for known contacts and WoT peers.
+- **Endpoints:**
+  1. `PUT ?post_acl` (signed `PUT` / `post_acl`, max 256 KiB): strict JSON `{"salt_b64":"<22-char base64url>","ticket_hashes_hex":["<32-hex>",...],"open_token_hashes_hex":["<32-hex>",...]}` → `200 {"status":"ok","ticket_hashes":N,"open_token_hashes":M}`.
+  2. `GET ?post_salt&slot=<hex64>` (public, IP rate-limited): `200 {"salt_b64":"...","max_entry_bytes":524288}` (`Cache-Control: no-store`) or `404` if missing/unpermitted.
+  3. `POST ?post_deposit&slot=<hex64>` (public, `X-Post-Ticket: <base64url or 32/64-hex>`): decodes `16..=64` raw ticket bytes, computes `SHA-256(raw_ticket)[0..16]`, constant-time matches against `ticket_hashes` / `open_token_hashes` (`403` on miss or unconfigured ACL), deduplicates existing `tag16` idempotently (`200 {"status":"ok","tag":"<32-hex>","idempotent":true|false}`).
+  4. `GET ?post_inbox` (signed `GET` / `post_inbox`, empty body): supports `If-None-Match` (`ETag`) → `304 Not Modified` or `200 application/octet-stream` (`Cache-Control: no-store`) with trimmed `HMPOST02` container.
+  5. `POST ?post_ack` (signed `POST` / `post_ack`): strict JSON `{"tags":["<32-hex>",...]}` (max `64` tags); atomically deletes only matched `tag16` entries (`200 {"status":"ok","acked":N}`).
 
 ---
 
@@ -176,7 +202,7 @@ HUMOCO-SLOT-ACK-V1\n<lock_pub>\n<pubkey>\n<channel>\n<etag>\n<timestamp>
 The Rust server supports `admin_app` (friends managed via App `PUT ?members`) and `registered` (public/paid users via `/register` or `/api/v1/admin`) simultaneously:
 
 1. **Authorization Isolation:** `PUT ?members&channel=<ch>` replaces and prunes **only** `admin_app` memberships for `<ch>` (and inherited delta channels `card_delta` / `backup_delta`). It NEVER modifies or deletes `registered` users or their slots/media.
-2. **Privacy & Scalability of `index.json`:** Only `admin_app` public/discoverable slots (`card`, `card_delta`, `wot`, `post` — never `backup`, `backup_delta`, or `media`, which always use direct $O(1)$ fetches) appear in `<read_url>/index.json`, keeping `index.json` tiny and preventing enumeration of private backup slots or public user pubkeys.
+2. **Privacy & Scalability of `index.json`:** Only `admin_app` discoverable profile/graph slots (`card`, `card_delta`, `wot` — never `backup`, `backup_delta`, `post`, or `media`) appear in `<read_url>/index.json`, keeping `index.json` tiny and preventing enumeration of private backup or mailbox traffic.
 3. **Storage Pool & Account Hygiene:** Profiles flagged `is_free_pool = true` share `max_free_pool_mb` and `max_free_users` (default `10_000`; atomic check). Free-tier spam can never starve `friends` (`admin_app`) or paid (`pro`) accounts. Background maintenance removes truly inactive active free-pool accounts (no `admin_app` membership, `valid_until == null`, and `now >= last_seen + inactive_free_account_days`, default `90` days, where `last_seen = max(last_activity_at, updated_at, created_at, slot.mtime, media.created_at)` intentionally ignoring `media.last_access_at`) along with all their remaining slots, media blobs, and matching `EMAIL_INDEX` entries in the same transaction, while strictly preserving `Suspended` ban records, `admin_app`, `valid_until != null`, non-free-pool accounts, and `LOCK_*` tables.
 4. **Zero-PII Email Verification:** For `free` accounts with `store_contact_email = false`, email addresses are NEVER persisted in plaintext — only `HMAC-SHA256(canonical_email, server_pepper)` is stored to enforce one free account per email and enable verified web self-deletion.
 5. **Authenticated Self-Deletion:** Unauthenticated web deletion by pubkey `R` alone is forbidden (since contacts know `slot_id = R`). Accounts may only be deleted via Ed25519-signed `DELETE /sync.php?account`, email-confirmed `/register/delete-confirm`, or Admin authorization.

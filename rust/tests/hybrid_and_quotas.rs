@@ -1116,6 +1116,13 @@ async fn test_s03_lock_disabled_capability_ttl_expiry_and_profile_safety() {
 
     let mut cfg = base_hybrid_config(&admin_pk);
     cfg.lock.enabled = true;
+    cfg.profiles
+        .get_mut("friends")
+        .unwrap()
+        .channels
+        .get_mut("wot")
+        .unwrap()
+        .ttl_days = 90;
 
     let srv = TestServer::start(cfg.clone()).await;
     let db = &srv.state.db;
@@ -1137,7 +1144,7 @@ async fn test_s03_lock_disabled_capability_ttl_expiry_and_profile_safety() {
     .unwrap();
     db.put_admin_members(
         &srv.state.config,
-        "post",
+        "wot",
         std::slice::from_ref(&card_and_lock_pk),
         now,
     )
@@ -1162,12 +1169,12 @@ async fn test_s03_lock_disabled_capability_ttl_expiry_and_profile_safety() {
     );
 
     // 2. TTL-expired slot/media parity between GET, HEAD, and PUT If-None-Match: * before maintenance sweeps
-    let put_post = db
+    let put_wot = db
         .put_slot(
             &srv.state.config,
             &card_and_lock_pk,
-            "post",
-            b"ephemeral-post-v1",
+            "wot",
+            b"ephemeral-wot-v1",
             &ConditionalPrecondition::None,
             now,
         )
@@ -1183,27 +1190,27 @@ async fn test_s03_lock_disabled_capability_ttl_expiry_and_profile_safety() {
     )
     .unwrap();
 
-    let expired_now = now + 91 * 86_400; // friends.post & friends.media ttl_days = 90
+    let expired_now = now + 91 * 86_400; // configured wot & friends.media ttl_days = 90
     assert!(db
-        .get_slot_blob(&srv.state.config, "post", &card_and_lock_pk, expired_now)
+        .get_slot_blob(&srv.state.config, "wot", &card_and_lock_pk, expired_now)
         .unwrap()
         .is_none());
-    let head_post_exp = db
+    let head_wot_exp = db
         .head_capability(
             &srv.state.config,
             &card_and_lock_pk,
-            Some("post"),
+            Some("wot"),
             None,
             expired_now,
         )
         .unwrap();
     assert_eq!(
-        head_post_exp.slot_occupied,
+        head_wot_exp.slot_occupied,
         Some(false),
         "HEAD must report X-Slot-Occupied: false once TTL expires"
     );
     assert!(
-        head_post_exp.slot_etag.is_none(),
+        head_wot_exp.slot_etag.is_none(),
         "HEAD must omit ETag once TTL expires"
     );
 
@@ -1224,9 +1231,9 @@ async fn test_s03_lock_disabled_capability_ttl_expiry_and_profile_safety() {
         .put_slot(
             &srv.state.config,
             &card_and_lock_pk,
-            "post",
-            b"ephemeral-post-v2",
-            &ConditionalPrecondition::IfMatch(put_post.etag),
+            "wot",
+            b"ephemeral-wot-v2",
+            &ConditionalPrecondition::IfMatch(put_wot.etag),
             expired_now,
         )
         .unwrap_err();
@@ -1238,8 +1245,8 @@ async fn test_s03_lock_disabled_capability_ttl_expiry_and_profile_safety() {
     db.put_slot(
         &srv.state.config,
         &card_and_lock_pk,
-        "post",
-        b"ephemeral-post-v2",
+        "wot",
+        b"ephemeral-wot-v2",
         &ConditionalPrecondition::IfNoneMatchStar,
         expired_now,
     )
