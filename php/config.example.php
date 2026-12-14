@@ -1,8 +1,8 @@
 <?php // config.php – adjust to your needs
 return [
     'admin_pubkey'         => '0000000000000000000000000000000000000000000000000000000000000000', // 64-hex Ed25519 VerifyingKey (D_ed)
-    'data_dir'             => 'd-0000000000000000', // deterministic directory name, part of read_url
-    'public_base_url'      => null,                 // optional canonical https:// sync URL for browser landing deep-link (never inferred from HTTP_HOST)
+    'data_dir'             => 'd-0000000000000000', // deterministic directory name, part of read_url (keep identical when moving hosts!)
+    'public_base_url'      => null,                 // canonical https:// sync URL (set to the NEW domain after a server move; never inferred from HTTP_HOST)
     'register_url'         => null,                 // optional registration URL for public sync services
     'max_members'          => 300,                  // max pubkeys per channel list
     'max_total_storage_mb' => 2048,                 // total quota across all channels (soft warning at 80%, hard 507 at 100%)
@@ -18,7 +18,7 @@ return [
         'wot'          => ['max_bytes' => 524288,  'ttl_days' => 30],
         'backup'       => ['max_bytes' => 5242880, 'ttl_days' => 180],
         'backup_delta' => ['max_bytes' => 524288,  'ttl_days' => 180],
-        'post'         => ['max_bytes' => 524288,  'ttl_days' => 21],
+        'post'         => ['max_bytes' => 524288,  'ttl_days' => 21], // increase e.g. to 30+ if members stay offline longer between server moves
         'media'        => [
             'max_bytes'      => 524288,  // max 512 KB per encrypted image blob
             'max_user_count' => 12,      // max 12 images per member
@@ -28,8 +28,10 @@ return [
         ],
     ],
 
-    // Lock channel settings (SPEC.md Section 6, Concept Sections 5 & 6)
+    // Lock channel settings (SPEC.md Section 6, docs/OPERATOR_GUIDE.md)
     'lock' => [
+        // Set to false on an old decommissioned server AFTER moving to a new domain (and delete
+        // <data_dir>/.lock_key.php) — active revocations still serve HTTP 410 + signed signpost.
         'enabled'                      => true,
         'max_retention_quarter'        => 8159,  // 2039-Q4
         'max_inodes'                   => 50000, // 80% soft warning in ?info, hard 507 on new tickets at 100%

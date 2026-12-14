@@ -1,0 +1,75 @@
+# Operator Guide — `humoco-sync` (`N = 1` Cooperative Single-Server)
+
+This guide is for local clubs, regional associations, mutual-aid circles, and community admins running a `humoco-sync` server (PHP shared hosting or the Rust daemon) as a fixed single protection server (`N = 1`) for Human Money vouchers.
+
+---
+
+## 1. Always Back Up Lock Keys AND Lock Data Together
+
+A voucher's protection is bound to your server's **`lock_pub` key** AND its **Write-Once lock history**:
+
+- **PHP:** `<data_dir>/.lock_key.php`, `<data_dir>/locks/`, `<data_dir>/.locks_meta/`, and `<data_dir>/revocation.json`.
+- **Rust (`humoco-sync-server`):** your `db_path` (e.g. `./data/humoco-sync.redb`, which stores both `SERVER_META["lock_key"]` and all lock buckets) together with `<data_dir>/`.
+
+> [!CAUTION]
+> **Never restore an outdated lock database backup while keeping the same `lock_pub`!**
+> If your server already issued a `FirstWrite` receipt for slot `X` and you roll back to an older snapshot where slot `X` is empty:
+> 1. Either the next client presenting its receipt triggers a permanent **`409 bucket_self_frozen`** on that bucket, **or**
+> 2. If another spend arrives first, your server signs a second conflicting `FirstWrite` receipt for the same slot — which produces a cryptographic **`EquivocationProof`** and permanently bans your server across the Web of Trust (`ServerOffenderList`) even if you made an honest mistake.
+
+Stop writes (`systemctl stop` or maintenance freeze) **before** taking or copying a lock-server backup.
+
+---
+
+## 2. Never Run Two Active Writers Simultaneously
+
+- **One Writer Only:** Never run two active servers (Active-Active) or asynchronous failover replicas sharing the same `lock_pub` / `.lock_key.php` / `db.redb`.
+- **High Availability (`RPO = 0`):** Multi-node HA behind one `lock_pub` is only safe with **strictly one active writer + synchronous replication (`RPO = 0`) and fencing/STONITH** before returning HTTP `200`.
+- **Static Reads Can Scale Freely:** Immutable `.lock` files (`Cache-Control: immutable`) can safely be cached or mirrored by CDNs and read-only replicas.
+- **Need Multi-Operator Fault Tolerance?** Short outages of an `N = 1` server simply fall back to **Offline-Yellow** in the app (vouchers remain spendable). True multi-operator / stranger-safe fault-tolerant cells belong to **Phase 2 (`human-money-node` / HMNN v2)**.
+
+---
+
+## 3. Guided 2-Step Server Move (New Domain or PHP → Rust)
+
+Because `AnchorManifest` pins only your cryptographic keys (`admin_pub`, `lock_pub`) and never your URLs, you can move cleanly to a new domain or migrate from PHP to Rust **without breaking existing vouchers**:
+
+### Step 1 — Freeze the Old Server (Safe Rollback Window)
+1. In **Human Money App → Settings → Own Sync Service**, click **Start Move / Freeze Old Server** (this signs an immediate write-freeze `PUT ?revoke` on the old server; you do **not** need the new server online yet).
+2. While Step 2 has not been triggered, you can safely abort and unfreeze the old server at any time.
+3. Keep `post.ttl_days` in mind (**default 21 days** on PHP, configurable higher in `config.example.php` / `config.toml` if your members stay offline longer between server moves).
+
+### Copy Data Safely
+4. **Stop the server** (`systemctl stop humoco-sync-server` on Rust, or keep the old PHP server frozen) **before** copying `<data_dir>` / `db.redb` (including `revocation.json` / `revocation` state, `.lock_key.php` or `SERVER_META["lock_key"]`, `locks/`, and pending `post` inbox messages) to the new host.
+   *(If migrating PHP → Rust, import/migrate `<data_dir>` cleanly and preserve `admin_pubkey` + `lock_key`.)*
+5. Configure the new server with the **new** `public_base_url`, same `data_dir` name, and `lock.enabled = true`. Because the copied state carries the active `revocation`, the new server boots **safely paused (`410`)** and cannot accept conflicting writes prematurely.
+
+### Step 2 — Verify & Activate the New Server (Point of No Return)
+6. In **Human Money App → Settings → Own Sync Service**, enter the new server URL and click **Verify & Activate New Server**. The app automatically:
+   - Fetches `GET ?info` on the new URL and verifies `drop_pub == admin_pub` and **exact `lock_pub == old_lock_pub`** (preventing accidental activation of an empty/wrong backup),
+   - Reads the real `read_url` from the new server,
+   - Signs and uploads `PUT ?lock_delegate` (`HUMOCO-LOCK-DELEGATE-V1`) for the new `(write_url, read_url)`,
+   - Clears the pause on the new server (`PUT ?revoke` with `clear: true` — **Point of No Return**), and
+   - Updates the signed `replacement` signpost on the old server URL via `PUT ?revoke`.
+7. **Decommission the Old Server Cleanly:**
+   - Set `lock.enabled = false` (`'enabled' => false` in `config.php` / `enabled = false` in `config.toml`) on the **old** server and **delete the old private lock key** (`.lock_key.php` / `SERVER_META["lock_key"]`).
+   - Keep the old server online for **several weeks** (at least longer than `post.ttl_days` and typical member offline gaps): `POST ?lock` and `POST ?lock_ticket` on the retired old server still return `410 Gone` with the signed `SyncRevocationNotice` signpost so returning members automatically follow the move (`v1 -> v2 -> v3`) and pick up their copied inbox messages even after 20+ days offline.
+
+---
+
+## 4. Lost Key vs. Stolen Key
+
+| Incident | Impact | Required Action |
+|---|---|---|
+| **Server lost / `lock_sk` destroyed** (no backup, server gone) | Existing vouchers stay **100% spendable offline (Yellow)**; no new Online-Green confirmations on this server. | If you still hold `admin_sk`, publish a `SyncRevocationNotice` (`PUT ?revoke`) without a replacement (or pointing to a fresh server for comfort sync). Voucher creators can optionally issue fresh 1:1 replacement vouchers on a new server. |
+| **`admin_sk` or `lock_sk` stolen / compromised** | Attacker with `lock_sk` could sign conflicting receipts (`EquivocationProof` permanently bans `lock_pub`), or with `admin_sk` could redirect locators (`HUMOCO-LOCK-DELEGATE-V1`). | Immediately revoke the compromised server (`PUT ?revoke` with `reason`, if `admin_sk` is intact) and warn community members via your out-of-band channels to distrust the compromised `admin_pub` / `lock_pub`. Do **not** reuse compromised keys. |
+
+---
+
+## 5. Retention Commitment & Group Dissolution
+
+- **Mandatory Retention Window:** A lock server MUST keep committed lock buckets reachable until **`retain_until_quarter + 30 days`** (`SPEC.md` §6.3, enforced automatically by retention GC — `DELETE ?account` and user quotas never delete active lock buckets).
+- **Never Delete Active Buckets Early:** Deleting lock data before `retain_until_quarter + 30 days` removes online double-spend protection (and triggers `Self-Freeze` if a client presents an existing receipt).
+- **If Your Club / Circle Dissolves:**
+  - Either **hand over / migrate** the server (Section 3) to another trusted community host until the last issued `retain_until_quarter + 30 days` has passed, **or**
+  - Announce shutdown well in advance (`PUT ?revoke`) and have **voucher creators** voluntarily exchange live vouchers **1:1** onto a new server. Existing vouchers remain safely spendable offline in the meantime.

@@ -5,7 +5,9 @@
 
 [server]
 bind = "127.0.0.1:8080"
+# Canonical HTTPS base URL for this server (update to the NEW domain when migrating).
 public_base_url = "https://sync.example.org"
+# Keep data_dir (and db_path contents including SERVER_META["lock_key"]) intact when migrating!
 data_dir = "humoco_sync_data"
 db_path = "./data/humoco-sync.redb"
 # Operator Ed25519 pubkey (64 lowercase hex chars). Required when enable_admin_app = true.
@@ -109,6 +111,7 @@ ttl_days = 90
 
 [profiles.free.channels.post]
 max_bytes = 262144
+# Inbox message retention (21d PHP default; 30d here; see docs/OPERATOR_GUIDE.md for offline moves)
 ttl_days = 30
 
 [profiles.free.channels.media]
@@ -193,6 +196,8 @@ max_user_bytes = 52428800
 [lock]
 # Voucher-pinned Sync Lock collision registry channel (SPEC Section 6)
 # Note: lock_sk/lock_pub are generated once in redb SERVER_META["lock_key"] — never configured here.
+# On a retired old server AFTER relocating, set enabled = false and delete the lock key (or keep
+# revocation active) — POST ?lock / ?lock_ticket still serve HTTP 410 + signed signpost.
 enabled = true
 # Maximum accepted bucket retention quarter (year * 4 + (q - 1), 8159 = 2039-Q4)
 max_retention_quarter = 8159

@@ -202,13 +202,12 @@ pub fn build_single_server_manifest(
     retain_until_quarter: u16,
 ) -> humoco_proto::AnchorManifest {
     humoco_proto::AnchorManifest {
-        threshold: 1,
-        servers: vec![signed_server_entry(
+        server: signed_server_entry(
             "https://sync1.example/sync.php",
             "https://sync1.example/humoco_sync_data",
             admin_sk,
             lock_pub,
-        )],
+        ),
         creator_root_pub,
         issued_at_ms: 1_794_916_800_000,
         retain_until_quarter,
@@ -268,22 +267,6 @@ pub fn server_entry_for_test(srv: &TestServer, admin_sk: &SigningKey) -> humoco_
         admin_sk,
         srv.state.db.lock_pubkey_bytes().unwrap(),
     )
-}
-
-pub fn build_multi_server_manifest(
-    servers: Vec<humoco_proto::ServerEntry>,
-    threshold: u8,
-    creator_root_pub: [u8; 32],
-    issued_at_ms: u64,
-    retain_until_quarter: u16,
-) -> humoco_proto::AnchorManifest {
-    humoco_proto::AnchorManifest {
-        threshold,
-        servers,
-        creator_root_pub,
-        issued_at_ms,
-        retain_until_quarter,
-    }
 }
 
 pub async fn start_lock_test_server(allow_pow_tickets: bool) -> (SigningKey, String, TestServer) {

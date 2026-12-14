@@ -11,7 +11,7 @@ Automated AI security auditors often evaluate backend HTTP/storage servers using
 In **`humoco-sync`**, the security model is a **100% blind, zero-knowledge encrypted drop and blind collision lock registry** implemented in wire parity across `php/` and `rust/`:
 * **Zero Plaintext Knowledge:** Client slots (`card`, `card_delta`, `wot`, `backup`, `backup_delta`, `post`), media blobs, and 701-byte `LockEntry` records carry zero unencrypted amounts, currencies, identities, or PII.
 * **Two Wire-Equivalent Runtimes (`SPEC.md`):** Shared-hosting PHP ($\ge 8.1$) and the `#![forbid(unsafe_code)]` Rust daemon (`redb` + `axum`) share one canonical HTTP wire specification and must stay parity-aligned without legacy compatibility branches.
-* **Byzantine Lock Safety vs. Static Public Reads:** Public static reads maximize scalability and caching while write-once lock admission, anti-amnesia self-freeze, and 3-phase committee rotation (`SyncLocks.tla`, `Rotation.tla`) defend against server equivocation and rollback.
+* **Byzantine Lock Safety vs. Static Public Reads:** Public static reads maximize scalability and caching while write-once lock admission, anti-amnesia self-freeze, and `EquivocationProof` deterrence (`SyncLocksLaw2.tla`) defend against server equivocation and rollback under strictly `N = 1` single-server Phase-1 Sync-Locks.
 
 Blindly "fixing" intentional zero-knowledge, static-read, partial-batch, or anti-amnesia properties breaks protocol parity and double-spend protection.
 
@@ -24,7 +24,7 @@ Before triaging findings, the auditor MUST inspect:
 2. [`README.md`](../../README.md) — Dual-runtime architecture, quick start, and unified blackbox/hoster test entry points.
 3. [`STATUS.md`](../../STATUS.md) — Implemented milestones (`SYNC-001`–`SYNC-015`, `S01`–`S09` audit sweep, and TLA+ V3 verification).
 4. [`php/README.md`](../../php/README.md) — Shared-hosting PHP >= 8.1 invariants, 1-inode rate limiter, and `.htaccess` hardening.
-5. [`formal/README.md`](../../formal/README.md) — Formal TLA+ safety and liveness proofs (`SyncLocks.tla`, `Rotation.tla`).
+5. [`formal/README.md`](../../formal/README.md) — Formal TLA+ safety and liveness proofs (`SyncLocksLaw2.tla`, `RestoreReconciliation.tla`).
 6. [`AGENTS.md`](../../AGENTS.md) (and optional workspace [`../AGENTS.md`](../../../AGENTS.md)) — Zero-knowledge comfort & lock server guardrails, PHP↔Rust parity, and Pre-Launch Zero-Compat policy.
 
 ---
@@ -34,16 +34,16 @@ Before triaging findings, the auditor MUST inspect:
 Auditors must evaluate candidate findings against these 10 non-negotiable architectural invariants:
 
 ### 1. Zero-Knowledge Public Static Reads (`GET <read_url>/...`)
-- **Invariant:** Static delivery of encrypted slots (`<id>.<ch>.bin`), encrypted media blobs (`<blob_id>.media.bin`), blind 701-byte `.lock` entries, `/anchors/<anchor_id>.bin`, `revocation.json`, and friends-only `index.json` (`ETag` / `304 Not Modified`) is intentionally unauthenticated so standard static web servers (Apache/Nginx/Caddy) can serve reads without invoking PHP.
+- **Invariant:** Static delivery of encrypted slots (`<id>.<ch>.bin`), encrypted media blobs (`<blob_id>.media.bin`), blind 701-byte `.lock` entries, `revocation.json`, and friends-only `index.json` (`ETag` / `304 Not Modified`) is intentionally unauthenticated so standard static web servers (Apache/Nginx/Caddy) can serve reads without invoking PHP.
 - **Rule:** Flagging unauthenticated `GET <read_url>/...` reads on client-side AEAD-encrypted blobs or blind lock hashes as broken access control is a `[FALSE POSITIVE / MISINTERPRETATION]`.
 
 ### 2. Unauthenticated `POST ?lock` & Zero-Write WAF Probe Admission (`SPEC.md` §6.4–§6.6)
-- **Invariant:** `POST ?lock`, `GET ?lock_selftest`, and `GET ?lock_freeze` intentionally do not require member Ed25519 session headers so any PoS recipient can submit causal lock batches (`CausalOutputProof` + `HUMOCO_LOCK_POW_V1` + 1-child-per-output + valid `GenesisTicket` on bucket creation) or execute a zero-write signed WAF probe.
+- **Invariant:** `POST ?lock` and `GET ?lock_selftest` intentionally do not require member Ed25519 session headers so any PoS recipient can submit causal lock batches (`CausalOutputProof` + `HUMOCO_LOCK_POW_V1` + 1-child-per-output + valid `GenesisTicket` on bucket creation) or execute a zero-write signed WAF probe.
 - **Rule:** Flagging `POST ?lock` for lacking member `X-Drop-Signature` headers is an `[INTENTIONAL DESIGN REQUIREMENT]`. *(By contrast, bypassing causal/PoW/ticket checks, mutating disk/DB state during a WAF probe, or lacking IP rate limiting remain `[CONFIRMED VULNERABILITY]`.)*
 
-### 3. Ephemeral Non-Backed-Up `lock_sk` & Anti-Amnesia Self-Freeze (`SPEC.md` §6.1, §6.6)
-- **Invariant:** `lock_sk` lives strictly inside `<data_dir>` (`SERVER_META["lock_key"]` in Rust `redb`; `<data_dir>/.lock_key.php` formatted with `<?php __halt_compiler(); ?>` in PHP) and is never placed in `config.toml`, `config.php`, or external backups. When a valid self-signed `known_head_receipt` is ahead of or diverges from local bucket state, the server intentionally marks the bucket permanently `409 bucket_self_frozen` to prevent silent rollback equivocation.
-- **Rule:** Flagging the deliberate non-backup of `lock_sk` or permanent `409 bucket_self_frozen` on verified rollback evidence as a durability bug or self-DoS is an `[INTENTIONAL DESIGN REQUIREMENT]`. *(Unsigned/forged receipts triggering freeze or direct HTTP exposure of `.lock_key.php` remain `[CONFIRMED VULNERABILITY]`.)*
+### 3. Copied `lock_sk` Across Moves & Anti-Amnesia Self-Freeze (`SPEC.md` §6.1, §6.6, §7)
+- **Invariant:** `lock_sk` lives strictly inside `<data_dir>` (`SERVER_META["lock_key"]` in Rust `redb`; `<data_dir>/.lock_key.php` formatted with `<?php __halt_compiler(); ?>` in PHP) and is never placed in `config.toml` or `config.php`; backups must always snapshot `lock_sk` and lock buckets together (never restoring stale snapshots). When a valid self-signed `known_head_receipt` is ahead of or diverges from local bucket state, the server intentionally marks the bucket permanently `409 bucket_self_frozen` to prevent silent rollback equivocation.
+- **Rule:** Flagging permanent `409 bucket_self_frozen` on verified rollback evidence as a self-DoS is an `[INTENTIONAL DESIGN REQUIREMENT]`. *(Unsigned/forged receipts triggering freeze or direct HTTP exposure of `.lock_key.php` remain `[CONFIRMED VULNERABILITY]`.)*
 
 ### 4. Partial-Batch Conflict Prefix Commit (`SPEC.md` §6.6)
 - **Invariant:** During a sequential `POST ?lock` batch (`1..=64` entries), if entry `idx` hits an existing slot with differing `wire_bytes[0..693]`, valid ancestor entries `0..idx` are intentionally committed, entry `idx` returns `ConflictSeen` + `competing_entry`, and entries `> idx` are aborted.
@@ -59,11 +59,11 @@ Auditors must evaluate candidate findings against these 10 non-negotiable archit
 
 ### 7. `DELETE ?account` Lock-Channel Immunity & Quarterly Retention GC (`SPEC.md` §6)
 - **Invariant:** `DELETE ?account` wipes user slots, media blobs, and memberships while intentionally preserving committed Lock Channel entries and buckets until `retain_until_quarter + 30d` so double-spend evidence cannot be erased by the offender (lock entries hold zero PII, amounts, or identities).
-- **Rule:** Flagging retained `.lock` / `LOCK_CONFLICTS` / `/anchors/<id>.bin` data after `DELETE ?account` as a GDPR/account-wipe omission is an `[INTENTIONAL DESIGN REQUIREMENT]`.
+- **Rule:** Flagging retained `.lock` / `LOCK_BUCKETS` / `LOCK_ENTRIES` data after `DELETE ?account` as a GDPR/account-wipe omission is an `[INTENTIONAL DESIGN REQUIREMENT]`.
 
-### 8. 0-Second Creator Pure-Growth / Unanimous-Cosigner Timelock vs. 72-Hour Rotation Timelock (`SYNC-010`/`SYNC-012`)
-- **Invariant:** `effective_proposal_timelock_secs` permits `0s` timelock ONLY when either (`initiator == Creator`, `cosigner_mig_pubs` is empty, AND `is_pure_committee_growth` holds — `N=1 -> 2/3` pure server additions without removing or replacing any existing server) OR all declared `cosigner_mig_pubs` unanimously cosign; all other rotations enforce the full `72h` (`259200s`) timelock, `30d` creator-inactivity cosigner takeover, and `threshold >= 2` floor.
-- **Rule:** Flagging `0s` timelock on creator-only pure-growth committees without cosigners (or unanimous cosigner commits) as a missing timelock is an `[INTENTIONAL DESIGN REQUIREMENT]`. *(Allowing `0s` on shrinks, server replacements, partial/missing `cosigner_mig_pubs` consent, or non-unanimous proposals remains `[CONFIRMED VULNERABILITY]`.)*
+### 8. Retired Server `410` Signpost Priority Over `lock.enabled = false` (`SPEC.md` §7.1)
+- **Invariant:** When a server has an active `revocation` notice, `POST ?lock` and `POST ?lock_ticket` check revocation BEFORE `lock.enabled` (and before PHP `.lock_key.php` init) so retired servers with `lock.enabled = false` and deleted private lock keys keep serving HTTP `410 Gone` + signed `SyncRevocationNotice`.
+- **Rule:** Flagging `410` responses on `POST ?lock` / `?lock_ticket` while `lock.enabled = false` and active revocation exists is an `[INTENTIONAL DESIGN REQUIREMENT]`.
 
 ### 9. Fixed 1-Inode PHP Rate Limiter & Proxy-Safe Member Exemption (`php/README.md`)
 - **Invariant:** `php/sync.php` uses a fixed 65,564-byte single-file 4,096-bucket hash table (`ratelimit.bin.php` under `flock`) to prevent shared-hosting inode exhaustion, and exempts valid Ed25519-signed member requests from IP failure throttling (enforcing per-pubkey limits instead) to avoid Cloudflare/CGNAT lockouts.
@@ -83,12 +83,12 @@ For **every** candidate finding produced during an audit pass, answer these four
 * **Question:** Does the finding permit unauthenticated/unauthorized mutation, equivocation, rollback bypass, PII/key leakage (`lock_sk`, `admin` tokens, email plaintext), SSRF/XSS/CSRF, quota starvation, or PHP↔Rust wire divergence — or does it only observe public ciphertext/blind hashes?
 * **Rule:** Public static exposure of client-encrypted slots or blind 701-byte `.lock` entries is intentional; breaking cryptographic admission, isolation, or server-side key secrecy is a real defect.
 
-### 2. Double-Spend & Byzantine Safety
-* **Question:** Would applying the suggested fix weaken anti-amnesia (`lock_sk` / `Self-Freeze`), partial-batch `ConflictSeen` reporting, `DELETE ?account` lock immunity, `72h` rotation timelocks, or TLA+ quorum intersection invariants?
-* **Rule:** Never relax lock durability, rollback detection, or committee rotation constraints to satisfy generic CRUD assumptions.
+### 2. Double-Spend & Equivocation Safety
+* **Question:** Would applying the suggested fix weaken anti-amnesia (`lock_sk` / `Self-Freeze`), partial-batch `ConflictSeen` reporting, `DELETE ?account` lock immunity, or TLA+ `EquivocationProof` invariants?
+* **Rule:** Never relax lock durability or rollback detection to satisfy generic CRUD assumptions.
 
 ### 3. Established Specification Check
-* **Question:** Is the behavior explicitly specified in `SPEC.md` (`v1.2`), `php/README.md`, `formal/README.md` (`SyncLocks.tla`/`Rotation.tla`), or `STATUS.md` (`SYNC-001`–`SYNC-015`)?
+* **Question:** Is the behavior explicitly specified in `SPEC.md`, `php/README.md`, `formal/README.md` (`SyncLocksLaw2.tla`/`RestoreReconciliation.tla`), or `STATUS.md`?
 * **Rule:** Behavior mandated by `SPEC.md` and formally verified in `formal/` is `[INTENTIONAL DESIGN REQUIREMENT]`.
 
 ### 4. Dual-Runtime Parity & Functional Trade-Off Evaluation
@@ -130,5 +130,5 @@ Include this summary when documenting triage decisions in `prompts/reports/` or 
 | SYNC-S01-01 | CWE-306 | `[INTENTIONAL DESIGN REQUIREMENT]` | `POST ?lock` intentionally accepts unauthenticated PoS batches gated by `CausalOutputProof`, `HUMOCO_LOCK_POW_V1`, and `GenesisTicket` (`SPEC.md` §6.6). | Preserved; audited proof & PoW checks instead. |
 | SYNC-S03-02 | CWE-459 | `[INTENTIONAL DESIGN REQUIREMENT]` | `DELETE ?account` preserves Lock Channel entries until `retain_until_quarter + 30d` so offenders cannot erase double-spend evidence (`SPEC.md` §6). | Preserved; verified user slot/media wipe only. |
 | SYNC-S04-03 | CWE-284 | `[FALSE POSITIVE / MISINTERPRETATION]` | Static `<read_url>/<id>.<ch>.bin` reads return client-side AEAD ciphertext; confidentiality does not rely on HTTP read auth. | Discarded as false positive. |
-| SYNC-S07-04 | CWE-362 | `[INTENTIONAL DESIGN REQUIREMENT]` | `0s` rotation timelock is strictly gated on `Creator` + empty `cosigner_mig_pubs` + `lock_is_pure_committee_growth` (or unanimous cosigners, `SPEC.md` §7). | Invariant verified across PHP & Rust. |
+| SYNC-S07-04 | CWE-284 | `[INTENTIONAL DESIGN REQUIREMENT]` | Retired host with `lock.enabled = false` returns `410` + signed `SyncRevocationNotice` on `POST ?lock` (`SPEC.md` §7.1). | Invariant verified across PHP & Rust. |
 ```

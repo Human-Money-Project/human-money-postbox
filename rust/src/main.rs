@@ -758,15 +758,14 @@ fn run_make_lock_sample(args: MakeLockSampleArgs<'_>) -> i32 {
         );
         let locator_sig = admin_sk.sign(msg.as_bytes()).to_bytes();
         AnchorManifest {
-            threshold: 1,
-            servers: vec![ServerEntry {
+            server: ServerEntry {
                 write_url,
                 read_url,
                 admin_pub,
                 lock_pub,
                 locator_issued_at,
                 locator_sig,
-            }],
+            },
             creator_root_pub: creator_mig_pub,
             issued_at_ms: 1_794_916_800_000,
             retain_until_quarter: args.quarter,

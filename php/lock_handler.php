@@ -1,7 +1,12 @@
 <?php
 /**
  * HuMoCo Lock Channel Handler (SPEC.md Section 6).
- * Static, pubkey-pinned Write-Once First-Write-Wins lock registry.
+ * Strictly single-server (N = 1), pubkey-pinned Write-Once First-Write-Wins lock registry.
+ *
+ * Phase 1 (humoco-sync) intentionally uses strictly N = 1 (one fixed cooperative server per
+ * voucher for groups/regions -- no custody, no zero-trust blockchain BFT). Outages degrade cleanly
+ * to Offline-Yellow; server dishonesty is cryptographically exposed via EquivocationProof (and
+ * double-spenders via Layer-1 SST V5). Multi-operator cells belong in Phase 2 (HMNN v2, ADR-001).
  * Strictly isolated from .state.php, global .lock, rebuild_index(), and media logic.
  */
 
@@ -507,36 +512,16 @@ function lock_encode_server(array $s): ?string {
     return $ap . $lp;
 }
 
-function lock_validate_committee(array $servers, int $q): ?array {
-    if (!array_is_list($servers)) return null;
-    $n = count($servers);
-    if ($n < 1 || $n > 5 || $q < 1 || $q > $n || (2 * $q <= $n)) return null;
-    $seen = [];
-    foreach ($servers as $s) {
-        if (!is_array($s)) return null;
-        $lp = $s['lock_pub'] ?? null;
-        if (lock_hex_bytes($lp, 32) === null || isset($seen[$lp])) return null;
-        $seen[$lp] = true;
-    }
-    return ['members' => array_keys($seen), 'threshold' => $q];
-}
-
 function lock_anchor_id(array $m): ?string {
-    $thr = $m['threshold'] ?? null;
-    if (!is_int($thr) || !is_int($m['issued_at_ms'] ?? null) || $m['issued_at_ms'] <= 0) return null;
+    if (!is_int($m['issued_at_ms'] ?? null) || $m['issued_at_ms'] <= 0) return null;
     $q = $m['retain_until_quarter'] ?? null;
     if (!is_int($q) || lock_decode_quarter($q) === null) return null;
     $cRoot = lock_hex_bytes($m['creator_root_pub'] ?? null, 32);
     if ($cRoot === null) return null;
-    $srvs = $m['servers'] ?? null;
-    if (!is_array($srvs) || !array_is_list($srvs) || lock_validate_committee($srvs, $thr) === null) return null;
-    $sBin = '';
-    foreach ($srvs as $s) {
-        $enc = is_array($s) ? lock_encode_server($s) : null;
-        if ($enc === null) return null;
-        $sBin .= $enc;
-    }
-    return hash('sha256', "HUMOCO_ANCHOR_MANIFEST_V1\0" . chr($thr) . chr(count($srvs)) . $sBin . $cRoot . pack('P', $m['issued_at_ms']) . pack('v', $q), true);
+    $srv = $m['server'] ?? null;
+    $sBin = is_array($srv) ? lock_encode_server($srv) : null;
+    if ($sBin === null) return null;
+    return hash('sha256', "HUMOCO_ANCHOR_MANIFEST_V1\0" . $sBin . $cRoot . pack('P', $m['issued_at_ms']) . pack('v', $q), true);
 }
 
 function lock_parse_entry(string $wireHex): ?array {
@@ -680,8 +665,8 @@ function lock_admit_bucket_manifest_and_ticket(array $keys, array $req, string $
     $m = $req['manifest'] ?? null; $t = $req['genesis_ticket'] ?? null;
     if (!is_array($m) || !is_array($t)) lock_fail(400, 'Missing AnchorManifest or GenesisTicket for bucket admission');
     if (lock_anchor_id($m) !== $a32) lock_fail(400, 'Manifest anchor_id mismatch');
-    $comm = lock_validate_committee($m['servers'], (int)$m['threshold']);
-    if ($comm === null || !in_array($keys['pkHex'], $comm['members'], true)) lock_fail(400, 'This server lock_pub is not in manifest committee');
+    $srvLock = is_array($m['server'] ?? null) ? ($m['server']['lock_pub'] ?? null) : null;
+    if ($srvLock !== $keys['pkHex']) lock_fail(400, 'This server lock_pub does not match manifest server');
     lock_check_manifest_not_future($m, $now);
     $q = (int)$m['retain_until_quarter'];
     $tSig = lock_hex_bytes($t['sig'] ?? null, 64); $tIss = $t['issued_at'] ?? null;
@@ -989,6 +974,13 @@ function lock_maybe_handle_request(array $config, string $configFile, string $da
     try {
         @ignore_user_abort(true); @set_time_limit(30);
         $p = lock_paths($dataDir);
+        $qCount = count($_GET);
+        // Check active revocation BEFORE `lock.enabled` and BEFORE loading/initializing `.lock_key.php`
+        // so a retired host with `lock.enabled = false` and deleted private lock key still returns
+        // HTTP 410 + signed SyncRevocationNotice on POST ?lock and POST ?lock_ticket.
+        if ($method === 'POST' && (isset($_GET['lock_ticket']) || isset($_GET['lock'])) && $qCount === 1) {
+            lock_check_revoked($dataDir);
+        }
         if (!$cfg['enabled']) lock_fail(404, 'Lock channel is disabled');
         if (!lock_ip_ratelimit_allow($p, $disableRateLimit)) { header('Retry-After: 2'); lock_fail(429, 'IP rate limit exceeded'); }
         $keys = lock_load_or_init_keys($dataDir);
@@ -999,7 +991,6 @@ function lock_maybe_handle_request(array $config, string $configFile, string $da
             elseif (random_int(1, 100) !== 1) return;
             try { lock_run_gc($dataDir, time()); } catch (\Throwable) {}
         });
-        $qCount = count($_GET);
         if ($method === 'GET' && isset($_GET['lock_selftest']) && $qCount === 1) lock_ok(200, lock_read_json($p['meta'] . '/selftest.json') ?? lock_build_selftest($dataDir, $cfg, $keys, $now), true);
         if ($method === 'POST' && isset($_GET['lock_selftest']) && $qCount === 1) {
             $raw = lock_read_bounded_body(4096, 'Lock selftest payload too large');

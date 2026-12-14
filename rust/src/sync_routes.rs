@@ -1095,13 +1095,15 @@ async fn handle_put_lock_delegate(state: &AppState, headers: &HeaderMap, body: B
 }
 
 async fn handle_post_lock_ticket(state: &AppState, headers: &HeaderMap, body: Body) -> Response {
-    if !state.config.lock.enabled {
-        return json_error(StatusCode::NOT_FOUND, "Lock channel is disabled");
-    }
+    // Check active revocation BEFORE `lock.enabled` so retired hosts with `lock.enabled = false`
+    // and deleted private lock keys still serve HTTP 410 + signed SyncRevocationNotice.
     match state.db.get_revocation() {
         Ok(Some(_)) => return gone_revoked_response(state, false),
         Ok(None) => {}
         Err(e) => return db_err_to_response(e),
+    }
+    if !state.config.lock.enabled {
+        return json_error(StatusCode::NOT_FOUND, "Lock channel is disabled");
     }
 
     let has_any_auth_header = headers.contains_key("x-drop-pubkey")
@@ -1168,13 +1170,15 @@ async fn handle_post_lock_ticket(state: &AppState, headers: &HeaderMap, body: Bo
 }
 
 async fn handle_post_lock(state: &AppState, body: Body) -> Response {
-    if !state.config.lock.enabled {
-        return json_error(StatusCode::NOT_FOUND, "Lock channel is disabled");
-    }
+    // Check active revocation BEFORE `lock.enabled` so retired hosts with `lock.enabled = false`
+    // and deleted private lock keys still serve HTTP 410 + signed SyncRevocationNotice.
     match state.db.get_revocation() {
         Ok(Some(_)) => return gone_revoked_response(state, false),
         Ok(None) => {}
         Err(e) => return db_err_to_response(e),
+    }
+    if !state.config.lock.enabled {
+        return json_error(StatusCode::NOT_FOUND, "Lock channel is disabled");
     }
 
     let bytes = match axum::body::to_bytes(body, 256 * 1024).await {

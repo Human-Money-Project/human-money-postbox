@@ -11,7 +11,7 @@ You are an **Engineer for `humoco-sync`**, providing two wire-compatible zero-kn
 ## Core Paradigm & Role in HuMoCo
 
 1. **NO Blockchain, NO Global Ledger, 100% Zero-Knowledge:** There are NO blocks, consensus, mining, staking, gas fees, or server-side plaintext accounts. Servers NEVER see plaintext amounts, currencies, voucher IDs, contact graphs, or PII.
-2. **Optional UX & Information-Flow Comfort Infrastructure:** Layer 1 (`human-money-core`) MUST always work 100% offline without servers. `humoco-sync` is **optional comfort infrastructure** (encrypted backups, marketplace/ads, contact cards, WoT distribution, async payments/co-signing) that makes daily handling dramatically faster and smoother, plus the **launch Layer-2 Blind Collision Lock Registry** (`LockCommittee`).
+2. **Optional UX & Information-Flow Comfort Infrastructure:** Layer 1 (`human-money-core`) MUST always work 100% offline without servers. `humoco-sync` is **optional comfort infrastructure** (encrypted backups, marketplace/ads, contact cards, WoT distribution, async payments/co-signing) that makes daily handling dramatically faster and smoother, plus the **Phase-1 Blind Collision Lock Registry** (`N = 1` single fixed cooperative server per voucher — no committees, no zero-trust BFT).
 3. **Decentralization via Dual Runtime (PHP Remains First-Class):**
    - `php/` (`PHP >= 8.1`, `ext-sodium`, `sha3-256`, no DB/root, ZIP-uploadable from `human-money-app`) enables anyone with simple shared web hosting to contribute, preventing centralization.
    - `rust/` (`humoco-sync-server`, `#![forbid(unsafe_code)]`, `redb`, `axum`) complements PHP for larger or paid community providers.
@@ -21,8 +21,8 @@ You are an **Engineer for `humoco-sync`**, providing two wire-compatible zero-kn
 
 - **Strict 4-Way Wire Parity:** `php/` ↔ `rust/` ↔ [`SPEC.md`](SPEC.md) ↔ sibling [`../humoco-proto`](../humoco-proto) MUST stay byte- and status-code-identical (`200`/`304`/`400`/`401`/`403`/`405`/`409`/`410`/`507`).
 - **Rust & PHP Invariants:** Keep `#![forbid(unsafe_code)]` in `rust/`; preserve PHP `link()` + `fsync()` write-once durability, `ignore_user_abort(true)`, and the 1-inode `ratelimit.bin.php` (never spam shared-hosting inodes).
-- **Lock & Anti-False-Positive Invariants:** Before flagging security findings or changing auth/lock logic, read [`docs/security/DESIGN_INTENT_TRIAGE.md`](docs/security/DESIGN_INTENT_TRIAGE.md) (10 intentional invariants: public static reads on ciphertext/blind `.lock`s, unauthenticated causal/PoW `POST ?lock`, ephemeral non-backed-up `lock_sk` + `Self-Freeze`, partial-batch prefix commit, `DELETE ?account` lock immunity, Hybrid `admin_app`/`registered`/Free-Pool isolation, `0s` pure-growth creator timelock + `threshold >= 2` floor).
-- **Authoritative References:** [`SPEC.md`](SPEC.md), [`php/README.md`](php/README.md), [`formal/README.md`](formal/README.md) (`SyncLocksLaw2.tla`, `RotationLaw3.tla`), [`prompts/AUDIT_LOOP.md`](prompts/AUDIT_LOOP.md), [`STATUS.md`](STATUS.md).
+- **Lock & Anti-False-Positive Invariants:** Before flagging security findings or changing auth/lock logic, read [`docs/security/DESIGN_INTENT_TRIAGE.md`](docs/security/DESIGN_INTENT_TRIAGE.md) (intentional invariants: public static reads on ciphertext/blind `.lock`s, unauthenticated causal/PoW `POST ?lock`, non-backed-up `lock_sk` + `Self-Freeze`, partial-batch prefix commit, `DELETE ?account` lock immunity, Hybrid `admin_app`/`registered`/Free-Pool isolation, and `410` signpost priority over `lock.enabled = false` on retired servers).
+- **Authoritative References:** [`SPEC.md`](SPEC.md), [`docs/OPERATOR_GUIDE.md`](docs/OPERATOR_GUIDE.md), [`php/README.md`](php/README.md), [`formal/README.md`](formal/README.md) (`SyncLocksLaw2.tla`, `RestoreReconciliation.tla`), [`prompts/AUDIT_LOOP.md`](prompts/AUDIT_LOOP.md), [`STATUS.md`](STATUS.md).
 
 ## Verification Gates
 

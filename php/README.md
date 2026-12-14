@@ -1,6 +1,6 @@
 # HuMoCo Sync Service (`humoco-sync/php`)
 
-The **HuMoCo PHP Sync Service** is an ultra-lightweight, zero-dependency PHP script for privacy-preserving, zero-knowledge synchronization (backups, marketplace listings/media, contact cards, Web of Trust sync, async dual-delivery payments) and the **launch Blind Collision Lock Channel** (`LockCommittee`) in the decentralized **Human Money (HuMoCo)** ecosystem. It runs on ordinary PHP $\ge 8.1$ shared web hosting with zero database or daemon setup so anyone with simple webspace can contribute and prevent centralization.
+The **HuMoCo PHP Sync Service** is an ultra-lightweight, zero-dependency PHP script for privacy-preserving, zero-knowledge synchronization (backups, marketplace listings/media, contact cards, Web of Trust sync, async dual-delivery payments) and the **Phase-1 Blind Collision Lock Channel** (`N = 1` single server per voucher) in the decentralized **Human Money (HuMoCo)** ecosystem. It runs on ordinary PHP $\ge 8.1$ shared web hosting with zero database or daemon setup so anyone with simple webspace can contribute and prevent centralization. See [`../docs/OPERATOR_GUIDE.md`](../docs/OPERATOR_GUIDE.md) for backup, HA, and server-move instructions.
 
 ---
 
@@ -85,7 +85,7 @@ return [
         'enabled'                      => true,
         'max_retention_quarter'        => 8159,  // 2039-Q4
         'max_inodes'                   => 50000, // 80% soft warning in ?info, hard 507 on new tickets at 100%
-        'max_buckets'                  => 50000, // hard cap on tracked rotation/lock buckets
+        'max_buckets'                  => 50000, // hard cap on tracked lock buckets
         'max_entries_per_bucket'       => 1024,  // max slots per unbound series bucket
         'max_entries_per_bound_bucket' => 512,   // max slots per single-voucher bound bucket
         'pow_base_bits'                => 0,

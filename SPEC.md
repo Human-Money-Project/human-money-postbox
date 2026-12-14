@@ -318,32 +318,26 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
    - `retention_covers(deletable_at_ms, retain_until_quarter)`: `true` iff `quarter_of_timestamp_ms(deletable_at_ms)` yields `Some(req)` with `retain_until_quarter >= req`.
    - **Physical Deletion Threshold:** Bucket directory `locks/<YYYY-QN>/<bucket_hex64>/` (or all bucket records in Rust) may ONLY be purged once `now_secs >= quarter_end_exclusive_secs(retain_until_quarter) + 30 * 86_400`, where `quarter_end_exclusive_secs` is the first Unix second of the following quarter (`00:00:00Z`). Deletion is strictly bucket-wise. `DELETE ?account`, storage quota exhaustion, and inode exhaustion **never** purge active lock buckets.
 
-2. **Migration Seed & Anchor Manifest Identity:**
-   - Migration key seed per anchor set:
-     `mig_seed = HMAC-SHA256(key = master_seed, msg = b"HUMOCO_ANCHOR_MIG_SEED_V1:" || anchor_nonce)`
-   - `NominatedBy` canonical bytes: `0x00` for `Creator`; `0x01 || idx: u8` for `Cosigner(idx)`.
-   - `ServerEntry` fields & validation: `{ write_url, read_url, admin_pub, lock_pub, locator_issued_at, locator_sig, nominated_by }` where `write_url`/`read_url` satisfy the locator URL policy (`https://`, or `http://` strictly for loopback hosts, without credentials/whitespace/control chars), `locator_issued_at > 0`, and `locator_sig` is a valid Ed25519 signature by `admin_pub` over `HUMOCO-LOCK-DELEGATE-V1\n<admin_pub>\n<lock_pub>\n<write_url>\n<read_url>\n<locator_issued_at>`.
+2. **Anchor Manifest Identity (`N = 1` Single Fixed Server):**
+   - `ServerEntry` fields & validation: `{ write_url, read_url, admin_pub, lock_pub, locator_issued_at, locator_sig }` where `write_url`/`read_url` satisfy the locator URL policy (`https://`, or `http://` strictly for loopback hosts, without credentials/whitespace/control chars), `locator_issued_at > 0`, and `locator_sig` is a valid Ed25519 signature by `admin_pub` over `HUMOCO-LOCK-DELEGATE-V1\n<admin_pub>\n<lock_pub>\n<write_url>\n<read_url>\n<locator_issued_at>`.
    - `ServerEntry` canonical bytes (`encode_server_entry`):
-     `admin_pub (32B) || lock_pub (32B) || nominated_by_bytes` (`write_url`/`read_url`/`locator_issued_at`/`locator_sig` are excluded from the manifest hash and structural committee-identity equality in Rev>=2 so admin-signed server relocations preserve `anchor_id` and update endpoints cleanly).
-   - `AnchorManifest` canonical `anchor_id` (`SHA-256`, always computed over Genesis Rev-1 layout):
+     `admin_pub (32B) || lock_pub (32B)` (`write_url`/`read_url`/`locator_issued_at`/`locator_sig` are excluded from the manifest hash and structural server-identity equality so admin-signed server relocations preserve `anchor_id` and update endpoints cleanly while keeping `admin_pub` cryptographically pinned).
+   - `AnchorManifest`: `{ server: ServerEntry, creator_root_pub, issued_at_ms, retain_until_quarter }` — strictly `N = 1` fixed server per voucher, no committee rotation.
+   - `AnchorManifest` canonical `anchor_id` (`SHA-256`, fixed `132`-byte preimage):
      ```text
      SHA-256(
        b"HUMOCO_ANCHOR_MANIFEST_V1\0" (26B)
-       || 1u64.to_le_bytes() (8B)
-       || [threshold: u8] (1B)
-       || [servers.len() as u8] (1B)
-       || concat(encode_server_entry(s) for s in servers)
-       || creator_mig_pub (32B)
-       || [cosigner_mig_pubs.len() as u8] (1B)
-       || concat(g for g in cosigner_mig_pubs)
+       || server.admin_pub (32B)
+       || server.lock_pub (32B)
+       || creator_root_pub (32B)
        || issued_at_ms.to_le_bytes() (8B)
        || retain_until_quarter.to_le_bytes() (2B)
      )
      ```
-     Committee bounds: `1 <= servers.len() <= 5`, `1 <= threshold <= servers.len()`, and `2 * threshold > servers.len()`. `anchor_id` equals the L1 genesis header field `voucher.layer2_anchor`.
+     `anchor_id` equals the L1 genesis header field `voucher.layer2_anchor`.
 
 3. **Slots, Per-Server File Paths & Cryptographic Domain Separators (all `SHA-256`):**
-   - `slot` (canonical across all servers of an anchor set):
+   - `slot` (canonical for an anchor):
      `SHA-256(b"HUMOCO_SYNC_SLOT_V1" || anchor_id (32B) || ds_tag_bytes (32B))`
      where `ds_tag_bytes` is `decode_bs58_32(init.t_id)` at `depth == 0`, and `decode_bs58_32(tx.trap_data.ds_tag)` at `depth >= 1`.
    - `bucket` (`B_S`, per server):
@@ -352,8 +346,8 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
      `SHA-256(b"HUMOCO_SYNC_FILE_V1" || slot (32B) || lock_pub (32B))`
    - `GenesisTicket` signature preimage (Ed25519 by `S.lock_sk`):
      `SHA-256(b"HUMOCO_GENESIS_TICKET_V1" || anchor_id (32B) || retain_until_quarter.to_le_bytes() (2B) || issued_at.to_le_bytes() (8B) || lock_pub (32B) || (0x00 if unbound else 0x01 || bound_root_slot (32B)))`
-     *(Cosigner-anchored buckets with non-empty `cosigner_mig_pubs` MUST bind `bound_root_slot` on creation and accept at most one `depth == 0` root slot matching it; `422` if omitted, `403` on a second root slot.)*
-   - `depth = 0` root migration authorization (`root_mig_sig`, Ed25519 by `creator_mig_sk`, verified against `manifest.authority.creator_mig_pub`):
+     *(When `bound_root_slot` is set, the bucket is bound to that single voucher and accepts at most one `depth == 0` root slot matching it; `403` on a differing root slot.)*
+   - `depth = 0` root migration authorization (`root_mig_sig`, Ed25519 by `creator_root_sk`, verified against `manifest.creator_root_pub`):
      `SHA-256(b"HUMOCO_ROOT_MIG_AUTH_V1" || anchor_id (32B) || root_slot (32B) || genesis_pubkey (32B))`
    - `CausalOutputProof` signature preimage (Ed25519 by `sender_pubkey`, verified against parent's `receiver_pubkey_hash` for `output_branch == 0` or `change_pubkey_hash` for `output_branch == 1`):
      ```text
@@ -419,7 +413,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
    | `171..203` | 32 | `change_pubkey_hash` | 32B decoded `tx.change_ephemeral_pub_hash` (zeros if `has_change == 0`) |
    | `203..267` | 64 | `causal_sig` | Ed25519 signature by `sender_pubkey` over `CausalOutputProof` |
    | `267..268` | 1 | `has_root_mig_sig` | `1u8` iff `depth == 0`, else `0u8` |
-   | `268..332` | 64 | `root_mig_sig` | Ed25519 signature by `creator_mig_sk` (`HUMOCO_ROOT_MIG_AUTH_V1`), zeros if `depth > 0` |
+   | `268..332` | 64 | `root_mig_sig` | Ed25519 signature by `creator_root_sk` (`HUMOCO_ROOT_MIG_AUTH_V1`), zeros if `depth > 0` |
    | `332..693` | 361 | `encrypted_payload` | `nonce (24B) || XChaCha20-Poly1305 ciphertext + tag (337B)` |
    | `693..701` | 8 | `pow_nonce` | `u64` LE solving `HUMOCO_LOCK_POW_V1` |
 
@@ -437,7 +431,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
   2. an `admin_app` member on channel `lock`, or
   3. an active `registered` user whose account is not downgraded/disabled.
   *(If server config enables `allow_pow_tickets = true`, an unauthenticated request carrying `pow_timestamp` (`|now - pow_timestamp| <= 300`) and `pow_nonce: u64` satisfying `leading_zero_bits(SHA-256(b"HUMOCO_LOCK_TICKET_POW_V1" || anchor_id (32B) || retain_until_quarter_le (2B) || pow_timestamp_le (8B) || pow_nonce_le (8B))) >= lock_ticket_pow_bits` (capped at `MAX_LOCK_POW_BITS = 16`, with server config values outside `0..=16` failing closed at startup/config load) is also accepted; the server records `SHA-256(pow_tuple)` in the 600s replay table to reject PoW replays.)*
-- Note on wire error contract: HTTP status codes and documented `snake_case` machine error tokens (`missing_parent`, `retention_expired`, `epoch_frozen`, `bucket_entry_limit_reached`, `bucket_self_frozen`, `pre_proposal_frozen`, `proposal_frozen`, `output_branch_already_claimed`) form the normative client contract, while free-form human diagnostic prose in `400`/`422` JSON responses is non-normative.
+- Note on wire error contract: HTTP status codes and documented `snake_case` machine error tokens (`missing_parent`, `retention_expired`, `bucket_entry_limit_reached`, `bucket_self_frozen`, `output_branch_already_claimed`) form the normative client contract, while free-form human diagnostic prose in `400`/`422` JSON responses is non-normative.
 - **Request JSON:**
   ```json
   {
@@ -523,7 +517,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
 4. **Server Validation & Execution Order (Single Atomic `redb` Write Tx / PHP Lock+Link):**
    1. **Retention & Rollback Check (before writes):** If `known_head_receipt` is supplied, verify its `lock_pub == S.lock_pub`, `bucket == request.bucket`, `sig` valid over `HUMOCO_LOCK_RECEIPT_V1`. (Unsigned or forged receipts are rejected with `400`/`401` and **never** freeze a bucket.) First check `now >= bucket_purge_after_secs(kr.retain_until_quarter)` (and for an existing bucket `now >= bucket_purge_after_secs(bucket.retain_until_quarter)`): if expired, return **`410 Gone`** (`{"error": "retention_expired"}`, without `"revocation"`) **before** any rollback tombstone creation. Otherwise, if the bucket exists and either `known.write_seq > local.write_seq` or (`known.write_seq == local.write_seq && known.bucket_head != local.bucket_head`), OR if `known_head_receipt` carries a valid signature for this bucket when the bucket is missing altogether: **immediately mark the bucket self-frozen (`BUCKET_SELF_FROZEN`)** and return **`409 Conflict`** (`{"error": "bucket_self_frozen", "bucket": "<64-hex>"}`).
    2. **Frozen Check:** If bucket is already self-frozen, return `409 Conflict` (`{"error": "bucket_self_frozen", "bucket": "<64-hex>"}`).
-   3. **Bucket Creation (`manifest` + `genesis_ticket`):** If the bucket does not yet exist, require valid static `manifest` (`manifest.verify_anchor_id(&anchor_id)`, `servers` contains `S.lock_pub`, `bucket == derive_bucket(anchor_id, S.lock_pub)`), valid `genesis_ticket` (`ticket.anchor_id == anchor_id`, `ticket.bound_root_slot` committed in signature, valid `S.lock_sk` signature), `ticket.retain_until_quarter == manifest.retain_until_quarter`, `now < bucket_purge_after_secs(retain_until_quarter)` (else `410 retention_expired`), `retain_until_quarter <= lock_max_retention_quarter`, `used_inodes < lock_max_inodes`, and total tracked buckets `< lock_max_buckets` (`50000` default cap, else `507 Insufficient Storage`). Persist immutable `(anchor_id, retain_until_quarter, creator_root_pub, bound_root_slot, ticket_admitted = true, bucket_head_0, write_seq = 0)`.
+   3. **Bucket Creation (`manifest` + `genesis_ticket`):** If the bucket does not yet exist, require valid static `manifest` (`manifest.verify_anchor_id(&anchor_id)`, `manifest.server.lock_pub == S.lock_pub`, `bucket == derive_bucket(anchor_id, S.lock_pub)`), valid `genesis_ticket` (`ticket.anchor_id == anchor_id`, `ticket.bound_root_slot` committed in signature, valid `S.lock_sk` signature), `ticket.retain_until_quarter == manifest.retain_until_quarter`, `now < bucket_purge_after_secs(retain_until_quarter)` (else `410 retention_expired`), `retain_until_quarter <= lock_max_retention_quarter`, `used_inodes < lock_max_inodes`, and total tracked buckets `< lock_max_buckets` (`50000` default cap, else `507 Insufficient Storage`). Persist immutable `(anchor_id, retain_until_quarter, creator_root_pub, bound_root_slot, ticket_admitted = true, bucket_head_0, write_seq = 0)`.
    4. **Sequential Batch Entry Processing (`for idx, entry in entries`):**
       - Parse 701-byte `LockEntry` (`magic == "HMLK"`, `version == 1`, valid `output_branch <= 1`).
       - Verify PoW (`HUMOCO_LOCK_POW_V1`) when `pow_base_bits > 0`.
@@ -573,19 +567,18 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
 
 ### 7.1 Planned Server Move (`PUT ?revoke` & Pubkey-Based Domain Relocation)
 
-1. **Planned Domain / Host Move (`PUT ?revoke`):** When a server revocation notice is active (visible via `GET ?info` and static `<read_url>/revocation.json`), `POST ?lock_ticket` and `POST ?lock` fail closed with **`410 Gone`** carrying the signed `SyncRevocationNotice` (`"revocation": { ... }`). Existing static `.lock` blobs remain readable unless decommissioned.
-2. **Pubkey-Based Domain Relocation (Zero Committee Rotation):** Because `AnchorManifest` hashes only `(admin_pub, lock_pub)` — never `write_url`/`read_url` — an operator can move a server cleanly to a new domain or host without breaking existing vouchers:
-   - Migrate `<data_dir>` (including `.lock_key.php` / `db.redb` and all lock buckets) to the new host.
-   - Publish a fresh `HUMOCO-LOCK-DELEGATE-V1` signed by `admin_pub` with the **same `lock_pub`**, the new `write_url`/`read_url`, and a strictly higher `issued_at`.
-   - Optionally publish a `SyncRevocationNotice` with `replacement` pointing to the new URL on the old host so clients automatically follow the move (including multi-hop relocations `v1 -> v2 -> v3`) and persist the updated signed locator into their local `AnchorManifest`.
+1. **Planned Domain / Host Move (`PUT ?revoke`):** When a server revocation notice is active (visible via `GET ?info` and static `<read_url>/revocation.json`), `POST ?lock_ticket` and `POST ?lock` fail closed with **`410 Gone`** carrying the signed `SyncRevocationNotice` (`"revocation": { ... }`) — **even when `lock.enabled = false` or the old private lock key was removed** so retired servers act as clean signposts. Existing static `.lock` blobs remain readable unless decommissioned.
+2. **Key-Pinned Single-Server Relocation:** Because `AnchorManifest` hashes only `(admin_pub, lock_pub)` — never `write_url`/`read_url` — an operator can move a server cleanly to a new domain or host (including PHP ↔ Rust) without breaking existing vouchers:
+   - Freeze the old server (`PUT ?revoke`), stop writes, and copy `<data_dir>` (including `.lock_key.php` / `db.redb` and all lock buckets) to the new host.
+   - Verify identical `lock_pub`, publish a fresh `HUMOCO-LOCK-DELEGATE-V1` signed by `admin_pub` with the **same `lock_pub`**, the new `write_url`/`read_url`, and a strictly higher `issued_at`, then unrevoke the new server (`PUT ?revoke` `clear: true`).
+   - Update the old host's `SyncRevocationNotice` with `replacement` pointing to the new URL (and set `lock.enabled = false` + delete the old private lock key on the old host) so clients automatically follow the move (including multi-hop relocations `v1 -> v2 -> v3`) and persist the updated signed locator into their local `AnchorManifest`. See [`docs/OPERATOR_GUIDE.md`](docs/OPERATOR_GUIDE.md).
 
-### 7.2 High-Availability (HA) Operation Behind One `lock_pub` (`N = 1` Neutral Server)
+### 7.2 High-Availability (HA) Operation Behind One `lock_pub` (`N = 1` Regional/Community Server)
 
-Operating a single neutral, highly available sync server (`N = 1`, e.g., a regional association or community club) behind one shared `lock_pub` is explicitly supported as a first-class deployment pattern, **subject to one strict consistency rule**:
+Operating a single neutral, highly available sync server (`N = 1`, e.g., a regional association or community club) behind one shared `lock_pub` is the canonical Phase-1 deployment model, **subject to one strict consistency rule**:
 
 - **Strictly One Active Writer + Synchronous Replication (`RPO = 0`):** Every `POST ?lock` write MUST be durably committed and synchronously replicated (with leader fencing / STONITH) **before** returning HTTP `200` with a signed `FirstWrite` `LockReceipt`.
 - **No Active-Active Writers & No Asynchronous Failover:**
   - Two concurrent writers sharing one `lock_pub` can sign conflicting `FirstWrite` receipts for the same `(bucket, slot)`, which produces a cryptographically provable `EquivocationProof` that permanently bans the server's `lock_pub` across the Web of Trust (`ServerOffenderList`).
   - Failing over to an asynchronously lagging replica that dropped a previously receipted write causes the next client presenting `known_head_receipt` to trigger permanent **`409 bucket_self_frozen`**.
-- **Safe Read Scaling:** Immutable 701-byte static `.lock` files (`Cache-Control: public, max-age=31536000, immutable`) may be freely cached or mirrored across read-only replicas and CDNs without consistency risk.
-- **Operational Recommendation for Community Associations:** Unless you already operate professionally managed synchronous HA storage with tested fencing/STONITH, prefer a plain **`2/3` static committee of three independent single-node servers** over a DIY HA cluster behind one `lock_pub` — it tolerates single-server outages cleanly while eliminating split-brain `EquivocationProof` ban risk.
+- **Safe Read Scaling:** Immutable 701-byte static `.lock` files (`Cache-Control: public, max-age=31536000, immutable`) may be freely cached or mirrored across read-only replicas and CDNs without consistency risk. Multi-operator fault-tolerant cells belong strictly in Phase 2 (`human-money-node` / HMNN v2, `ADR-001`).

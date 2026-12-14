@@ -1742,7 +1742,7 @@ async fn test_t1_07b_server_rejects_unsigned_locator_tamper_and_cleartext_http_u
 
     // Case 1: Attacker mutates write_url without valid admin locator_sig -> rejected with 400.
     let mut tampered_manifest = valid_manifest.clone();
-    tampered_manifest.servers[0].write_url = "https://attacker.example/sync.php".to_string();
+    tampered_manifest.server.write_url = "https://attacker.example/sync.php".to_string();
     let bad_sig_resp = srv
         .client
         .post(format!("{}/sync.php?lock", srv.base_url))
@@ -1777,7 +1777,7 @@ async fn test_t1_07b_server_rejects_unsigned_locator_tamper_and_cleartext_http_u
         lock_pub,
     );
     let mut http_manifest = valid_manifest.clone();
-    http_manifest.servers = vec![http_signed_entry];
+    http_manifest.server = http_signed_entry;
     let bad_url_resp = srv
         .client
         .post(format!("{}/sync.php?lock", srv.base_url))
@@ -2074,13 +2074,12 @@ async fn test_plan03_bound_root_slot_and_410_retention_expiry() {
     let q = humoco_proto::encode_quarter(2031, 4).unwrap();
     let now = unix_now();
     let e_s1 = server_entry_for_test(&srv, &admin_sk);
-    let man = build_multi_server_manifest(
-        vec![e_s1],
-        1,
-        creator_root_sk.verifying_key().to_bytes(),
-        now * 1000,
-        q,
-    );
+    let man = humoco_proto::AnchorManifest {
+        server: e_s1,
+        creator_root_pub: creator_root_sk.verifying_key().to_bytes(),
+        issued_at_ms: now * 1000,
+        retain_until_quarter: q,
+    };
     let aid = man.anchor_id().unwrap();
     let bucket = humoco_proto::derive_bucket(&aid, &lock_pub);
 
@@ -2280,13 +2279,12 @@ async fn test_lock_missing_parent_returns_canonical_422() {
     let (creator_root_sk, _) = gen_keypair();
     let q = humoco_proto::encode_quarter(2031, 4).unwrap();
     let now = unix_now();
-    let man = build_multi_server_manifest(
-        vec![server_entry_for_test(&s1, &admin_sk)],
-        1,
-        creator_root_sk.verifying_key().to_bytes(),
-        now * 1000,
-        q,
-    );
+    let man = humoco_proto::AnchorManifest {
+        server: server_entry_for_test(&s1, &admin_sk),
+        creator_root_pub: creator_root_sk.verifying_key().to_bytes(),
+        issued_at_ms: now * 1000,
+        retain_until_quarter: q,
+    };
     let aid = man.anchor_id().unwrap();
     let lp1 = s1.state.db.lock_pubkey_bytes().unwrap();
     let b1 = humoco_proto::derive_bucket(&aid, &lp1);
@@ -2548,5 +2546,177 @@ async fn test_parse_json_strict_rejects_duplicate_keys_on_post_lock_routes() {
             .await
             .unwrap();
         assert_eq!(resp.status(), 400, "duplicate key not rejected for ?{query}");
+    }
+}
+
+#[tokio::test]
+async fn test_n1_manifest_rejects_foreign_server_and_legacy_committee_shape() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.lock.allow_pow_tickets = true;
+    cfg.lock.ticket_pow_bits = 8;
+    let srv = TestServer::start(cfg).await;
+    let lock_pub = srv.state.db.lock_pubkey_bytes().unwrap();
+    let (other_lock_sk, _) = gen_keypair();
+    let other_lock_pub = other_lock_sk.verifying_key().to_bytes();
+    let (creator_root_sk, _) = gen_keypair();
+    let q = humoco_proto::encode_quarter(2031, 4).unwrap();
+    let now = unix_now();
+
+    let foreign_manifest = humoco_proto::AnchorManifest {
+        server: signed_server_entry(
+            format!("{}/sync.php", srv.base_url),
+            format!("{}/humoco_sync_data", srv.base_url),
+            &admin_sk,
+            other_lock_pub,
+        ),
+        creator_root_pub: creator_root_sk.verifying_key().to_bytes(),
+        issued_at_ms: now * 1000,
+        retain_until_quarter: q,
+    };
+    let foreign_aid = foreign_manifest.anchor_id().unwrap();
+    let foreign_bucket = humoco_proto::derive_bucket(&foreign_aid, &lock_pub);
+    let (_, ticket_val) = fetch_ticket_signed(&srv, &admin_sk, foreign_aid, q).await;
+    let (r0, _) = gen_keypair();
+    let entry_hex = sign_lock_entry_helper(
+        foreign_aid,
+        [0x11; 32],
+        [0; 32],
+        0,
+        0,
+        [0x22; 32],
+        &r0,
+        [0x33; 32],
+        None,
+        Some(&creator_root_sk),
+        8,
+    )
+    .to_wire_hex()
+    .unwrap();
+
+    let foreign_resp = srv
+        .client
+        .post(format!("{}/sync.php?lock", srv.base_url))
+        .json(&serde_json::json!({
+            "anchor_id": hex::encode(foreign_aid),
+            "bucket": hex::encode(foreign_bucket),
+            "recipient_nonce": hex::encode([0x44; 32]),
+            "entries": [&entry_hex],
+            "manifest": foreign_manifest,
+            "genesis_ticket": &ticket_val["ticket"],
+            "known_head_receipt": serde_json::Value::Null,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign_resp.status().as_u16(), 400);
+    let foreign_body: serde_json::Value = foreign_resp.json().await.unwrap();
+    assert_eq!(
+        foreign_body["error"],
+        "This server's lock_pub does not match manifest server"
+    );
+
+    // Legacy committee JSON (`threshold` + `servers`) MUST fail closed with 400.
+    let legacy_manifest_json = serde_json::json!({
+        "threshold": 1,
+        "servers": [server_entry_for_test(&srv, &admin_sk)],
+        "creator_root_pub": hex::encode(creator_root_sk.verifying_key().to_bytes()),
+        "issued_at_ms": now * 1000,
+        "retain_until_quarter": q,
+    });
+    let legacy_resp = srv
+        .client
+        .post(format!("{}/sync.php?lock", srv.base_url))
+        .json(&serde_json::json!({
+            "anchor_id": hex::encode(foreign_aid),
+            "bucket": hex::encode(foreign_bucket),
+            "recipient_nonce": hex::encode([0x45; 32]),
+            "entries": [&entry_hex],
+            "manifest": legacy_manifest_json,
+            "genesis_ticket": &ticket_val["ticket"],
+            "known_head_receipt": serde_json::Value::Null,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy_resp.status().as_u16(), 400);
+}
+
+#[tokio::test]
+async fn test_revoked_post_lock_routes_return_410_even_when_lock_disabled() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.lock.enabled = false;
+    let srv = TestServer::start(cfg).await;
+
+    // Baseline: with lock.enabled = false and NO revocation, both routes return 404.
+    let ticket_req = serde_json::json!({
+        "anchor_id": "11".repeat(32),
+        "retain_until_quarter": 8143,
+        "bound_root_slot": serde_json::Value::Null,
+        "pow_timestamp": 1,
+        "pow_nonce": 0,
+    });
+    let lock_req = serde_json::json!({
+        "probe": true,
+        "client_nonce": "11".repeat(32),
+    });
+    let r_ticket_404 = srv
+        .client
+        .post(format!("{}/sync.php?lock_ticket", srv.base_url))
+        .json(&ticket_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ticket_404.status().as_u16(), 404);
+    let r_lock_404 = srv
+        .client
+        .post(format!("{}/sync.php?lock", srv.base_url))
+        .json(&lock_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_lock_404.status().as_u16(), 404);
+
+    // Install active revocation notice directly (simulating a retired migrated server).
+    let ts = unix_now();
+    let expected_write = format!("{}/sync.php", srv.base_url);
+    let mut notice = humoco_sync_server::crypto::RevocationNotice {
+        drop_pub: admin_pk.clone(),
+        write_url: expected_write,
+        issued_at: ts,
+        effective_at: ts,
+        reason: Some("moved to new host".to_string()),
+        replacement: Some(humoco_sync_server::crypto::RevocationReplacementTarget {
+            write_url: "https://new-sync.example/sync.php".to_string(),
+            read_url: "https://new-sync.example/humoco_sync_data".to_string(),
+            drop_pub: admin_pk.clone(),
+        }),
+        signature: String::new(),
+    };
+    let msg = humoco_sync_server::crypto::canonical_revocation_message(&notice);
+    notice.signature = hex::encode(admin_sk.sign(msg.as_bytes()).to_bytes());
+    srv.state.db.set_revocation(Some(&notice)).unwrap();
+
+    // Now BOTH POST ?lock_ticket and POST ?lock MUST return 410 Gone with the signed notice!
+    for (route, body) in [("lock_ticket", &ticket_req), ("lock", &lock_req)] {
+        let resp = srv
+            .client
+            .post(format!("{}/sync.php?{route}", srv.base_url))
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            410,
+            "retired server with active revocation must serve 410 on ?{route}"
+        );
+        let json: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            json["revocation"]["replacement"]["write_url"],
+            "https://new-sync.example/sync.php"
+        );
+        assert_eq!(json["revocation"]["drop_pub"], admin_pk);
     }
 }

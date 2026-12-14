@@ -1,9 +1,9 @@
-# Formal TLA+ Models for `humoco-sync` Static Lock Quorums (`v1.0`)
+# Formal TLA+ Models for `humoco-sync` Single-Server (`N = 1`) Sync-Locks (`v1.0`)
 
-This directory contains the `v1.0` TLA+ specifications verifying the safety and liveness invariants of static, pubkey-pinned Sync-Lock committees (without rotation; see [`docs/plans/STATIC_SYNC_LOCKS_PLAN.md`](../../docs/plans/STATIC_SYNC_LOCKS_PLAN.md)):
+This directory contains the `v1.0` TLA+ specifications verifying the safety and liveness invariants of strictly single-server (`N = 1`), pubkey-pinned Sync-Locks (no committees, no rotation):
 
-- [`SyncLocksLaw2.tla`](SyncLocksLaw2.tla) / [`SyncLocksLaw2.cfg`](SyncLocksLaw2.cfg) / [`SyncLocksLaw2_Live.cfg`](SyncLocksLaw2_Live.cfg): Law-2 model verifying static Write-Once First-Write-Wins committees (2-of-3 with a Byzantine server, including per-server exclusion on wrong quarter, forged target `ConflictSeen`, self-equivocation, and self-contradiction under `Law2_PerServerExclusion`), branched descendant slots (`s2a`/`s2b`), B1 payload-bound causal signatures, retention coverage, non-tautological honest-server storage invariants, and adversarial 2-hop liveness.
-- [`RestoreReconciliation.tla`](RestoreReconciliation.tla) / [`RestoreReconciliation.cfg`](RestoreReconciliation.cfg): Focused safety & liveness model for restored own L2 split change across `FullOwnChange`, `PartialQuorumOwnChange` (`2/3 < N/N`), `ConflictedSplit`, and `OfflineOnlySplit`, paired with `AllEmpty` vs `SpentOnOne` next-slot states, proving `UnsafeSplitOrSpentNeverUnlocked`, `HonestUnspentSplitChangeEventuallyActive`, and `SpentNextEventuallyArchived`.
+- [`SyncLocksLaw2.tla`](SyncLocksLaw2.tla) / [`SyncLocksLaw2.cfg`](SyncLocksLaw2.cfg) / [`SyncLocksLaw2_Live.cfg`](SyncLocksLaw2_Live.cfg): Law-2 model verifying Write-Once First-Write-Wins single-server locks (`HonestNoDoubleGreen`, `DoubleGreenImpliesEquivocationProof`, `RelocationPreservesWriteOnce`), branched descendant slots (`s2a`/`s2b`), B1 payload-bound causal signatures, retention coverage, honest-server storage invariants, domain relocation invariance, and 2-hop liveness.
+- [`RestoreReconciliation.tla`](RestoreReconciliation.tla) / [`RestoreReconciliation.cfg`](RestoreReconciliation.cfg): Focused safety & liveness model for restored own `N = 1` L2 split change across `FullOwnChange`, `ConflictedSplit`, and `OfflineOnlySplit`, paired with `Empty` vs `Spent` next-slot states, proving `UnsafeSplitOrSpentNeverUnlocked`, `HonestUnspentSplitChangeEventuallyActive`, and `SpentNextEventuallyArchived`.
 
 ## Running TLC
 

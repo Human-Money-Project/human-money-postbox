@@ -1,3 +1,10 @@
+// Phase 1 (`humoco-sync`) intentionally uses strictly `N = 1` (one fixed, pubkey-pinned
+// cooperative server per voucher for groups/regions — no custody, no zero-trust blockchain BFT).
+// Outages degrade cleanly to Offline-Yellow; server dishonesty is cryptographically exposed via
+// `EquivocationProof` (and double-spenders via Layer-1 SST V5). Multi-operator fault-tolerant /
+// federated cells belong strictly in Phase 2 (`human-money-node` / HMNN v2, `ADR-001`).
+// Do NOT re-introduce multi-server committees, quorum thresholds, or BFT folding here.
+
 use std::collections::{BTreeMap, HashMap};
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -1075,11 +1082,10 @@ impl SyncDb {
                     .verify_anchor_id(&req.anchor_id)
                     .map_err(|e| DbError::http(400, e))?;
                 check_manifest_not_future(manifest, now_secs)?;
-                let committee = manifest.committee().map_err(|e| DbError::http(400, e))?;
-                if !committee.contains(&lock_pub) {
+                if manifest.server.lock_pub != lock_pub {
                     return Err(DbError::http(
                         400,
-                        "This server\x27s lock_pub is not a member of manifest committee",
+                        "This server\x27s lock_pub does not match manifest server",
                     ));
                 }
                 if ticket.anchor_id != req.anchor_id

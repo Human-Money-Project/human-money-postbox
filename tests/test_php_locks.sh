@@ -520,5 +520,85 @@ F07_RES="$(php -r '
 ' "${H_DOC}/lock_handler.php" "$TMP_DIR")"
 assert_eq "$F07_RES" "1:503:1:1:503:1:503:1" "F07: PHP deadline, link EEXIST & new-bucket guards fail closed (503) without mutating existing files"
 
+echo "--- Test 8 (N=1 + Stage 2b): Foreign lock_pub/legacy manifest 400 & retired 410 signpost with lock.enabled=false ---"
+read -r R_ADMIN_SK R_ADMIN_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+R_PORT="$(pick_free_port)"
+R_DOC="$TMP_DIR/r_doc"
+mkdir -p "$R_DOC"
+cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$R_DOC/"
+cat > "$R_DOC/config.php" <<EOF
+<?php
+return [
+    'admin_pubkey' => '${R_ADMIN_PK}',
+    'data_dir' => 'humoco_sync_data',
+    'max_members' => 300,
+    'max_total_storage_mb' => 64,
+    'disable_rate_limit' => true,
+    'channels' => ['card' => ['max_bytes' => 524288, 'ttl_days' => 0]],
+    'lock' => [
+        'enabled' => true,
+        'max_retention_quarter' => 8159,
+        'max_inodes' => 50,
+        'max_buckets' => 10,
+        'pow_base_bits' => 0,
+        'allow_pow_tickets' => false,
+        'ticket_pow_bits' => 16,
+    ],
+];
+EOF
+PHP_CLI_SERVER_WORKERS=2 php -S "127.0.0.1:${R_PORT}" -t "$R_DOC" "$R_DOC/sync.php" > "$TMP_DIR/r.log" 2>&1 &
+PHP_PID=$!
+for _ in $(seq 1 40); do
+  if curl -sf "http://127.0.0.1:${R_PORT}/sync.php?info" >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+R_URL="http://127.0.0.1:${R_PORT}"
+R_LP="$(curl -sf "${R_URL}/sync.php?lock_selftest" | sed -n 's/.*"lock_pub":"\([0-9a-f]\{64\}\)".*/\1/p')"
+
+# Mismatched manifest.server.lock_pub and legacy committee JSON both return 400
+read -r _OTHER_SK OTHER_LP <<< "$("$SERVER_BIN" sign-test keygen)"
+R_FOR_ANC="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$OTHER_LP" --admin-pub "$R_ADMIN_PK" --admin-sk "$R_ADMIN_SK" --quarter "$QTR" --anchor-tag "r-foreign" --variant anchor_id)"
+assert_eq "$(issue_ticket "$R_URL" "$R_ADMIN_SK" "$R_ADMIN_PK" "$R_FOR_ANC" "$QTR" "$TMP_DIR/r_ft.json")" "200" "Issued ticket for foreign lock_pub test"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$OTHER_LP" --admin-pub "$R_ADMIN_PK" --admin-sk "$R_ADMIN_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/r_ft.json" --anchor-tag "r-foreign" --variant seq:0 > "$TMP_DIR/r_foreign.json"
+php -r '
+  $j = json_decode(file_get_contents($argv[1]), true);
+  $a32 = hex2bin($j["anchor_id"]);
+  $lp32 = hex2bin($argv[2]);
+  $j["bucket"] = bin2hex(hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . $a32 . $lp32, true));
+  file_put_contents($argv[1], json_encode($j));
+  $legacy = $j;
+  $legacy["manifest"] = [
+    "threshold" => 1,
+    "servers" => [$j["manifest"]["server"]],
+    "creator_root_pub" => $j["manifest"]["creator_root_pub"],
+    "issued_at_ms" => $j["manifest"]["issued_at_ms"],
+    "retain_until_quarter" => $j["manifest"]["retain_until_quarter"],
+  ];
+  file_put_contents($argv[3], json_encode($legacy));
+' "$TMP_DIR/r_foreign.json" "$R_LP" "$TMP_DIR/r_legacy.json"
+R_FCODE="$(curl -s -o "$TMP_DIR/r_fresp.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/r_foreign.json" "${R_URL}/sync.php?lock")"
+assert_eq "$R_FCODE" "400" "N=1: manifest with foreign server.lock_pub rejected with 400"
+assert_contains "$(cat "$TMP_DIR/r_fresp.json")" 'does not match manifest server' "N=1: exact 400 message for foreign lock_pub"
+R_LCODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/r_legacy.json" "${R_URL}/sync.php?lock")"
+assert_eq "$R_LCODE" "400" "N=1: legacy threshold/servers manifest rejected with 400"
+
+# Stage 2b: Set lock.enabled=false -> 404 without revocation; with revocation.json & deleted .lock_key.php -> 410 without recreating key
+php -r '$c = file_get_contents($argv[1]); $c = str_replace("'\''enabled'\'' => true", "'\''enabled'\'' => false", $c); file_put_contents($argv[1], $c);' "$R_DOC/config.php"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"probe":true,"client_nonce":"1111111111111111111111111111111111111111111111111111111111111111"}' "${R_URL}/sync.php?lock")" "404" "Stage 2b baseline: lock.enabled=false without revocation returns 404"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"anchor_id":"1111111111111111111111111111111111111111111111111111111111111111","retain_until_quarter":8143}' "${R_URL}/sync.php?lock_ticket")" "404" "Stage 2b baseline: lock.enabled=false without revocation returns 404 on ?lock_ticket"
+
+rm -f "${R_DOC}/humoco_sync_data/.lock_key.php"
+cat > "${R_DOC}/humoco_sync_data/revocation.json" <<EOF
+{"drop_pub":"${R_ADMIN_PK}","write_url":"${R_URL}/sync.php","issued_at":1795000000,"effective_at":1795000000,"reason":"moved","replacement":{"write_url":"https://new-host.example/sync.php","read_url":"https://new-host.example/humoco_sync_data","drop_pub":"${R_ADMIN_PK}"},"signature":"$(printf 'aa%.0s' {1..64})"}
+EOF
+R_GONE_LOCK="$(curl -s -o "$TMP_DIR/r_gone_lock.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"probe":true,"client_nonce":"1111111111111111111111111111111111111111111111111111111111111111"}' "${R_URL}/sync.php?lock")"
+R_GONE_TKT="$(curl -s -o "$TMP_DIR/r_gone_tkt.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"anchor_id":"1111111111111111111111111111111111111111111111111111111111111111","retain_until_quarter":8143}' "${R_URL}/sync.php?lock_ticket")"
+assert_eq "$R_GONE_LOCK" "410" "Stage 2b: retired server with lock.enabled=false returns 410 on ?lock"
+assert_eq "$R_GONE_TKT" "410" "Stage 2b: retired server with lock.enabled=false returns 410 on ?lock_ticket"
+assert_contains "$(cat "$TMP_DIR/r_gone_lock.json")" 'https://new-host.example/sync.php' "Stage 2b: 410 includes signed replacement signpost"
+[[ ! -f "${R_DOC}/humoco_sync_data/.lock_key.php" ]] || fail "Stage 2b: retired 410 check MUST NOT regenerate deleted .lock_key.php"
+
+stop_php_server
+
 echo ""
 echo "All PHP lock concurrency, rollback, quota & GC tests passed! (${PASS} assertions)"

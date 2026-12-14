@@ -1,15 +1,15 @@
 # `humoco-sync` — HuMoCo Sync & Lock Server (Rust & PHP)
 
-**`humoco-sync`** provides two wire-compatible server implementations for zero-knowledge comfort synchronization (encrypted backups, marketplace/media, contact cards, WoT distribution, async payments) and the **launch Blind Collision Lock Registry** (`LockCommittee`) in the **Human Money (HuMoCo)** ecosystem:
+**`humoco-sync`** provides two wire-compatible server implementations for zero-knowledge comfort synchronization (encrypted backups, marketplace/media, contact cards, WoT distribution, async payments) and the **Phase-1 Blind Collision Lock Registry** (`N = 1` fixed server per voucher) in the **Human Money (HuMoCo)** ecosystem:
 
 1. **`php/` (`sync.php`)** — Zero-dependency PHP ($\ge 8.1$ + `ext-sodium`, `hash('sha3-256')`) drop-in (`sync.php`, `lock_handler.php`) for shared web hosting and small friend circles, keeping infrastructure decentralized without server admin overhead.
 2. **`rust/` (`humoco-sync-server`)** — High-performance, `#![forbid(unsafe_code)]`, async Rust daemon (`axum` + `tokio` + `redb`) built for public community hosting, VPS deployments, hybrid friend+public operation, storage pool isolation, quota profiles, and web/API self-service.
 
 Both servers implement the exact protocol defined in [`SPEC.md`](SPEC.md), so **Human Money App** treats them identically. Note that the Rust daemon links sibling [`../humoco-proto`](../humoco-proto) via relative path (`../../humoco-proto` in `rust/Cargo.toml`).
 
-> **High-Availability (HA) Behind One `lock_pub` (`N = 1` Regional Server):** Running an HA cluster behind a single `lock_pub` is explicitly supported, provided you enforce **strictly one active writer + synchronous replication (`RPO = 0`, leader fencing/STONITH before returning HTTP `200`)**. Never run Active-Active writers or asynchronous failover on one `lock_pub` (conflicting `FirstWrite` receipts trigger permanent `EquivocationProof` bans, and dropped writes trigger permanent `Self-Freeze`). Read-only replicas or CDN mirrors for immutable static `.lock` files are completely safe. See [`SPEC.md` §7.2](SPEC.md#72-high-availability-ha-operation-behind-one-lock_pub-n--1-neutral-server). For typical regional associations seeking high availability without complex synchronous-cluster operations, running **3 independent single-node servers in a `2/3` committee** is usually simpler and safer than operating a DIY HA cluster behind a single `lock_pub`.
+> **Cooperative `N = 1` Model & High Availability (`SPEC.md` §7.2, [`docs/OPERATOR_GUIDE.md`](docs/OPERATOR_GUIDE.md)):** Phase 1 intentionally uses **strictly one fixed cooperative server per voucher (`N = 1`)** for groups and regions — short outages fall back cleanly to Offline-Yellow, and server dishonesty is exposed via `EquivocationProof` (+ Layer-1 SST V5). Running an HA cluster behind one `lock_pub` requires **strictly one active writer + synchronous replication (`RPO = 0`, fencing/STONITH before returning HTTP `200`)** — never Active-Active or async failover. Read-only replicas or CDNs for immutable static `.lock` files are safe. Multi-operator fault-tolerant cells belong strictly in Phase 2 (`human-money-node` / HMNN v2, `ADR-001`).
 
-See also [`AGENTS.md`](AGENTS.md), [`formal/README.md`](formal/README.md) (TLA+ proofs), [`docs/security/DESIGN_INTENT_TRIAGE.md`](docs/security/DESIGN_INTENT_TRIAGE.md), and [`prompts/AUDIT_LOOP.md`](prompts/AUDIT_LOOP.md).
+See also [`docs/OPERATOR_GUIDE.md`](docs/OPERATOR_GUIDE.md), [`AGENTS.md`](AGENTS.md), [`formal/README.md`](formal/README.md) (TLA+ proofs), [`docs/security/DESIGN_INTENT_TRIAGE.md`](docs/security/DESIGN_INTENT_TRIAGE.md), and [`prompts/AUDIT_LOOP.md`](prompts/AUDIT_LOOP.md).
 
 ---
 
