@@ -246,12 +246,33 @@ function lock_link_slot_file(string $slotDir, string $slotPath, string $fileHex,
     if (!$linked) lock_fail(503, 'Concurrent slot write detected');
     clearstatcache(true, $slotPath);
     $disk = @file_get_contents($slotPath);
-    if ($disk === false || $disk !== $wireBytes) lock_fail(500, 'Read-back verification failed');
+    if ($disk === false || $disk !== $wireBytes) {
+        @unlink($slotPath);
+        lock_fail(500, 'Read-back verification failed');
+    }
 }
 function lock_write_new_bucket_json(string $bFile, array $b): void {
-    clearstatcache(true, $bFile);
-    if (is_file($bFile)) lock_fail(503, 'Concurrent bucket creation detected');
-    lock_write_json($bFile, $b);
+    try { $json = json_encode($b, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR); }
+    catch (\Throwable) { lock_fail(500, 'Failed to encode lock JSON'); }
+    $dir = dirname($bFile);
+    if (!is_dir($dir) && !mkdir($dir, 0755, true) && !is_dir($dir)) {
+        lock_fail(500, 'Failed to create bucket dir');
+    }
+    $tmp = $dir . '/.tmp.' . basename($bFile) . '.' . getmypid() . '.' . bin2hex(random_bytes(4));
+    $fp = @fopen($tmp, 'xb');
+    if ($fp === false) lock_fail(500, 'Failed to allocate temp bucket file');
+    $okW = fwrite($fp, $json) === strlen($json) && fflush($fp) && fsync($fp);
+    fclose($fp);
+    if (!$okW) { @unlink($tmp); lock_fail(500, 'Failed to flush temp bucket file'); }
+    $linked = @link($tmp, $bFile);
+    if (!$linked) {
+        clearstatcache(true, $bFile);
+        clearstatcache(true, $tmp);
+        $st = @stat($tmp);
+        if (is_array($st) && (($st['nlink'] ?? 0) >= 2)) $linked = true;
+    }
+    @unlink($tmp);
+    if (!$linked) lock_fail(503, 'Concurrent bucket creation detected');
 }
 function lock_with_lock(string $lockDir, callable $fn): mixed {
     $start = microtime(true);

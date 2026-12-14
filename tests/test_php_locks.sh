@@ -504,7 +504,10 @@ F07_RES="$(php -r '
   try { lock_assert_within_deadline(100.0, 130.1); }
   catch (LockAbort $e) { $deadlineStatus = $e->status; }
 
-  // 4. Concurrent new-bucket creation (!bExisted && is_file(bFile)) must fail with 503 and leave bFile intact
+  // 4. Positive baseline for fresh bucket + concurrent new-bucket creation (!bExisted && link EEXIST) must fail 503 without overwriting
+  $bFresh = $dir . "/bucket_fresh.json";
+  lock_write_new_bucket_json($bFresh, ["seq" => 1]);
+  $freshOk = (file_get_contents($bFresh) === "{\"seq\":1}");
   file_put_contents($bFile, "{\"existing\":true}");
   $bucketStatus = 0;
   try { lock_write_new_bucket_json($bFile, ["existing" => false]); }
@@ -513,9 +516,9 @@ F07_RES="$(php -r '
 
   echo ($okLink ? "1" : "0") . ":" . $eexistStatus . ":" . ($intact ? "1" : "0") . ":"
     . ($deadlineOk ? "1" : "0") . ":" . $deadlineStatus . ":"
-    . $bucketStatus . ":" . ($bIntact ? "1" : "0");
+    . ($freshOk ? "1" : "0") . ":" . $bucketStatus . ":" . ($bIntact ? "1" : "0");
 ' "${H_DOC}/lock_handler.php" "$TMP_DIR")"
-assert_eq "$F07_RES" "1:503:1:1:503:503:1" "F07: PHP deadline, link EEXIST & new-bucket guards fail closed (503) without mutating existing files"
+assert_eq "$F07_RES" "1:503:1:1:503:1:503:1" "F07: PHP deadline, link EEXIST & new-bucket guards fail closed (503) without mutating existing files"
 
 echo ""
 echo "All PHP lock concurrency, rollback, quota & GC tests passed! (${PASS} assertions)"
