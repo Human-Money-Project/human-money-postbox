@@ -136,11 +136,17 @@ pub fn decode_post_ticket_raw(raw_header: &str) -> Result<Vec<u8>, ()> {
 
 pub fn validate_post_entry_wire(raw: &[u8]) -> Result<[u8; 16], DbError> {
     if raw.len() < POST_ENTRY_HEADER_BYTES {
-        return Err(DbError::http(400, "PostBoxEntry shorter than 76-byte header"));
+        return Err(DbError::http(
+            400,
+            "PostBoxEntry shorter than 76-byte header",
+        ));
     }
     let ct_len = u32::from_be_bytes([raw[72], raw[73], raw[74], raw[75]]) as usize;
     if !POST_BOX_TIERS.contains(&ct_len) {
-        return Err(DbError::http(400, "PostBoxEntry ct_len not in allowed tiers"));
+        return Err(DbError::http(
+            400,
+            "PostBoxEntry ct_len not in allowed tiers",
+        ));
     }
     if raw.len() != POST_ENTRY_HEADER_BYTES + ct_len {
         return Err(DbError::http(400, "PostBoxEntry length mismatch"));
@@ -176,7 +182,10 @@ fn match_ticket_in_acl(acl: &StoredPostAcl, raw_ticket: &[u8]) -> Option<(u8, [u
     }
 }
 
-pub(crate) fn prune_expired_post_entries(entries: &mut Vec<StoredPostInboxEntry>, now_secs: u64) -> bool {
+pub(crate) fn prune_expired_post_entries(
+    entries: &mut Vec<StoredPostInboxEntry>,
+    now_secs: u64,
+) -> bool {
     let before = entries.len();
     entries.retain(|e| now_secs.saturating_sub(e.received_at) < POST_INBOX_TTL_SECS);
     entries.len() != before
@@ -207,14 +216,18 @@ pub(crate) fn encode_stored_post_inbox(inbox: &StoredPostInbox) -> Result<Vec<u8
 
 pub(crate) fn decode_stored_post_inbox(raw: &[u8]) -> Result<StoredPostInbox, DbError> {
     if raw.len() < 12 || &raw[..10] != POST_DB_MAGIC {
-        return Err(DbError::Backend("Corrupt stored post inbox header".to_string()));
+        return Err(DbError::Backend(
+            "Corrupt stored post inbox header".to_string(),
+        ));
     }
     let count = u16::from_be_bytes([raw[10], raw[11]]) as usize;
     let mut pos = 12usize;
     let mut entries = Vec::with_capacity(count.min(POST_INBOX_MAX_ENTRIES));
     for _ in 0..count {
         if pos.saturating_add(29) > raw.len() {
-            return Err(DbError::Backend("Truncated stored post inbox entry header".to_string()));
+            return Err(DbError::Backend(
+                "Truncated stored post inbox entry header".to_string(),
+            ));
         }
         let received_at = u64::from_be_bytes(
             raw[pos..pos + 8]
@@ -224,10 +237,14 @@ pub(crate) fn decode_stored_post_inbox(raw: &[u8]) -> Result<StoredPostInbox, Db
         let source_kind = raw[pos + 8];
         let mut source_hash16 = [0u8; 16];
         source_hash16.copy_from_slice(&raw[pos + 9..pos + 25]);
-        let raw_len = u32::from_be_bytes([raw[pos + 25], raw[pos + 26], raw[pos + 27], raw[pos + 28]]) as usize;
+        let raw_len =
+            u32::from_be_bytes([raw[pos + 25], raw[pos + 26], raw[pos + 27], raw[pos + 28]])
+                as usize;
         pos += 29;
         if raw_len < POST_ENTRY_HEADER_BYTES || pos.saturating_add(raw_len) > raw.len() {
-            return Err(DbError::Backend("Truncated or invalid stored post inbox entry payload".to_string()));
+            return Err(DbError::Backend(
+                "Truncated or invalid stored post inbox entry payload".to_string(),
+            ));
         }
         let raw_entry = raw[pos..pos + raw_len].to_vec();
         pos += raw_len;
@@ -242,7 +259,9 @@ pub(crate) fn decode_stored_post_inbox(raw: &[u8]) -> Result<StoredPostInbox, Db
         });
     }
     if pos != raw.len() {
-        return Err(DbError::Backend("Trailing bytes in stored post inbox".to_string()));
+        return Err(DbError::Backend(
+            "Trailing bytes in stored post inbox".to_string(),
+        ));
     }
     Ok(StoredPostInbox { entries })
 }
@@ -268,17 +287,14 @@ impl SyncDb {
         raw_body: &[u8],
         now_secs: u64,
     ) -> Result<(usize, usize), DbError> {
-        let req: PutPostAclRequest = parse_json_strict(raw_body)
-            .map_err(|_| DbError::http(400, "Invalid post_acl JSON"))?;
+        let req: PutPostAclRequest =
+            parse_json_strict(raw_body).map_err(|_| DbError::http(400, "Invalid post_acl JSON"))?;
         let salt = decode_salt_b64_16(&req.salt_b64)?;
         if req.ticket_hashes_hex.len() > POST_ACL_MAX_TICKET_HASHES {
             return Err(DbError::http(400, "Too many ticket_hashes_hex (max 2000)"));
         }
         if req.open_token_hashes_hex.len() > POST_ACL_MAX_OPEN_TOKEN_HASHES {
-            return Err(DbError::http(
-                400,
-                "Too many open_token_hashes_hex (max 2)",
-            ));
+            return Err(DbError::http(400, "Too many open_token_hashes_hex (max 2)"));
         }
 
         let mut ticket_set = BTreeSet::new();
@@ -317,14 +333,21 @@ impl SyncDb {
             let mut post_acl = write_txn.open_table(POST_ACL)?;
             let post_inboxes = write_txn.open_table(POST_INBOXES)?;
 
-            let access =
-                Self::resolve_member_access_in_txn(&admin_table, &reg_table, cfg, pubkey, now_secs)?
-                    .ok_or_else(|| DbError::http(403, "Forbidden"))?;
+            let access = Self::resolve_member_access_in_txn(
+                &admin_table,
+                &reg_table,
+                cfg,
+                pubkey,
+                now_secs,
+            )?
+            .ok_or_else(|| DbError::http(403, "Forbidden"))?;
             if !access.allowed_channels.contains("post") {
                 return Err(DbError::http(403, "Pubkey not authorized for post channel"));
             }
 
-            let old_len = post_acl.get(pubkey)?.map_or(0u64, |g| g.value().len() as u64);
+            let old_len = post_acl
+                .get(pubkey)?
+                .map_or(0u64, |g| g.value().len() as u64);
             let new_len = acl_bytes.len() as u64;
             let delta = new_len.saturating_sub(old_len);
             if delta > 0 {
@@ -466,7 +489,8 @@ impl SyncDb {
                     let mut p_count = 0usize;
                     let mut p_bytes = 0usize;
                     for e in &inbox.entries {
-                        if e.source_kind == POST_SOURCE_PERSONAL && e.source_hash16 == source_hash16 {
+                        if e.source_kind == POST_SOURCE_PERSONAL && e.source_hash16 == source_hash16
+                        {
                             p_count += 1;
                             p_bytes = p_bytes.saturating_add(e.raw_entry.len());
                         }
@@ -492,6 +516,14 @@ impl SyncDb {
                     }
                 }
 
+                if pruned {
+                    if inbox.entries.is_empty() {
+                        post_inboxes.remove(slot_pubkey)?;
+                    } else {
+                        let pruned_bytes = encode_stored_post_inbox(&inbox)?;
+                        post_inboxes.insert(slot_pubkey, pruned_bytes.as_slice())?;
+                    }
+                }
                 let is_free_pool = super::quota::is_owner_free_pool(
                     cfg,
                     &admin_table,
@@ -500,6 +532,28 @@ impl SyncDb {
                     slot_pubkey,
                     now_secs,
                 )?;
+                if is_free_pool {
+                    if let Err(err) = super::quota::ensure_free_pool_quota_with_media_eviction(
+                        cfg,
+                        &admin_table,
+                        &reg_table,
+                        &slot_meta,
+                        &post_acl,
+                        &post_inboxes,
+                        &mut media_meta,
+                        &mut media_data,
+                        raw_entry.len() as u64,
+                        None,
+                        now_secs,
+                    ) {
+                        return match err {
+                            DbError::Http { status: 507, .. } => {
+                                Err(DbError::http(507, "inbox_full"))
+                            }
+                            other => Err(other),
+                        };
+                    }
+                }
                 if let Err(err) = super::quota::ensure_global_storage_quota_with_media_eviction(
                     cfg,
                     &admin_table,
@@ -581,8 +635,8 @@ impl SyncDb {
         raw_body: &[u8],
         now_secs: u64,
     ) -> Result<usize, DbError> {
-        let req: PostAckRequest = parse_json_strict(raw_body)
-            .map_err(|_| DbError::http(400, "Invalid post_ack JSON"))?;
+        let req: PostAckRequest =
+            parse_json_strict(raw_body).map_err(|_| DbError::http(400, "Invalid post_ack JSON"))?;
         if req.tags.len() > POST_ACK_MAX_TAGS {
             return Err(DbError::http(400, "Too many tags in post_ack (max 64)"));
         }
@@ -600,9 +654,14 @@ impl SyncDb {
             let mut reg_table = write_txn.open_table(REGISTERED_USERS)?;
             let mut post_inboxes = write_txn.open_table(POST_INBOXES)?;
 
-            let access =
-                Self::resolve_member_access_in_txn(&admin_table, &reg_table, cfg, pubkey, now_secs)?
-                    .ok_or_else(|| DbError::http(403, "Forbidden"))?;
+            let access = Self::resolve_member_access_in_txn(
+                &admin_table,
+                &reg_table,
+                cfg,
+                pubkey,
+                now_secs,
+            )?
+            .ok_or_else(|| DbError::http(403, "Forbidden"))?;
             if !access.allowed_channels.contains("post") {
                 return Err(DbError::http(403, "Pubkey not authorized for post channel"));
             }

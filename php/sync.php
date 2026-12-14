@@ -2036,10 +2036,6 @@ if ($method === 'PUT' && empty($_GET)) {
         sync_respond(400, $lockFp, 'Bad Request: Missing or invalid X-Channel', $commonHeaders);
     }
     if ($channel === 'post') {
-        sync_fail_ip_and_respond(400, $lockFp, "Bad Request: Channel 'post' uses ?post_ack", $commonHeaders);
-    }
-
-    if ($channel === 'post') {
         sync_fail_ip_and_respond(400, $lockFp, "Bad Request: Channel 'post' uses ?post_acl and ?post_deposit", $commonHeaders);
     }
 

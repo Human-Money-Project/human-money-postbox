@@ -84,7 +84,9 @@ async fn put_post_acl(
         "open_token_hashes_hex": open_token_hashes_hex,
     })
     .to_string();
-    let mut req = srv.client.put(format!("{}/sync.php?post_acl", srv.base_url));
+    let mut req = srv
+        .client
+        .put(format!("{}/sync.php?post_acl", srv.base_url));
     for (k, v) in sign_member_req(owner_sk, "PUT", "post_acl", body.as_bytes()) {
         req = req.header(k, v);
     }
@@ -124,11 +126,7 @@ async fn get_post_inbox(
     req.send().await.unwrap()
 }
 
-async fn ack_tags(
-    srv: &TestServer,
-    owner_sk: &SigningKey,
-    tags: &[String],
-) -> reqwest::Response {
+async fn ack_tags(srv: &TestServer, owner_sk: &SigningKey, tags: &[String]) -> reqwest::Response {
     let body = serde_json::json!({ "tags": tags }).to_string();
     let mut req = srv
         .client
@@ -149,9 +147,12 @@ fn parse_hmpost02_tags(bytes: &[u8]) -> Vec<[u8; 16]> {
         assert!(pos + 76 <= bytes.len(), "truncated entry header");
         let mut tag16 = [0u8; 16];
         tag16.copy_from_slice(&bytes[pos + 56..pos + 72]);
-        let ct_len =
-            u32::from_be_bytes([bytes[pos + 72], bytes[pos + 73], bytes[pos + 74], bytes[pos + 75]])
-                as usize;
+        let ct_len = u32::from_be_bytes([
+            bytes[pos + 72],
+            bytes[pos + 73],
+            bytes[pos + 74],
+            bytes[pos + 75],
+        ]) as usize;
         pos += 76 + ct_len;
         assert!(pos <= bytes.len(), "truncated entry ciphertext");
         tags.push(tag16);
@@ -182,16 +183,27 @@ async fn acl_rejects_wrong_ticket_missing_acl_and_raw_16b_hash_as_ticket_403() {
     // Missing ACL -> GET ?post_salt 404, POST ?post_deposit 403
     let salt_missing = srv
         .client
-        .get(format!("{}/sync.php?post_salt&slot={}", srv.base_url, owner_pk))
+        .get(format!(
+            "{}/sync.php?post_salt&slot={}",
+            srv.base_url, owner_pk
+        ))
         .send()
         .await
         .unwrap();
     assert_eq!(salt_missing.status().as_u16(), 404);
-    let dep_missing = deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(ticket_raw)), &entry).await;
+    let dep_missing =
+        deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(ticket_raw)), &entry).await;
     assert_eq!(dep_missing.status().as_u16(), 403);
 
     // Upload ACL containing SHA256(ticket_raw)[..16]
-    let acl_resp = put_post_acl(&srv, &owner_sk, &salt, std::slice::from_ref(&stored_hash_hex), &[]).await;
+    let acl_resp = put_post_acl(
+        &srv,
+        &owner_sk,
+        &salt,
+        std::slice::from_ref(&stored_hash_hex),
+        &[],
+    )
+    .await;
     assert_eq!(acl_resp.status().as_u16(), 200);
 
     // Missing header -> 403
@@ -291,7 +303,10 @@ async fn salt_rotation_invalidates_old_ticket_and_refresh_succeeds() {
 
     let salt_resp: serde_json::Value = srv
         .client
-        .get(format!("{}/sync.php?post_salt&slot={}", srv.base_url, owner_pk))
+        .get(format!(
+            "{}/sync.php?post_salt&slot={}",
+            srv.base_url, owner_pk
+        ))
         .send()
         .await
         .unwrap()
@@ -393,7 +408,11 @@ async fn personal_ticket_quota_enforces_4_entries_and_512kib_with_isolation() {
             &srv,
             &owner_sk,
             &salt,
-            &[hash16_hex(&t_spam), hash16_hex(&t_other), hash16_hex(&t_big)],
+            &[
+                hash16_hex(&t_spam),
+                hash16_hex(&t_other),
+                hash16_hex(&t_big)
+            ],
             &[],
         )
         .await
@@ -513,7 +532,10 @@ async fn open_token_quota_caps_at_8_entries_and_1mib_leaving_contact_reserve() {
         .into_iter()
         .map(hex::encode)
         .collect();
-    assert_eq!(ack_tags(&srv, &owner_sk, &tags).await.status().as_u16(), 200);
+    assert_eq!(
+        ack_tags(&srv, &owner_sk, &tags).await.status().as_u16(),
+        200
+    );
 
     let (o1, _, _) = build_post_box_entry(51, 524_202);
     let (o2, _, _) = build_post_box_entry(52, 262_144);
@@ -690,7 +712,16 @@ async fn etag_304_idempotency_ttl_90d_and_legacy_rejection() {
     for (k, v) in sign_member_headers(&owner_sk, "PUT", "post", "", ts, b"legacy") {
         put_legacy = put_legacy.header(k, v);
     }
-    assert_eq!(put_legacy.body(b"legacy".to_vec()).send().await.unwrap().status().as_u16(), 400);
+    assert_eq!(
+        put_legacy
+            .body(b"legacy".to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        400
+    );
 
     let mut del_legacy = srv.client.delete(format!("{}/sync.php", srv.base_url));
     for (k, v) in sign_member_headers(&owner_sk, "DELETE", "post", "", ts, b"") {
@@ -699,7 +730,10 @@ async fn etag_304_idempotency_ttl_90d_and_legacy_rejection() {
     assert_eq!(del_legacy.send().await.unwrap().status().as_u16(), 400);
     assert_eq!(
         srv.client
-            .get(format!("{}/humoco_sync_data/{}.post.bin", srv.base_url, owner_pk))
+            .get(format!(
+                "{}/humoco_sync_data/{}.post.bin",
+                srv.base_url, owner_pk
+            ))
             .send()
             .await
             .unwrap()
@@ -712,11 +746,17 @@ async fn etag_304_idempotency_ttl_90d_and_legacy_rejection() {
     let (e1, tag1, tag1_hex) = build_post_box_entry(1, 4096);
     let r1 = deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(t)), &e1).await;
     assert_eq!(r1.status().as_u16(), 200);
-    assert_eq!(r1.json::<serde_json::Value>().await.unwrap()["idempotent"], false);
+    assert_eq!(
+        r1.json::<serde_json::Value>().await.unwrap()["idempotent"],
+        false
+    );
 
     let r2 = deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(t)), &e1).await;
     assert_eq!(r2.status().as_u16(), 200);
-    assert_eq!(r2.json::<serde_json::Value>().await.unwrap()["idempotent"], true);
+    assert_eq!(
+        r2.json::<serde_json::Value>().await.unwrap()["idempotent"],
+        true
+    );
 
     // 3. GET ?post_inbox ETag & 304 Not Modified
     let pull1 = get_post_inbox(&srv, &owner_sk, None).await;
@@ -802,12 +842,219 @@ async fn etag_304_idempotency_ttl_90d_and_legacy_rejection() {
     assert_eq!(del_acc.status().as_u16(), 200);
     assert_eq!(
         srv.client
-            .get(format!("{}/sync.php?post_salt&slot={}", srv.base_url, owner_pk))
+            .get(format!(
+                "{}/sync.php?post_salt&slot={}",
+                srv.base_url, owner_pk
+            ))
             .send()
             .await
             .unwrap()
             .status()
             .as_u16(),
         404
+    );
+}
+
+#[tokio::test]
+async fn post_inbox_revocation_parity_blocks_writes_allows_drain_and_ack() {
+    use ed25519_dalek::Signer as _;
+    use humoco_sync_server::crypto::{canonical_revocation_message, RevocationNotice};
+
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (owner_sk, owner_pk) = gen_keypair();
+    let srv = TestServer::start(base_hybrid_config(&admin_pk)).await;
+    authorize_post_members(&srv, &admin_sk, &[&owner_pk]).await;
+
+    let salt1 = [0x61u8; 16];
+    let t1 = derive_test_ticket(11, &salt1);
+    assert_eq!(
+        put_post_acl(&srv, &owner_sk, &salt1, &[hash16_hex(&t1)], &[])
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let (e1, tag1, tag1_hex) = build_post_box_entry(90, 4096);
+    assert_eq!(
+        deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(t1)), &e1)
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let now = unix_now();
+    let mut notice = RevocationNotice {
+        drop_pub: admin_pk.clone(),
+        write_url: format!("{}/sync.php", srv.base_url),
+        issued_at: now.saturating_sub(10),
+        effective_at: now.saturating_sub(5),
+        reason: Some("retired-for-post-parity-test".to_string()),
+        replacement: None,
+        signature: String::new(),
+    };
+    let canonical = canonical_revocation_message(&notice);
+    notice.signature = hex::encode(admin_sk.sign(canonical.as_bytes()).to_bytes());
+    srv.state.db.set_revocation(Some(&notice)).unwrap();
+
+    // Writes MUST be rejected with 410 Gone + JSON revocation notice
+    let salt2 = [0x62u8; 16];
+    let t2 = derive_test_ticket(12, &salt2);
+    let acl_revoked = put_post_acl(&srv, &owner_sk, &salt2, &[hash16_hex(&t2)], &[]).await;
+    assert_eq!(acl_revoked.status().as_u16(), 410);
+    let acl_json: serde_json::Value = acl_revoked.json().await.unwrap();
+    assert_eq!(acl_json["revocation"]["drop_pub"], admin_pk);
+
+    let (e2, _, _) = build_post_box_entry(91, 4096);
+    let dep_revoked = deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(t1)), &e2).await;
+    assert_eq!(dep_revoked.status().as_u16(), 410);
+    let dep_json: serde_json::Value = dep_revoked.json().await.unwrap();
+    assert_eq!(dep_json["revocation"]["drop_pub"], admin_pk);
+
+    // Reads & acknowledgements MUST still succeed during active revocation
+    let pull = get_post_inbox(&srv, &owner_sk, None).await;
+    assert_eq!(pull.status().as_u16(), 200);
+    let body = pull.bytes().await.unwrap();
+    assert_eq!(parse_hmpost02_tags(&body), vec![tag1]);
+
+    let ack = ack_tags(&srv, &owner_sk, &[tag1_hex]).await;
+    assert_eq!(ack.status().as_u16(), 200);
+    assert_eq!(ack.json::<serde_json::Value>().await.unwrap()["acked"], 1);
+
+    let pull_after = get_post_inbox(&srv, &owner_sk, None).await;
+    assert_eq!(pull_after.status().as_u16(), 200);
+    assert!(parse_hmpost02_tags(&pull_after.bytes().await.unwrap()).is_empty());
+}
+
+#[tokio::test]
+async fn post_deposit_enforces_free_pool_quota_507() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let (owner1_sk, owner1_pk) = gen_keypair();
+    let (owner2_sk, owner2_pk) = gen_keypair();
+
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.storage.max_total_storage_mb = 10;
+    cfg.storage.max_free_pool_mb = 1; // 1_048_576 B shared across all free-tier users
+    let srv = TestServer::start(cfg).await;
+
+    let now = unix_now();
+    for pk in [&owner1_pk, &owner2_pk] {
+        srv.state
+            .db
+            .register_or_upgrade_user(&srv.state.config, pk, "free", None, None, "open", now)
+            .unwrap();
+    }
+
+    let salt1 = [0x71u8; 16];
+    let t1a = derive_test_ticket(1, &salt1);
+    let t1b = derive_test_ticket(2, &salt1);
+    let t1c = derive_test_ticket(3, &salt1);
+    assert_eq!(
+        put_post_acl(
+            &srv,
+            &owner1_sk,
+            &salt1,
+            &[hash16_hex(&t1a), hash16_hex(&t1b), hash16_hex(&t1c)],
+            &[],
+        )
+        .await
+        .status()
+        .as_u16(),
+        200
+    );
+
+    let salt2 = [0x72u8; 16];
+    let t2a = derive_test_ticket(4, &salt2);
+    assert_eq!(
+        put_post_acl(&srv, &owner2_sk, &salt2, &[hash16_hex(&t2a)], &[])
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // 3 * 262_220 B = 786_660 B (< 1 MiB) -> succeeds
+    for (i, ticket) in [t1a, t1b, t1c].into_iter().enumerate() {
+        let (entry, _, _) = build_post_box_entry(100 + i as u8, 262_144);
+        assert_eq!(
+            deposit_with_ticket(&srv, &owner1_pk, Some(&hex::encode(ticket)), &entry)
+                .await
+                .status()
+                .as_u16(),
+            200
+        );
+    }
+
+    // 4th 262_220 B deposit on another free user pushes pool to 1_048_880 B > 1_048_576 B -> 507
+    let (overflow_entry, _, _) = build_post_box_entry(104, 262_144);
+    let overflow =
+        deposit_with_ticket(&srv, &owner2_pk, Some(&hex::encode(t2a)), &overflow_entry).await;
+    assert_eq!(overflow.status().as_u16(), 507);
+}
+
+#[tokio::test]
+async fn post_deposit_prunes_expired_entries_before_global_quota() {
+    const POST_INBOX_TTL_SECS: u64 = 90 * 86_400;
+
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (owner_sk, owner_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.storage.max_total_storage_mb = 1; // 1_048_576 B tight global ceiling
+    cfg.storage.max_free_pool_mb = 1;
+    let srv = TestServer::start(cfg).await;
+    authorize_post_members(&srv, &admin_sk, &[&owner_pk]).await;
+
+    let salt = [0x81u8; 16];
+    let t1 = derive_test_ticket(21, &salt);
+    let t2 = derive_test_ticket(22, &salt);
+    let t3 = derive_test_ticket(23, &salt);
+    let t4 = derive_test_ticket(24, &salt);
+    assert_eq!(
+        put_post_acl(
+            &srv,
+            &owner_sk,
+            &salt,
+            &[
+                hash16_hex(&t1),
+                hash16_hex(&t2),
+                hash16_hex(&t3),
+                hash16_hex(&t4),
+            ],
+            &[],
+        )
+        .await
+        .status()
+        .as_u16(),
+        200
+    );
+
+    let now = unix_now();
+    let expired_ts = now.saturating_sub(POST_INBOX_TTL_SECS + 60);
+    for (i, ticket) in [t1, t2, t3].into_iter().enumerate() {
+        let (old_entry, _, _) = build_post_box_entry(110 + i as u8, 262_144);
+        srv.state
+            .db
+            .deposit_post_entry(
+                &srv.state.config,
+                &owner_pk,
+                Some(&hex::encode(ticket)),
+                &old_entry,
+                expired_ts,
+            )
+            .unwrap();
+    }
+
+    // Fresh 262_220 B HTTP deposit would exceed 1 MiB if expired entries weren't pruned & persisted first
+    let (fresh_entry, fresh_tag, _) = build_post_box_entry(114, 262_144);
+    let fresh_resp =
+        deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(t4)), &fresh_entry).await;
+    assert_eq!(fresh_resp.status().as_u16(), 200);
+
+    let pull = get_post_inbox(&srv, &owner_sk, None).await;
+    assert_eq!(pull.status().as_u16(), 200);
+    assert_eq!(
+        parse_hmpost02_tags(&pull.bytes().await.unwrap()),
+        vec![fresh_tag]
     );
 }

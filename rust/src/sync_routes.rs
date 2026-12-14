@@ -87,7 +87,9 @@ impl<'de> Visitor<'de> for StrictJsonCheck {
 
 /// Parses `bytes` as strict RFC-8259 JSON, rejecting duplicate object keys at any
 /// nesting level, recursion deeper than 128, and trailing tokens after the root value.
-pub(crate) fn parse_json_strict<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
+pub(crate) fn parse_json_strict<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, serde_json::Error> {
     let mut de = serde_json::Deserializer::from_slice(bytes);
     StrictJsonCheck { depth: 0 }.deserialize(&mut de)?;
     de.end()?;
@@ -168,7 +170,7 @@ async fn handle_sync_endpoint(
                 let slot = query_params.get("slot").map(String::as_str).unwrap_or("");
                 handle_get_post_salt(&state, slot).await
             } else if query_params.contains_key("post_inbox") && query_params.len() == 1 {
-                handle_get_post_inbox(&state, &headers).await
+                handle_get_post_inbox(&state, &headers, body).await
             } else {
                 method_not_allowed()
             }
@@ -1592,11 +1594,13 @@ async fn verify_member_drop_request(
     target: &str,
     body: Body,
     max_body_bytes: usize,
-    is_read_only: bool,
+    allow_during_revocation: bool,
 ) -> Result<(String, Vec<u8>, u64), Response> {
     let now = unix_now();
-    if let Some(resp) = check_effectively_revoked_response(state, now, is_read_only) {
-        return Err(resp);
+    if !allow_during_revocation {
+        if let Some(resp) = check_effectively_revoked_response(state, now, false) {
+            return Err(resp);
+        }
     }
     let Ok((pubkey, ts, nonce, sig)) = extract_drop_auth_headers(headers) else {
         return Err(json_error(
@@ -1671,7 +1675,10 @@ async fn handle_get_post_salt(state: &AppState, raw_slot: &str) -> Response {
         return json_error(StatusCode::BAD_REQUEST, "Missing or invalid slot parameter");
     };
     if raw_slot != slot_pk {
-        return json_error(StatusCode::BAD_REQUEST, "Slot parameter must be lowercase hex");
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Slot parameter must be lowercase hex",
+        );
     }
     match state.db.get_post_salt(&state.config, &slot_pk, unix_now()) {
         Ok(Some(salt_resp)) => {
@@ -1699,17 +1706,17 @@ async fn handle_post_deposit(
         return json_error(StatusCode::BAD_REQUEST, "Missing or invalid slot parameter");
     };
     if raw_slot != slot_pk {
-        return json_error(StatusCode::BAD_REQUEST, "Slot parameter must be lowercase hex");
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Slot parameter must be lowercase hex",
+        );
     }
-    let bytes = match axum::body::to_bytes(body, crate::db::post_inbox::POST_INBOX_MAX_ENTRY_BYTES)
-        .await
-    {
-        Ok(b) => b,
-        Err(_) => return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large"),
-    };
-    let raw_ticket = headers
-        .get("x-post-ticket")
-        .and_then(|v| v.to_str().ok());
+    let bytes =
+        match axum::body::to_bytes(body, crate::db::post_inbox::POST_INBOX_MAX_ENTRY_BYTES).await {
+            Ok(b) => b,
+            Err(_) => return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large"),
+        };
+    let raw_ticket = headers.get("x-post-ticket").and_then(|v| v.to_str().ok());
     match state
         .db
         .deposit_post_entry(&state.config, &slot_pk, raw_ticket, &bytes, now)
@@ -1727,13 +1734,13 @@ async fn handle_post_deposit(
     }
 }
 
-async fn handle_get_post_inbox(state: &AppState, headers: &HeaderMap) -> Response {
-    let (pubkey, bytes, now) = match verify_member_drop_request(
+async fn handle_get_post_inbox(state: &AppState, headers: &HeaderMap, body: Body) -> Response {
+    let (pubkey, _bytes, now) = match verify_member_drop_request(
         state,
         headers,
         "GET",
         "post_inbox",
-        Body::empty(),
+        body,
         0,
         true,
     )
@@ -1742,9 +1749,6 @@ async fn handle_get_post_inbox(state: &AppState, headers: &HeaderMap) -> Respons
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if !bytes.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "GET ?post_inbox body must be empty");
-    }
     match state.db.get_post_inbox(&state.config, &pubkey, now) {
         Ok((hmpost02, etag)) => {
             if if_none_match_matches(headers, &etag) {
@@ -1763,21 +1767,17 @@ async fn handle_get_post_inbox(state: &AppState, headers: &HeaderMap) -> Respons
 }
 
 async fn handle_post_ack(state: &AppState, headers: &HeaderMap, body: Body) -> Response {
-    let (pubkey, bytes, now) = match verify_member_drop_request(
-        state,
-        headers,
-        "POST",
-        "post_ack",
-        body,
-        16 * 1024,
-        true,
-    )
-    .await
+    let (pubkey, bytes, now) =
+        match verify_member_drop_request(state, headers, "POST", "post_ack", body, 16 * 1024, true)
+            .await
+        {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    match state
+        .db
+        .ack_post_entries(&state.config, &pubkey, &bytes, now)
     {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    match state.db.ack_post_entries(&state.config, &pubkey, &bytes, now) {
         Ok(acked) => (
             StatusCode::OK,
             Json(serde_json::json!({

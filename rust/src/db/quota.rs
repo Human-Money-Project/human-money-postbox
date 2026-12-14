@@ -68,68 +68,19 @@ pub(super) fn ensure_quota_with_media_eviction<
 
     // 2. Free pool isolation budget (`storage.max_free_pool_mb`)
     if access.profile.is_free_pool {
-        let free_cap = cfg.max_free_pool_bytes();
-        loop {
-            let mut free_used = 0u64;
-            let mut free_media = Vec::new();
-            let mut free_cache: BTreeMap<String, bool> = BTreeMap::new();
-
-            for entry in slot_meta.iter()? {
-                let (_, v) = entry?;
-                let m: SlotMetaRecord = serde_json::from_slice(v.value())?;
-                if is_owner_free_pool(
-                    cfg,
-                    admin_table,
-                    reg_table,
-                    &mut free_cache,
-                    &m.owner_pubkey,
-                    now_secs,
-                )? {
-                    free_used = free_used.saturating_add(m.size as u64);
-                }
-            }
-            for entry in post_acl.iter()? {
-                let (k, v) = entry?;
-                if is_owner_free_pool(
-                    cfg,
-                    admin_table,
-                    reg_table,
-                    &mut free_cache,
-                    k.value(),
-                    now_secs,
-                )? {
-                    free_used = free_used.saturating_add(v.value().len() as u64);
-                }
-            }
-            for entry in media_meta.iter()? {
-                let (_, v) = entry?;
-                let m: MediaMetaRecord = serde_json::from_slice(v.value())?;
-                if is_owner_free_pool(
-                    cfg,
-                    admin_table,
-                    reg_table,
-                    &mut free_cache,
-                    &m.owner_pubkey,
-                    now_secs,
-                )? {
-                    free_used = free_used.saturating_add(m.size as u64);
-                    if Some(m.media_id.as_str()) != skip_media_id {
-                        free_media.push(m);
-                    }
-                }
-            }
-            if free_used.saturating_add(delta_bytes) <= free_cap {
-                break;
-            }
-            free_media.sort_by_key(|m| (m.last_access_at, m.created_at, m.media_id.clone()));
-            if let Some(victim) = free_media.first() {
-                media_meta.remove(victim.media_id.as_str())?;
-                media_data.remove(victim.media_id.as_str())?;
-                evicted += 1;
-            } else {
-                return Err(DbError::http(507, "Free storage pool capacity reached"));
-            }
-        }
+        evicted += ensure_free_pool_quota_with_media_eviction(
+            cfg,
+            admin_table,
+            reg_table,
+            slot_meta,
+            post_acl,
+            post_inboxes,
+            media_meta,
+            media_data,
+            delta_bytes,
+            skip_media_id,
+            now_secs,
+        )?;
     }
 
     // 3. Global total storage limit (`storage.max_total_storage_mb`)
@@ -148,6 +99,105 @@ pub(super) fn ensure_quota_with_media_eviction<
         now_secs,
     )?;
 
+    Ok(evicted)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ensure_free_pool_quota_with_media_eviction<
+    R1: ReadableTable<&'static str, &'static [u8]>,
+    R2: ReadableTable<&'static str, &'static [u8]>,
+    R3: ReadableTable<&'static str, &'static [u8]>,
+    R4: ReadableTable<&'static str, &'static [u8]>,
+    R5: ReadableTable<&'static str, &'static [u8]>,
+>(
+    cfg: &Config,
+    admin_table: &R1,
+    reg_table: &R2,
+    slot_meta: &R3,
+    post_acl: &R4,
+    post_inboxes: &R5,
+    media_meta: &mut redb::Table<&str, &[u8]>,
+    media_data: &mut redb::Table<&str, &[u8]>,
+    delta_bytes: u64,
+    skip_media_id: Option<&str>,
+    now_secs: u64,
+) -> Result<usize, DbError> {
+    let mut evicted = 0usize;
+    let free_cap = cfg.max_free_pool_bytes();
+    loop {
+        let mut free_used = 0u64;
+        let mut free_media = Vec::new();
+        let mut free_cache: BTreeMap<String, bool> = BTreeMap::new();
+
+        for entry in slot_meta.iter()? {
+            let (_, v) = entry?;
+            let m: SlotMetaRecord = serde_json::from_slice(v.value())?;
+            if is_owner_free_pool(
+                cfg,
+                admin_table,
+                reg_table,
+                &mut free_cache,
+                &m.owner_pubkey,
+                now_secs,
+            )? {
+                free_used = free_used.saturating_add(m.size as u64);
+            }
+        }
+        for entry in post_acl.iter()? {
+            let (k, v) = entry?;
+            if is_owner_free_pool(
+                cfg,
+                admin_table,
+                reg_table,
+                &mut free_cache,
+                k.value(),
+                now_secs,
+            )? {
+                free_used = free_used.saturating_add(v.value().len() as u64);
+            }
+        }
+        for entry in post_inboxes.iter()? {
+            let (k, v) = entry?;
+            if is_owner_free_pool(
+                cfg,
+                admin_table,
+                reg_table,
+                &mut free_cache,
+                k.value(),
+                now_secs,
+            )? {
+                free_used = free_used.saturating_add(v.value().len() as u64);
+            }
+        }
+        for entry in media_meta.iter()? {
+            let (_, v) = entry?;
+            let m: MediaMetaRecord = serde_json::from_slice(v.value())?;
+            if is_owner_free_pool(
+                cfg,
+                admin_table,
+                reg_table,
+                &mut free_cache,
+                &m.owner_pubkey,
+                now_secs,
+            )? {
+                free_used = free_used.saturating_add(m.size as u64);
+                if Some(m.media_id.as_str()) != skip_media_id {
+                    free_media.push(m);
+                }
+            }
+        }
+        if free_used.saturating_add(delta_bytes) <= free_cap {
+            break;
+        }
+        free_media.sort_by_key(|m| (m.last_access_at, m.created_at, m.media_id.clone()));
+        if let Some(victim) = free_media.first() {
+            media_meta.remove(victim.media_id.as_str())?;
+            media_data.remove(victim.media_id.as_str())?;
+            evicted += 1;
+        } else {
+            return Err(DbError::http(507, "Free storage pool capacity reached"));
+        }
+    }
     Ok(evicted)
 }
 
