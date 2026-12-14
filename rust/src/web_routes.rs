@@ -587,6 +587,9 @@ async fn register_email_submit(
     headers: HeaderMap,
     Form(form): Form<EmailRegisterForm>,
 ) -> Response {
+    if let Some(resp) = reject_if_revoked_registration(&state, false) {
+        return resp;
+    }
     let reg_base = register_path_with_prefix(&state.config);
     if !state.config.gate_enabled("email") {
         return Redirect::to(&format!("{}?err=Email+registration+disabled", reg_base))
@@ -797,6 +800,9 @@ async fn register_confirm_post(
     headers: HeaderMap,
     Form(form): Form<TokenForm>,
 ) -> Response {
+    if let Some(resp) = reject_if_revoked_registration(&state, false) {
+        return resp;
+    }
     let reg_base = register_path_with_prefix(&state.config);
     let root_path = if state.config.base_path_prefix().is_empty() {
         "/".to_string()
@@ -880,6 +886,9 @@ async fn register_redeem_submit(
     headers: HeaderMap,
     Form(form): Form<RedeemForm>,
 ) -> Response {
+    if let Some(resp) = reject_if_revoked_registration(&state, false) {
+        return resp;
+    }
     let reg_base = register_path_with_prefix(&state.config);
     if !state.config.gate_enabled("code") {
         return Redirect::to(&format!("{}?err=Code+redemption+disabled", reg_base)).into_response();
@@ -943,6 +952,9 @@ async fn register_pow_challenge_json(
     headers: HeaderMap,
     payload_res: Result<Json<PowChallengeJsonRequest>, JsonRejection>,
 ) -> Response {
+    if let Some(resp) = reject_if_revoked_registration(&state, true) {
+        return resp;
+    }
     if !state.config.gate_enabled("pow") {
         return json_error(StatusCode::FORBIDDEN, "PoW registration disabled");
     }
@@ -996,6 +1008,9 @@ async fn register_pow_submit_json(
     headers: HeaderMap,
     payload_res: Result<Json<PowSubmitJsonRequest>, JsonRejection>,
 ) -> Response {
+    if let Some(resp) = reject_if_revoked_registration(&state, true) {
+        return resp;
+    }
     if !state.config.gate_enabled("pow") {
         return json_error(StatusCode::FORBIDDEN, "PoW registration disabled");
     }
@@ -1104,6 +1119,9 @@ async fn register_pow_submit(
     headers: HeaderMap,
     Form(form): Form<PowForm>,
 ) -> Response {
+    if let Some(resp) = reject_if_revoked_registration(&state, false) {
+        return resp;
+    }
     let reg_base = register_path_with_prefix(&state.config);
     if !state.config.gate_enabled("pow") {
         return Redirect::to(&format!("{}?err=PoW+registration+disabled", reg_base))
@@ -1180,6 +1198,9 @@ async fn register_open_submit(
     headers: HeaderMap,
     Form(form): Form<OpenForm>,
 ) -> Response {
+    if let Some(resp) = reject_if_revoked_registration(&state, false) {
+        return resp;
+    }
     let reg_base = register_path_with_prefix(&state.config);
     if !state.config.gate_enabled("open") {
         return Redirect::to(&format!("{}?err=Open+registration+disabled", reg_base))
@@ -1503,6 +1524,41 @@ pub(crate) fn parse_optional_positive_days(raw: &str) -> Result<Option<u32>, &'s
     match trimmed.parse::<u32>() {
         Ok(d) if d > 0 => Ok(Some(d)),
         _ => Err("Duration days must be a positive integer (or leave empty for permanent)"),
+    }
+}
+
+fn reject_if_revoked_registration(state: &AppState, json_mode: bool) -> Option<Response> {
+    match state.db.get_revocation() {
+        Ok(None) => None,
+        Ok(Some(rev)) => {
+            if json_mode {
+                Some(
+                    (
+                        StatusCode::GONE,
+                        Json(serde_json::json!({
+                            "error": "This sync service is no longer accepting new registrations",
+                            "revocation": rev,
+                        })),
+                    )
+                        .into_response(),
+                )
+            } else {
+                Some(
+                    (
+                        StatusCode::GONE,
+                        "This sync service is no longer accepting new registrations",
+                    )
+                        .into_response(),
+                )
+            }
+        }
+        Err(e) => Some(
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                sanitize_db_err_for_ui(&e),
+            )
+                .into_response(),
+        ),
     }
 }
 

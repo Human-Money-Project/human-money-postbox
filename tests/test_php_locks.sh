@@ -600,5 +600,109 @@ assert_contains "$(cat "$TMP_DIR/r_gone_lock.json")" 'https://new-host.example/s
 
 stop_php_server
 
+echo "--- Test 9 (PHP Parity): Orderly draining mode (effective_at > now) & GET ?status max_active_lock_quarter ---"
+read -r D_ADMIN_SK D_ADMIN_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+read -r D_MEM_SK D_MEM_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+D_PORT="$(pick_free_port)"
+D_DOC="$TMP_DIR/d_doc"
+mkdir -p "$D_DOC"
+cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$D_DOC/"
+cat > "$D_DOC/config.php" <<EOF
+<?php
+return [
+    'admin_pubkey' => '${D_ADMIN_PK}',
+    'data_dir' => 'humoco_sync_data',
+    'max_members' => 300,
+    'max_total_storage_mb' => 64,
+    'disable_rate_limit' => true,
+    'channels' => ['card' => ['max_bytes' => 524288, 'ttl_days' => 0]],
+    'lock' => [
+        'enabled' => true,
+        'max_retention_quarter' => 8199,
+        'max_inodes' => 50,
+        'max_buckets' => 10,
+        'pow_base_bits' => 0,
+        'allow_pow_tickets' => true,
+        'ticket_pow_bits' => 4,
+    ],
+];
+EOF
+PHP_CLI_SERVER_WORKERS=2 php -S "127.0.0.1:${D_PORT}" -t "$D_DOC" "$D_DOC/sync.php" > "$TMP_DIR/d.log" 2>&1 &
+PHP_PID=$!
+for _ in $(seq 1 40); do
+  if curl -sf "http://127.0.0.1:${D_PORT}/sync.php?info" >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+D_URL="http://127.0.0.1:${D_PORT}"
+D_LP="$(curl -sf "${D_URL}/sync.php?lock_selftest" | sed -n 's/.*"lock_pub":"\([0-9a-f]\{64\}\)".*/\1/p')"
+
+# Check GET ?status with 0 buckets -> max_active_lock_quarter: null
+D_ST_TS="$(date +%s)"; D_ST_N="$(rand_nonce)"
+D_ST_SIG="$("$SERVER_BIN" sign-test sign-admin --sk "$D_ADMIN_SK" --action STATUS --ts "$D_ST_TS" --nonce "$D_ST_N")"
+D_STATUS0="$(curl -sf -H "X-Drop-Pubkey: $D_ADMIN_PK" -H "X-Drop-Timestamp: $D_ST_TS" -H "X-Drop-Nonce: $D_ST_N" -H "X-Drop-Signature: $D_ST_SIG" "${D_URL}/sync.php?status")"
+assert_contains "$D_STATUS0" '"max_active_lock_quarter":null' "PHP GET ?status reports max_active_lock_quarter:null when empty"
+
+# Add member for PUT/HEAD/DELETE card checks & write initial depth=0 lock before draining
+printf '{"pubkeys":["%s"]}' "$D_MEM_PK" > "$TMP_DIR/d_mem.json"
+D_M_TS="$(date +%s)"; D_M_N="$(rand_nonce)"
+D_M_SIG="$("$SERVER_BIN" sign-test sign-admin --sk "$D_ADMIN_SK" --action PUT_MEMBERS --channel card --ts "$D_M_TS" --nonce "$D_M_N" --body-file "$TMP_DIR/d_mem.json")"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $D_ADMIN_PK" -H "X-Drop-Timestamp: $D_M_TS" -H "X-Drop-Nonce: $D_M_N" -H "X-Drop-Signature: $D_M_SIG" --data-binary "@$TMP_DIR/d_mem.json" "${D_URL}/sync.php?members&channel=card")" "200" "PHP draining test added card member"
+
+D_QTR=8135
+D_ANC="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$D_LP" --admin-pub "$D_ADMIN_PK" --admin-sk "$D_ADMIN_SK" --quarter "$D_QTR" --anchor-tag "d-existing" --variant anchor_id)"
+assert_eq "$(issue_ticket "$D_URL" "$D_ADMIN_SK" "$D_ADMIN_PK" "$D_ANC" "$D_QTR" "$TMP_DIR/d_tkt.json")" "200" "PHP issued pre-draining ticket"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$D_LP" --admin-pub "$D_ADMIN_PK" --admin-sk "$D_ADMIN_SK" --quarter "$D_QTR" --ticket-json "$TMP_DIR/d_tkt.json" --anchor-tag "d-existing" --variant seq:0 > "$TMP_DIR/d_seq0.json"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$D_LP" --admin-pub "$D_ADMIN_PK" --admin-sk "$D_ADMIN_SK" --quarter "$D_QTR" --ticket-json "$TMP_DIR/d_tkt.json" --anchor-tag "d-existing" --variant child_of_seq:0 > "$TMP_DIR/d_child1.json"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$D_LP" --admin-pub "$D_ADMIN_PK" --admin-sk "$D_ADMIN_SK" --quarter "$D_QTR" --ticket-json "$TMP_DIR/d_tkt.json" --anchor-tag "d-existing" --variant seq:1 > "$TMP_DIR/d_seq1_new0.json"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/d_seq0.json" "${D_URL}/sync.php?lock")" "200" "PHP accepted initial depth=0 before draining"
+
+D_ST2_TS="$(date +%s)"; D_ST2_N="$(rand_nonce)"
+D_ST2_SIG="$("$SERVER_BIN" sign-test sign-admin --sk "$D_ADMIN_SK" --action STATUS --ts "$D_ST2_TS" --nonce "$D_ST2_N")"
+D_STATUS1="$(curl -sf -H "X-Drop-Pubkey: $D_ADMIN_PK" -H "X-Drop-Timestamp: $D_ST2_TS" -H "X-Drop-Nonce: $D_ST2_N" -H "X-Drop-Signature: $D_ST2_SIG" "${D_URL}/sync.php?status")"
+assert_contains "$D_STATUS1" "\"max_active_lock_quarter\":${D_QTR}" "PHP GET ?status reports exact max_active_lock_quarter"
+
+# Install future effective_at revocation (draining mode)
+D_NOW="$(date +%s)"
+D_FUT=$((D_NOW + 3600))
+"$SERVER_BIN" sign-test sign-revoke-notice --sk "$D_ADMIN_SK" --write-url "${D_URL}/sync.php" --issued "$D_NOW" --effective "$D_FUT" --reason "Orderly sunset" > "$TMP_DIR/d_drain.json"
+D_R_TS="$(date +%s)"; D_R_N="$(rand_nonce)"
+D_R_SIG="$("$SERVER_BIN" sign-test sign-admin --sk "$D_ADMIN_SK" --action PUT_REVOKE --ts "$D_R_TS" --nonce "$D_R_N" --body-file "$TMP_DIR/d_drain.json")"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $D_ADMIN_PK" -H "X-Drop-Timestamp: $D_R_TS" -H "X-Drop-Nonce: $D_R_N" -H "X-Drop-Signature: $D_R_SIG" --data-binary "@$TMP_DIR/d_drain.json" "${D_URL}/sync.php?revoke")" "200" "PHP published draining revocation"
+
+# PUT card, HEAD, probe, and B2 [stored seq:0, child_of_seq:0 (depth=1)] still work
+printf 'drain-card' > "$TMP_DIR/d_card.bin"
+D_P_TS="$(date +%s)"; D_P_N="$(rand_nonce)"
+D_P_SIG="$("$SERVER_BIN" sign-test sign-member --sk "$D_MEM_SK" --method PUT --channel card --ts "$D_P_TS" --nonce "$D_P_N" --body-file "$TMP_DIR/d_card.bin")"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $D_MEM_PK" -H "X-Channel: card" -H "X-Drop-Timestamp: $D_P_TS" -H "X-Drop-Nonce: $D_P_N" -H "X-Drop-Signature: $D_P_SIG" --data-binary "@$TMP_DIR/d_card.bin" "${D_URL}/sync.php")" "200" "PHP draining allows member PUT"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -I -H "X-Drop-Pubkey: $D_MEM_PK" "${D_URL}/sync.php")" "200" "PHP draining allows HEAD"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"probe":true,"client_nonce":"1111111111111111111111111111111111111111111111111111111111111111"}' "${D_URL}/sync.php?lock")" "200" "PHP draining allows lock probe"
+
+# Existing bucket [stored depth=0, new depth=1] succeeds with 200 ok
+php -r '$a=json_decode(file_get_contents($argv[1]),true); $b=json_decode(file_get_contents($argv[2]),true); $b["entries"]=array_merge($a["entries"],$b["entries"]); $b["manifest"]=null; $b["genesis_ticket"]=null; file_put_contents($argv[3],json_encode($b));' "$TMP_DIR/d_seq0.json" "$TMP_DIR/d_child1.json" "$TMP_DIR/d_b2.json"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/d_b2.json" "${D_URL}/sync.php?lock")" "200" "PHP draining allows existing bucket depth>=1 lock"
+
+# New ?lock_ticket, new bucket, and new depth=0 in existing bucket return 422 server_draining
+assert_eq "$(issue_ticket "$D_URL" "$D_ADMIN_SK" "$D_ADMIN_PK" "$D_ANC" "$D_QTR" "$TMP_DIR/d_tkt_dr.json")" "422" "PHP draining rejects ?lock_ticket with 422"
+assert_contains "$(cat "$TMP_DIR/d_tkt_dr.json")" 'server_draining' "PHP draining ?lock_ticket returns server_draining"
+
+php -r '$j=json_decode(file_get_contents($argv[1]),true); $j["manifest"]=null; $j["genesis_ticket"]=null; file_put_contents($argv[2],json_encode($j));' "$TMP_DIR/d_seq1_new0.json" "$TMP_DIR/d_existing_new0.json"
+assert_eq "$(curl -s -o "$TMP_DIR/d_existing_new0_r.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/d_existing_new0.json" "${D_URL}/sync.php?lock")" "422" "PHP draining rejects new depth=0 in existing bucket with 422"
+assert_contains "$(cat "$TMP_DIR/d_existing_new0_r.json")" 'server_draining' "PHP draining existing bucket new depth=0 returns server_draining"
+
+D_NEW_ANC="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$D_LP" --admin-pub "$D_ADMIN_PK" --admin-sk "$D_ADMIN_SK" --quarter "$D_QTR" --anchor-tag "d-new" --variant anchor_id)"
+php -r '$j=json_decode(file_get_contents($argv[1]),true); $j["anchor_id"]=$argv[2]; $j["bucket"]=bin2hex(hash("sha256","HUMOCO_SYNC_BUCKET_V1".hex2bin($argv[2]).hex2bin($argv[3]),true)); file_put_contents($argv[4],json_encode($j));' "$TMP_DIR/d_seq0.json" "$D_NEW_ANC" "$D_LP" "$TMP_DIR/d_newbkt.json"
+assert_eq "$(curl -s -o "$TMP_DIR/d_newbkt_r.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/d_newbkt.json" "${D_URL}/sync.php?lock")" "422" "PHP draining rejects new lock bucket with 422"
+assert_contains "$(cat "$TMP_DIR/d_newbkt_r.json")" 'server_draining' "PHP draining new bucket returns server_draining"
+
+# Update effective_at to now -> hard 410 Gone
+"$SERVER_BIN" sign-test sign-revoke-notice --sk "$D_ADMIN_SK" --write-url "${D_URL}/sync.php" --issued "$((D_NOW + 1))" --effective "$D_NOW" --reason "Closed" > "$TMP_DIR/d_closed.json"
+D_C_TS="$(date +%s)"; D_C_N="$(rand_nonce)"
+D_C_SIG="$("$SERVER_BIN" sign-test sign-admin --sk "$D_ADMIN_SK" --action PUT_REVOKE --ts "$D_C_TS" --nonce "$D_C_N" --body-file "$TMP_DIR/d_closed.json")"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $D_ADMIN_PK" -H "X-Drop-Timestamp: $D_C_TS" -H "X-Drop-Nonce: $D_C_N" -H "X-Drop-Signature: $D_C_SIG" --data-binary "@$TMP_DIR/d_closed.json" "${D_URL}/sync.php?revoke")" "200" "PHP updated revocation to immediate sunset"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -I -H "X-Drop-Pubkey: $D_MEM_PK" "${D_URL}/sync.php")" "410" "PHP returns 410 on HEAD once now >= effective_at"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"probe":true,"client_nonce":"1111111111111111111111111111111111111111111111111111111111111111"}' "${D_URL}/sync.php?lock")" "410" "PHP returns 410 on ?lock once now >= effective_at"
+
+stop_php_server
+
 echo ""
 echo "All PHP lock concurrency, rollback, quota & GC tests passed! (${PASS} assertions)"

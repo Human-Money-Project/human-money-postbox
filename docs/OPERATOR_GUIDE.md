@@ -70,6 +70,9 @@ Because `AnchorManifest` pins only your cryptographic keys (`admin_pub`, `lock_p
 
 - **Mandatory Retention Window:** A lock server MUST keep committed lock buckets reachable until **`retain_until_quarter + 30 days`** (`SPEC.md` §6.3, enforced automatically by retention GC — `DELETE ?account` and user quotas never delete active lock buckets).
 - **Never Delete Active Buckets Early:** Deleting lock data before `retain_until_quarter + 30 days` removes online double-spend protection (and triggers `Self-Freeze` if a client presents an existing receipt).
-- **If Your Club / Circle Dissolves:**
-  - Either **hand over / migrate** the server (Section 3) to another trusted community host until the last issued `retain_until_quarter + 30 days` has passed, **or**
-  - Announce shutdown well in advance (`PUT ?revoke`) and have **voucher creators** voluntarily exchange live vouchers **1:1** onto a new server. Existing vouchers remain safely spendable offline in the meantime.
+- **If Your Club / Circle Dissolves (Orderly Sunset Without Moving):**
+  - Instead of an immediate `410` cutoff, you can put your server into **Orderly Sunset (`deprecating`)** mode via 1 click in **Human Money App → Settings → Own Sync Service** (which publishes `PUT ?revoke` with a future `effective_at` date, without a `replacement`):
+    - **Safe minimum shutdown date:** `max_active_lock_quarter + 30 days` (reported automatically by `GET ?status` as `max_active_lock_quarter` / shown in the app; `0` active buckets means no lock retention waiting needed).
+    - **During draining (`now < effective_at`):** New registrations (`POST /register`), new `GenesisTicket`s (`POST ?lock_ticket`), new lock buckets, and new `depth == 0` vouchers return HTTP `422 server_draining` (`410` for `/register`), while existing vouchers (`depth >= 1`) and regular sync/backups keep running smoothly so connected apps automatically migrate backups and sync away to other healthy services.
+    - **Abort before shutdown:** As long as `now < effective_at`, you can cancel the scheduled shutdown with 1 click (`PUT ?revoke` with `clear: true`).
+  - Alternatively, **hand over / migrate** the server (Section 3) to another trusted community host, or let voucher creators voluntarily exchange live vouchers **1:1** onto a new server. Existing vouchers remain safely spendable offline in the meantime.

@@ -3,8 +3,8 @@ use common::*;
 
 use ed25519_dalek::{Signer, SigningKey};
 use humoco_sync_server::crypto::{
-    format_admin_put_members_message, format_delete_account_message, parse_member_message,
-    random_hex, sha256_hex, unix_now,
+    format_admin_put_members_message, format_admin_status_message, format_delete_account_message,
+    parse_member_message, random_hex, sha256_hex, unix_now,
 };
 use tempfile::TempDir;
 
@@ -2719,4 +2719,500 @@ async fn test_revoked_post_lock_routes_return_410_even_when_lock_disabled() {
         );
         assert_eq!(json["revocation"]["drop_pub"], admin_pk);
     }
+}
+
+fn install_revocation_for_test(
+    srv: &TestServer,
+    admin_sk: &SigningKey,
+    admin_pk: &str,
+    issued_at: u64,
+    effective_at: u64,
+    reason: &str,
+) {
+    let mut notice = humoco_sync_server::crypto::RevocationNotice {
+        drop_pub: admin_pk.to_string(),
+        write_url: format!("{}/sync.php", srv.base_url),
+        issued_at,
+        effective_at,
+        reason: Some(reason.to_string()),
+        replacement: None,
+        signature: String::new(),
+    };
+    let msg = humoco_sync_server::crypto::canonical_revocation_message(&notice);
+    notice.signature = hex::encode(admin_sk.sign(msg.as_bytes()).to_bytes());
+    srv.state.db.set_revocation(Some(&notice)).unwrap();
+}
+
+async fn authorize_card_member_for_test(
+    srv: &TestServer,
+    admin_sk: &SigningKey,
+    admin_pk: &str,
+    friend_pk: &str,
+) {
+    let mem_body = serde_json::to_vec(&serde_json::json!({ "pubkeys": [friend_pk] })).unwrap();
+    let ts = unix_now() as i64;
+    let nonce = random_hex(16);
+    let sig = hex::encode(
+        admin_sk
+            .sign(
+                format_admin_put_members_message("card", ts, &nonce, &sha256_hex(&mem_body))
+                    .as_bytes(),
+            )
+            .to_bytes(),
+    );
+    assert_eq!(
+        srv.client
+            .put(format!("{}/sync.php?members&channel=card", srv.base_url))
+            .header("X-Drop-Pubkey", admin_pk)
+            .header("X-Drop-Timestamp", ts.to_string())
+            .header("X-Drop-Nonce", &nonce)
+            .header("X-Drop-Signature", &sig)
+            .body(mem_body)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+}
+
+#[tokio::test]
+async fn test_draining_mode_sync_slots_work_until_effective_at_then_410() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (friend_sk, friend_pk) = gen_keypair();
+    let srv = TestServer::start(base_hybrid_config(&admin_pk)).await;
+    authorize_card_member_for_test(&srv, &admin_sk, &admin_pk, &friend_pk).await;
+
+    let now = unix_now();
+    install_revocation_for_test(
+        &srv,
+        &admin_sk,
+        &admin_pk,
+        now,
+        now + 3600,
+        "Orderly sunset",
+    );
+
+    let card_body = b"draining-card-sync-ok".to_vec();
+    let ts_p = unix_now() as i64;
+    let nonce_p = random_hex(16);
+    let put_msg = parse_member_message("PUT", "card", ts_p, &nonce_p, &sha256_hex(&card_body));
+    assert_eq!(
+        srv.client
+            .put(format!("{}/sync.php", srv.base_url))
+            .header("X-Drop-Pubkey", &friend_pk)
+            .header("X-Channel", "card")
+            .header("X-Drop-Timestamp", ts_p.to_string())
+            .header("X-Drop-Nonce", &nonce_p)
+            .header(
+                "X-Drop-Signature",
+                hex::encode(friend_sk.sign(put_msg.as_bytes()).to_bytes()),
+            )
+            .body(card_body)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        srv.client
+            .head(format!("{}/sync.php", srv.base_url))
+            .header("X-Drop-Pubkey", &friend_pk)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let ts_d = unix_now() as i64;
+    let nonce_d = random_hex(16);
+    let del_msg = parse_member_message("DELETE", "card", ts_d, &nonce_d, &sha256_hex(b""));
+    assert_eq!(
+        srv.client
+            .delete(format!("{}/sync.php", srv.base_url))
+            .header("X-Drop-Pubkey", &friend_pk)
+            .header("X-Channel", "card")
+            .header("X-Drop-Timestamp", ts_d.to_string())
+            .header("X-Drop-Nonce", &nonce_d)
+            .header(
+                "X-Drop-Signature",
+                hex::encode(friend_sk.sign(del_msg.as_bytes()).to_bytes()),
+            )
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    install_revocation_for_test(&srv, &admin_sk, &admin_pk, now + 1, now, "Closed");
+    assert_eq!(
+        srv.client
+            .head(format!("{}/sync.php", srv.base_url))
+            .header("X-Drop-Pubkey", &friend_pk)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        410
+    );
+    let ts_after = unix_now() as i64;
+    let nonce_after = random_hex(16);
+    let del_after =
+        parse_member_message("DELETE", "card", ts_after, &nonce_after, &sha256_hex(b""));
+    assert_eq!(
+        srv.client
+            .delete(format!("{}/sync.php", srv.base_url))
+            .header("X-Drop-Pubkey", &friend_pk)
+            .header("X-Channel", "card")
+            .header("X-Drop-Timestamp", ts_after.to_string())
+            .header("X-Drop-Nonce", &nonce_after)
+            .header(
+                "X-Drop-Signature",
+                hex::encode(friend_sk.sign(del_after.as_bytes()).to_bytes()),
+            )
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        410
+    );
+}
+
+#[tokio::test]
+async fn test_draining_mode_locks_allow_depth_ge1_and_block_new_vouchers() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.lock.allow_pow_tickets = true;
+    cfg.lock.ticket_pow_bits = 4;
+    let s1 = TestServer::start(cfg).await;
+
+    let (creator_root_sk, _) = gen_keypair();
+    let q = humoco_proto::encode_quarter(2031, 4).unwrap();
+    let now = unix_now();
+    let man = humoco_proto::AnchorManifest {
+        server: server_entry_for_test(&s1, &admin_sk),
+        creator_root_pub: creator_root_sk.verifying_key().to_bytes(),
+        issued_at_ms: now * 1000,
+        retain_until_quarter: q,
+    };
+    let aid = man.anchor_id().unwrap();
+    let lp1 = s1.state.db.lock_pubkey_bytes().unwrap();
+    let b1 = humoco_proto::derive_bucket(&aid, &lp1);
+
+    let (r0, _) = gen_keypair();
+    let (bob, _) = gen_keypair();
+    let root_a = sign_lock_entry_helper(
+        aid,
+        [0x31; 32],
+        [0; 32],
+        0,
+        0,
+        [0xc1; 32],
+        &r0,
+        humoco_proto::hash_pubkey_sha3(bob.verifying_key().as_bytes()),
+        None,
+        Some(&creator_root_sk),
+        0,
+    );
+    let child_1a = sign_lock_entry_helper(
+        aid,
+        [0x32; 32],
+        root_a.slot,
+        0,
+        1,
+        [0xc2; 32],
+        &bob,
+        [0x77; 32],
+        Some(root_a.entry_hash().unwrap()),
+        None,
+        0,
+    );
+    let root_b_new = sign_lock_entry_helper(
+        aid,
+        [0x33; 32],
+        [0; 32],
+        0,
+        0,
+        [0xc3; 32],
+        &r0,
+        [0x88; 32],
+        None,
+        Some(&creator_root_sk),
+        0,
+    );
+
+    let tkt = issue_bound_ticket_for_test(&s1, aid, q, now, None);
+    let (c0, _) = s1
+        .state
+        .db
+        .process_lock_batch(
+            &s1.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: aid,
+                bucket: b1,
+                recipient_nonce: [0x11; 32],
+                entries: vec![root_a.to_wire_hex().unwrap()],
+                manifest: Some(man),
+                genesis_ticket: Some(tkt),
+                known_head_receipt: None,
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(c0, 200);
+
+    install_revocation_for_test(&s1, &admin_sk, &admin_pk, now, now + 3600, "Orderly sunset");
+
+    // 1. Lock probe and existing bucket B2 chain [stored depth=0, new depth=1] succeed (200).
+    assert_eq!(
+        s1.client
+            .post(format!("{}/sync.php?lock", s1.base_url))
+            .json(&serde_json::json!({ "probe": true, "client_nonce": "22".repeat(32) }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let b2_resp = s1
+        .client
+        .post(format!("{}/sync.php?lock", s1.base_url))
+        .json(&serde_json::json!({
+            "anchor_id": hex::encode(aid),
+            "bucket": hex::encode(b1),
+            "recipient_nonce": "33".repeat(32),
+            "entries": [root_a.to_wire_hex().unwrap(), child_1a.to_wire_hex().unwrap()],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b2_resp.status().as_u16(), 200);
+    let b2_json: serde_json::Value = b2_resp.json().await.unwrap();
+    assert_eq!(b2_json["status"], "ok");
+    assert_eq!(b2_json["receipts"].as_array().unwrap().len(), 2);
+
+    // 2. ?lock_ticket, new bucket, and new depth=0 in existing bucket return 422 server_draining.
+    let tkt_resp = s1
+        .client
+        .post(format!("{}/sync.php?lock_ticket", s1.base_url))
+        .json(&serde_json::json!({ "anchor_id": "44".repeat(32), "retain_until_quarter": q }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tkt_resp.status().as_u16(), 422);
+    assert_eq!(
+        tkt_resp.json::<serde_json::Value>().await.unwrap()["error"],
+        "server_draining"
+    );
+
+    let new_aid = [0x99; 32];
+    let new_bkt = humoco_proto::derive_bucket(&new_aid, &lp1);
+    let new_bkt_resp = s1
+        .client
+        .post(format!("{}/sync.php?lock", s1.base_url))
+        .json(&serde_json::json!({
+            "anchor_id": hex::encode(new_aid),
+            "bucket": hex::encode(new_bkt),
+            "recipient_nonce": "55".repeat(32),
+            "entries": [root_a.to_wire_hex().unwrap()],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_bkt_resp.status().as_u16(), 422);
+    assert_eq!(
+        new_bkt_resp.json::<serde_json::Value>().await.unwrap()["error"],
+        "server_draining"
+    );
+
+    let new_depth0_resp = s1
+        .client
+        .post(format!("{}/sync.php?lock", s1.base_url))
+        .json(&serde_json::json!({
+            "anchor_id": hex::encode(aid),
+            "bucket": hex::encode(b1),
+            "recipient_nonce": "66".repeat(32),
+            "entries": [root_b_new.to_wire_hex().unwrap()],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_depth0_resp.status().as_u16(), 422);
+    assert_eq!(
+        new_depth0_resp.json::<serde_json::Value>().await.unwrap()["error"],
+        "server_draining"
+    );
+
+    // 3. Past/present effective_at turns lock routes into hard 410 Gone.
+    install_revocation_for_test(&s1, &admin_sk, &admin_pk, now + 1, now, "Closed");
+    assert_eq!(
+        s1.client
+            .post(format!("{}/sync.php?lock", s1.base_url))
+            .json(&serde_json::json!({ "probe": true, "client_nonce": "77".repeat(32) }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        410
+    );
+    assert_eq!(
+        s1.client
+            .post(format!("{}/sync.php?lock_ticket", s1.base_url))
+            .json(&serde_json::json!({ "anchor_id": "44".repeat(32), "retain_until_quarter": q }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        410
+    );
+}
+
+#[tokio::test]
+async fn test_draining_and_revoked_block_public_registration_with_410() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.mode.enable_public_registration = true;
+    cfg.mode.registration_gates = vec!["open".to_string(), "pow".to_string()];
+    let srv = TestServer::start(cfg).await;
+    let (_, user_pk) = gen_keypair();
+
+    // Baseline: PoW challenge succeeds before draining.
+    assert_eq!(
+        srv.client
+            .post(format!("{}/register/pow/challenge", srv.base_url))
+            .json(&serde_json::json!({ "pubkey": &user_pk }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let now = unix_now();
+    let mut notice = humoco_sync_server::crypto::RevocationNotice {
+        drop_pub: admin_pk.clone(),
+        write_url: format!("{}/sync.php", srv.base_url),
+        issued_at: now,
+        effective_at: now + 7200,
+        reason: Some("Sunset".to_string()),
+        replacement: None,
+        signature: String::new(),
+    };
+    let msg = humoco_sync_server::crypto::canonical_revocation_message(&notice);
+    notice.signature = hex::encode(admin_sk.sign(msg.as_bytes()).to_bytes());
+    srv.state.db.set_revocation(Some(&notice)).unwrap();
+
+    let pow_c = srv
+        .client
+        .post(format!("{}/register/pow/challenge", srv.base_url))
+        .json(&serde_json::json!({ "pubkey": &user_pk }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pow_c.status().as_u16(), 410);
+
+    let open_r = srv
+        .client
+        .post(format!("{}/register/open", srv.base_url))
+        .form(&[("pubkey", user_pk.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open_r.status().as_u16(), 410);
+}
+
+#[tokio::test]
+async fn test_admin_status_reports_exact_max_active_lock_quarter() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.lock.allow_pow_tickets = true;
+    cfg.lock.ticket_pow_bits = 4;
+    cfg.lock.max_retention_quarter = humoco_proto::encode_quarter(2035, 4).unwrap();
+    let srv = TestServer::start(cfg).await;
+
+    let fetch_status = || async {
+        let ts = unix_now() as i64;
+        let nonce = random_hex(16);
+        let msg = format_admin_status_message(ts, &nonce);
+        let sig = hex::encode(admin_sk.sign(msg.as_bytes()).to_bytes());
+        srv.client
+            .get(format!("{}/sync.php?status", srv.base_url))
+            .header("X-Drop-Pubkey", &admin_pk)
+            .header("X-Drop-Timestamp", ts.to_string())
+            .header("X-Drop-Nonce", &nonce)
+            .header("X-Drop-Signature", &sig)
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+
+    let empty = fetch_status().await;
+    assert!(empty.get("max_active_lock_quarter").is_none());
+
+    let now = unix_now();
+    let q_low = humoco_proto::encode_quarter(2028, 2).unwrap();
+    let q_high = humoco_proto::encode_quarter(2030, 3).unwrap();
+    for (idx, q) in [q_low, q_high].into_iter().enumerate() {
+        let (cr_sk, _) = gen_keypair();
+        let man = humoco_proto::AnchorManifest {
+            server: server_entry_for_test(&srv, &admin_sk),
+            creator_root_pub: cr_sk.verifying_key().to_bytes(),
+            issued_at_ms: now * 1000,
+            retain_until_quarter: q,
+        };
+        let aid = man.anchor_id().unwrap();
+        let lp = srv.state.db.lock_pubkey_bytes().unwrap();
+        let bkt = humoco_proto::derive_bucket(&aid, &lp);
+        let (r0, _) = gen_keypair();
+        let root = sign_lock_entry_helper(
+            aid,
+            [0xa0 + idx as u8; 32],
+            [0; 32],
+            0,
+            0,
+            [0xb0 + idx as u8; 32],
+            &r0,
+            [0x12; 32],
+            None,
+            Some(&cr_sk),
+            0,
+        );
+        let tkt = issue_bound_ticket_for_test(&srv, aid, q, now + idx as u64, None);
+        let (code, _) = srv
+            .state
+            .db
+            .process_lock_batch(
+                &srv.state.config,
+                humoco_sync_server::locks::LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt,
+                    recipient_nonce: [0x20 + idx as u8; 32],
+                    entries: vec![root.to_wire_hex().unwrap()],
+                    manifest: Some(man),
+                    genesis_ticket: Some(tkt),
+                    known_head_receipt: None,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(code, 200);
+    }
+
+    let filled = fetch_status().await;
+    assert_eq!(filled["max_active_lock_quarter"], q_high);
 }

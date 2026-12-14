@@ -299,7 +299,7 @@ async fn test_1_wire_parity_and_delete_account() {
         drop_pub: admin_pk.clone(),
         write_url: format!("{}/sync.php", srv.base_url),
         issued_at: now as u64,
-        effective_at: (now + 60) as u64,
+        effective_at: now as u64,
         reason: Some("Migrating server".to_string()),
         replacement: None,
         signature: String::new(),

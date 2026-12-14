@@ -339,10 +339,9 @@ async fn handle_head(state: &AppState, headers: &HeaderMap) -> Response {
         return json_error(StatusCode::BAD_REQUEST, "Missing or invalid X-Drop-Pubkey");
     };
 
-    match state.db.get_revocation() {
-        Ok(Some(_)) => return gone_revoked_response(state, true),
-        Ok(None) => {}
-        Err(e) => return db_err_to_response(e),
+    let now = unix_now();
+    if let Some(resp) = check_effectively_revoked_response(state, now, true) {
+        return resp;
     }
 
     let channel = match optional_header_str(headers, "x-channel") {
@@ -365,7 +364,6 @@ async fn handle_head(state: &AppState, headers: &HeaderMap) -> Response {
         Err(()) => return json_error(StatusCode::BAD_REQUEST, "Invalid X-Media-Id"),
     };
 
-    let now = unix_now();
     let cap = match state.db.head_capability(
         &state.config,
         &pubkey,
@@ -654,10 +652,9 @@ async fn handle_put_revoke(state: &AppState, headers: &HeaderMap, body: Body) ->
 }
 
 async fn handle_put_slot(state: &AppState, headers: &HeaderMap, body: Body) -> Response {
-    match state.db.get_revocation() {
-        Ok(Some(_)) => return gone_revoked_response(state, false),
-        Ok(None) => {}
-        Err(e) => return db_err_to_response(e),
+    let now = unix_now();
+    if let Some(resp) = check_effectively_revoked_response(state, now, false) {
+        return resp;
     }
 
     let Ok((pubkey, ts, nonce, sig)) = extract_drop_auth_headers(headers) else {
@@ -672,7 +669,6 @@ async fn handle_put_slot(state: &AppState, headers: &HeaderMap, body: Body) -> R
         return json_error(StatusCode::BAD_REQUEST, "Missing or invalid X-Channel");
     };
 
-    let now = unix_now();
     if !check_timestamp_window(ts, now) {
         return json_error(StatusCode::UNAUTHORIZED, "Timestamp outside allowed window");
     }
@@ -832,10 +828,9 @@ async fn handle_put_slot(state: &AppState, headers: &HeaderMap, body: Body) -> R
 }
 
 async fn handle_delete_slot(state: &AppState, headers: &HeaderMap, body: Body) -> Response {
-    match state.db.get_revocation() {
-        Ok(Some(_)) => return gone_revoked_response(state, false),
-        Ok(None) => {}
-        Err(e) => return db_err_to_response(e),
+    let now = unix_now();
+    if let Some(resp) = check_effectively_revoked_response(state, now, false) {
+        return resp;
     }
 
     let Ok((pubkey, ts, nonce, sig)) = extract_drop_auth_headers(headers) else {
@@ -850,7 +845,6 @@ async fn handle_delete_slot(state: &AppState, headers: &HeaderMap, body: Body) -
         return json_error(StatusCode::BAD_REQUEST, "Missing or invalid X-Channel");
     };
 
-    let now = unix_now();
     if !check_timestamp_window(ts, now) {
         return json_error(StatusCode::UNAUTHORIZED, "Timestamp outside allowed window");
     }
@@ -1095,11 +1089,22 @@ async fn handle_put_lock_delegate(state: &AppState, headers: &HeaderMap, body: B
 }
 
 async fn handle_post_lock_ticket(state: &AppState, headers: &HeaderMap, body: Body) -> Response {
+    let now = unix_now();
     // Check active revocation BEFORE `lock.enabled` so retired hosts with `lock.enabled = false`
     // and deleted private lock keys still serve HTTP 410 + signed SyncRevocationNotice.
-    match state.db.get_revocation() {
-        Ok(Some(_)) => return gone_revoked_response(state, false),
-        Ok(None) => {}
+    match revocation_state_at(state, now) {
+        Ok(RevocationState::Revoked) => return gone_revoked_response(state, false),
+        Ok(RevocationState::Draining) => {
+            if !state.config.lock.enabled {
+                return json_error(StatusCode::NOT_FOUND, "Lock channel is disabled");
+            }
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "error": "server_draining" })),
+            )
+                .into_response();
+        }
+        Ok(RevocationState::Active) => {}
         Err(e) => return db_err_to_response(e),
     }
     if !state.config.lock.enabled {
@@ -1125,7 +1130,6 @@ async fn handle_post_lock_ticket(state: &AppState, headers: &HeaderMap, body: Bo
         Err(_) => return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Ticket request too large"),
     };
 
-    let now = unix_now();
     if let Some((ref pubkey, ts, ref nonce, ref sig)) = parsed_auth {
         if !check_timestamp_window(ts, now) {
             return json_error(StatusCode::UNAUTHORIZED, "Timestamp outside allowed window");
@@ -1170,12 +1174,11 @@ async fn handle_post_lock_ticket(state: &AppState, headers: &HeaderMap, body: Bo
 }
 
 async fn handle_post_lock(state: &AppState, body: Body) -> Response {
+    let now = unix_now();
     // Check active revocation BEFORE `lock.enabled` so retired hosts with `lock.enabled = false`
     // and deleted private lock keys still serve HTTP 410 + signed SyncRevocationNotice.
-    match state.db.get_revocation() {
-        Ok(Some(_)) => return gone_revoked_response(state, false),
-        Ok(None) => {}
-        Err(e) => return db_err_to_response(e),
+    if let Some(resp) = check_effectively_revoked_response(state, now, false) {
+        return resp;
     }
     if !state.config.lock.enabled {
         return json_error(StatusCode::NOT_FOUND, "Lock channel is disabled");
@@ -1433,6 +1436,37 @@ fn not_modified_with_etag(etag: &str, cache_control: &'static str) -> Response {
     insert_header_str(resp.headers_mut(), "ETag", &format!("\"{}\"", etag));
     insert_header_str(resp.headers_mut(), "Cache-Control", cache_control);
     resp
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RevocationState {
+    Active,
+    Draining,
+    Revoked,
+}
+
+fn revocation_state_at(
+    state: &AppState,
+    now_secs: u64,
+) -> Result<RevocationState, crate::db::DbError> {
+    match state.db.get_revocation() {
+        Ok(None) => Ok(RevocationState::Active),
+        Ok(Some(rev)) if rev.effective_at > now_secs => Ok(RevocationState::Draining),
+        Ok(Some(_)) => Ok(RevocationState::Revoked),
+        Err(e) => Err(e),
+    }
+}
+
+fn check_effectively_revoked_response(
+    state: &AppState,
+    now_secs: u64,
+    is_head: bool,
+) -> Option<Response> {
+    match revocation_state_at(state, now_secs) {
+        Ok(RevocationState::Revoked) => Some(gone_revoked_response(state, is_head)),
+        Ok(RevocationState::Active | RevocationState::Draining) => None,
+        Err(e) => Some(db_err_to_response(e)),
+    }
 }
 
 fn gone_revoked_response(state: &AppState, is_head: bool) -> Response {

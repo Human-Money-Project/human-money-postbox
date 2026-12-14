@@ -454,6 +454,10 @@ function respond_if_revoked(array $state, $now, $lockFp, array $commonHeaders, $
     if (!isset($state['revocation']) || !is_array($state['revocation'])) {
         return;
     }
+    $effectiveAt = isset($state['revocation']['effective_at']) ? (int)$state['revocation']['effective_at'] : 0;
+    if ($effectiveAt > (int)$now) {
+        return;
+    }
     $body = $isHead ? null : json_encode([
         'error'      => 'This sync service has been revoked',
         'revocation' => $state['revocation'],
@@ -1071,19 +1075,54 @@ function build_admin_status_payload($dataDir, array $channels, array $state, $ma
         $totalSlotCount += $c;
     }
 
+    $maxActiveLockQuarter = null;
+    $locksRoot = $dataDir . DIRECTORY_SEPARATOR . 'locks';
+    if (is_dir($locksRoot)) {
+        $qEntries = @scandir($locksRoot);
+        if ($qEntries !== false) {
+            foreach ($qEntries as $qName) {
+                if (!preg_match('/\A(\d{4})-Q([1-4])\z/', $qName, $m)) {
+                    continue;
+                }
+                $qDir = $locksRoot . DIRECTORY_SEPARATOR . $qName;
+                if (!is_dir($qDir)) {
+                    continue;
+                }
+                $bEntries = @scandir($qDir);
+                $hasBucket = false;
+                if ($bEntries !== false) {
+                    foreach ($bEntries as $bName) {
+                        if ($bName !== '.' && $bName !== '..') {
+                            $hasBucket = true;
+                            break;
+                        }
+                    }
+                }
+                if (!$hasBucket) {
+                    continue;
+                }
+                $qIdx = ((int)$m[1]) * 4 + ((int)$m[2] - 1);
+                if ($maxActiveLockQuarter === null || $qIdx > $maxActiveLockQuarter) {
+                    $maxActiveLockQuarter = $qIdx;
+                }
+            }
+        }
+    }
+
     return [
-        'used_bytes'       => $state['used_bytes'],
-        'max_bytes'        => $maxTotalBytes,
-        'soft_limit_bytes' => $softLimitBytes,
-        'soft_warning'     => ($state['used_bytes'] >= $softLimitBytes),
-        'slot_count'       => $totalSlotCount,
-        'channel_counts'   => (object)$slotCounts,
-        'admin_pubkey'     => $state['admin_pubkey'],
-        'max_members'      => $maxMembers,
-        'max_user_bytes'   => $maxUserBytesLimit,
-        'protocol_version' => HUMOCO_SYNC_PROTOCOL_VERSION,
-        'server_version'   => HUMOCO_SYNC_SERVER_VERSION,
-        'runtime'          => 'php',
+        'used_bytes'              => $state['used_bytes'],
+        'max_bytes'               => $maxTotalBytes,
+        'soft_limit_bytes'        => $softLimitBytes,
+        'soft_warning'            => ($state['used_bytes'] >= $softLimitBytes),
+        'slot_count'              => $totalSlotCount,
+        'channel_counts'          => (object)$slotCounts,
+        'admin_pubkey'            => $state['admin_pubkey'],
+        'max_members'             => $maxMembers,
+        'max_user_bytes'          => $maxUserBytesLimit,
+        'protocol_version'        => HUMOCO_SYNC_PROTOCOL_VERSION,
+        'server_version'          => HUMOCO_SYNC_SERVER_VERSION,
+        'runtime'                 => 'php',
+        'max_active_lock_quarter' => $maxActiveLockQuarter,
     ];
 }
 

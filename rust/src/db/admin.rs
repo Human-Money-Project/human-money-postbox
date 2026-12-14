@@ -388,6 +388,7 @@ impl SyncDb {
         let reg_table = read_txn.open_table(REGISTERED_USERS)?;
         let slot_meta = read_txn.open_table(SLOT_META)?;
         let media_meta = read_txn.open_table(MEDIA_META)?;
+        let quarter_idx = read_txn.open_table(LOCK_QUARTER_INDEX)?;
 
         let mut admin_unique_pks = BTreeSet::new();
         for entry in admin_table.iter()? {
@@ -451,6 +452,13 @@ impl SyncDb {
             .map(|p| p.max_total_bytes)
             .unwrap_or(25 * 1024 * 1024);
 
+        let max_active_lock_quarter = quarter_idx.last()?.and_then(|(k, _)| {
+            k.value()
+                .split(':')
+                .next()
+                .and_then(|q| q.parse::<u16>().ok())
+        });
+
         Ok(AdminStatusResponse {
             used_bytes,
             max_bytes,
@@ -468,6 +476,7 @@ impl SyncDb {
             protocol_version: crate::SYNC_PROTOCOL_VERSION,
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             runtime: "rust".to_string(),
+            max_active_lock_quarter,
         })
     }
 

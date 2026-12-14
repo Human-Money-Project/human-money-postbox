@@ -958,7 +958,7 @@ run_blackbox_protocol_suite() {
     -H "X-Drop-Pubkey: $admin_pk" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
     --data-binary "@$TMP_ROOT/revoke_wrong_url.json" "${endpoint}?revoke")" "400" "PUT ?revoke rejects cross-server write_url mismatch with 400"
 
-  "$helper_bin" sign-test sign-revoke-notice --sk "$admin_sk" --write-url "$endpoint" --issued "$ts" --effective "$((ts + 60))" --reason "Server moving" > "$TMP_ROOT/revoke.json"
+  "$helper_bin" sign-test sign-revoke-notice --sk "$admin_sk" --write-url "$endpoint" --issued "$ts" --effective "$ts" --reason "Server moving" > "$TMP_ROOT/revoke.json"
   nonce="$(rand_nonce)"
   sig="$("$helper_bin" sign-test sign-admin --sk "$admin_sk" --action PUT_REVOKE --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/revoke.json")"
   assert_eq "$(curl -s -o "$TMP_ROOT/revoke_resp.json" -w '%{http_code}' -X PUT \

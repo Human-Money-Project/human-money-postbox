@@ -202,6 +202,7 @@ enum LockBatchTxOutcome {
     },
     MissingParent,
     BucketEntryLimitReached,
+    ServerDraining,
     Committed {
         retain_until_quarter: u16,
         pending_receipts: Vec<PendingReceipt>,
@@ -898,6 +899,15 @@ impl SyncDb {
                     }),
                 ))
             }
+            LockBatchTxOutcome::ServerDraining => {
+                drop(write_txn);
+                Ok((
+                    422,
+                    serde_json::json!({
+                        "error": "server_draining",
+                    }),
+                ))
+            }
             LockBatchTxOutcome::Committed {
                 retain_until_quarter,
                 pending_receipts,
@@ -971,6 +981,22 @@ impl SyncDb {
         let mut claims_tbl = write_txn.open_table(LOCK_OUTPUT_CLAIMS)?;
         let mut file_idx = write_txn.open_table(LOCK_FILE_INDEX)?;
         let mut quarter_idx = write_txn.open_table(LOCK_QUARTER_INDEX)?;
+
+        let mut is_draining = false;
+        if let Some(rev_guard) = meta.get("revocation")? {
+            let notice: crate::crypto::RevocationNotice =
+                serde_json::from_slice(rev_guard.value())?;
+            if notice.effective_at <= now_secs {
+                return Ok(LockBatchTxOutcome::Frozen {
+                    status_code: 410,
+                    body: serde_json::json!({
+                        "error": "This sync service has been revoked",
+                        "revocation": notice,
+                    }),
+                });
+            }
+            is_draining = true;
+        }
 
         let mut existing_bucket: Option<LockBucketRecord> = match buckets.get(bucket_hex)? {
             Some(g) => Some(serde_json::from_slice(g.value())?),
@@ -1071,6 +1097,9 @@ impl SyncDb {
                 }
             }
             None => {
+                if is_draining {
+                    return Ok(LockBatchTxOutcome::ServerDraining);
+                }
                 let manifest = req.manifest.as_ref().ok_or_else(|| {
                     DbError::http(400, "Missing AnchorManifest for initial bucket creation")
                 })?;
@@ -1286,6 +1315,9 @@ impl SyncDb {
             let stored_opt = entries_tbl.get(e_key.as_str())?.map(|g| g.value().to_vec());
             match stored_opt {
                 None => {
+                    if entry.depth == 0 && is_draining {
+                        return Ok(LockBatchTxOutcome::ServerDraining);
+                    }
                     if bucket.entry_count >= max_bucket_entries {
                         return Ok(LockBatchTxOutcome::BucketEntryLimitReached);
                     }

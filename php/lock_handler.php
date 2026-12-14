@@ -581,9 +581,12 @@ function lock_sign_receipt(string $sk64, string $pk32, string $bucket32, int $q,
     return ['kind' => $pending['kind'], 'lock_pub' => bin2hex($pk32), 'bucket' => bin2hex($bucket32), 'slot' => bin2hex($pending['slot']), 'child_lock' => bin2hex($pending['childLock']), 'entry_hash' => bin2hex($pending['entryHash']), 'retain_until_quarter' => $q, 'write_seq' => $pending['writeSeq'], 'bucket_head' => bin2hex($pending['head']), 'recipient_nonce' => bin2hex($nonce32), 'sig' => bin2hex(lock_sign($sk64, $dig))];
 }
 
-function lock_check_revoked(string $dataDir): void {
+function lock_check_revoked(string $dataDir, int $now): bool {
     $rev = lock_read_json($dataDir . '/revocation.json');
-    if ($rev !== null) lock_fail(410, 'This sync service has been revoked', ['revocation' => $rev]);
+    if ($rev === null) return false;
+    $eff = isset($rev['effective_at']) ? (int)$rev['effective_at'] : 0;
+    if ($eff > $now) return true;
+    lock_fail(410, 'This sync service has been revoked', ['revocation' => $rev]);
 }
 
 function lock_auth_admin(string $adminPubHex, array $p, string $action, string $rawBody, int $now): void {
@@ -611,7 +614,8 @@ function lock_is_retention_expired(int $q, int $now): bool {
 }
 
 function lock_handle_ticket(array $cfg, array $keys, string $configFile, string $dataDir, string $adminPubHex, int $now): never {
-    lock_check_revoked($dataDir);
+    $isDraining = lock_check_revoked($dataDir, $now);
+    if ($isDraining) lock_fail(422, 'server_draining');
     $p = lock_paths($dataDir); $rawBody = lock_read_bounded_body(16384, 'Lock ticket payload too large');
     $req = lock_json_decode_strict($rawBody, $reqOk);
     if (!$reqOk) lock_fail(400, 'Invalid lock_ticket JSON');
@@ -683,7 +687,7 @@ function lock_admit_bucket_manifest_and_ticket(array $keys, array $req, string $
 }
 
 function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): never {
-    lock_check_revoked($dataDir);
+    $isDraining = lock_check_revoked($dataDir, $now);
     $p = lock_paths($dataDir); $raw = lock_read_bounded_body(262144, 'Lock payload too large');
     $req = lock_json_decode_strict($raw, $reqOk);
     if (!$reqOk || !is_array($req)) lock_fail(400, 'Invalid lock JSON');
@@ -708,7 +712,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
     $bHex = bin2hex($b32); $aHex = bin2hex($a32);
     $bFile = $p['meta'] . "/buckets/{$bHex}.json";
 
-    $result = lock_with_lock($p['meta'] . "/buckets/{$bHex}.lockdir", static function () use ($cfg, $keys, $p, $req, $entries, $kr, $a32, $b32, $aHex, $bHex, $bFile, $now): array {
+    $result = lock_with_lock($p['meta'] . "/buckets/{$bHex}.lockdir", static function () use ($cfg, $keys, $p, $req, $entries, $kr, $a32, $b32, $aHex, $bHex, $bFile, $now, $isDraining): array {
         $lockAcquiredAt = microtime(true);
         $b = lock_read_json($bFile);
         if ($kr !== null) {
@@ -732,6 +736,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                 return ['code' => 409, 'body' => ['error' => 'bucket_self_frozen', 'bucket' => $bHex]];
             }
         } else {
+            if ($isDraining) return ['code' => 422, 'body' => ['error' => 'server_draining']];
             [$m, $q, $tBrsHex] = lock_admit_bucket_manifest_and_ticket($keys, $req, $a32, $aHex, $now);
             if (lock_is_retention_expired($q, $now)) return ['code' => 410, 'body' => ['error' => 'retention_expired']];
             if ($q > $cfg['max_retention_quarter']) lock_fail(422, 'Manifest retain_until_quarter exceeds server limit');
@@ -815,6 +820,9 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                 continue;
             }
 
+            if ($e['depth'] === 0 && $isDraining) {
+                return ['code' => 422, 'body' => ['error' => 'server_draining']];
+            }
             if (count($b['slots']) >= $maxBucketEntries) {
                 return ['code' => 507, 'body' => ['error' => 'bucket_entry_limit_reached']];
             }
@@ -975,17 +983,17 @@ function lock_maybe_handle_request(array $config, string $configFile, string $da
         @ignore_user_abort(true); @set_time_limit(30);
         $p = lock_paths($dataDir);
         $qCount = count($_GET);
+        $now = time();
         // Check active revocation BEFORE `lock.enabled` and BEFORE loading/initializing `.lock_key.php`
-        // so a retired host with `lock.enabled = false` and deleted private lock key still returns
-        // HTTP 410 + signed SyncRevocationNotice on POST ?lock and POST ?lock_ticket.
+        // so a retired host (`now >= effective_at`) with `lock.enabled = false` and deleted private lock key
+        // still returns HTTP 410 + signed SyncRevocationNotice on POST ?lock and POST ?lock_ticket.
         if ($method === 'POST' && (isset($_GET['lock_ticket']) || isset($_GET['lock'])) && $qCount === 1) {
-            lock_check_revoked($dataDir);
+            lock_check_revoked($dataDir, $now);
         }
         if (!$cfg['enabled']) lock_fail(404, 'Lock channel is disabled');
         if (!lock_ip_ratelimit_allow($p, $disableRateLimit)) { header('Retry-After: 2'); lock_fail(429, 'IP rate limit exceeded'); }
         $keys = lock_load_or_init_keys($dataDir);
         $adminPub = (isset($config['admin_pubkey']) && is_string($config['admin_pubkey'])) ? strtolower(trim($config['admin_pubkey'])) : '';
-        $now = time();
         register_shutdown_function(static function () use ($dataDir): void {
             if (function_exists('fastcgi_finish_request')) @fastcgi_finish_request();
             elseif (random_int(1, 100) !== 1) return;

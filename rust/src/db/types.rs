@@ -185,6 +185,8 @@ pub struct AdminStatusResponse {
     pub protocol_version: u32,
     pub server_version: String,
     pub runtime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_active_lock_quarter: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
