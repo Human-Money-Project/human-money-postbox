@@ -27,8 +27,8 @@ use crate::crypto::{
 };
 use crate::db::{
     AccountStatus, DbError, RegisteredUserRecord, SyncDb, ADMIN_MEMBERS, LOCK_BUCKETS,
-    LOCK_ENTRIES, LOCK_FILE_INDEX, LOCK_OUTPUT_CLAIMS, LOCK_QUARTER_INDEX, NONCES,
-    REGISTERED_USERS, SERVER_META,
+    LOCK_ENTRIES, LOCK_FILE_INDEX, LOCK_OUTPUT_CLAIMS, LOCK_QUARTER_INDEX, LOCK_TICKET_QUOTA,
+    NONCES, REGISTERED_USERS, SERVER_META,
 };
 
 pub(crate) const LOCK_KEY_META: &str = "lock_key";
@@ -364,6 +364,7 @@ impl SyncDb {
         &self,
         cfg: &Config,
         del: LockDelegation,
+        now_secs: u64,
     ) -> Result<LockDelegation, DbError> {
         if !cfg.lock.enabled {
             return Err(DbError::http(404, "Lock channel is disabled"));
@@ -393,6 +394,12 @@ impl SyncDb {
             || !is_valid_lock_delegation_url(&del.read_url)
         {
             return Err(DbError::http(400, "Invalid lock delegation payload"));
+        }
+        if del.issued_at > now_secs.saturating_add(7200) {
+            return Err(DbError::http(
+                400,
+                "Delegation issued_at is too far in the future",
+            ));
         }
 
         let lock_pub_hex = hex::encode(del.lock_pub);
@@ -580,10 +587,11 @@ impl SyncDb {
         let inode_warning =
             used_inodes.saturating_mul(100) >= cfg.lock.max_inodes.saturating_mul(80);
 
+        let effective_max_q = cfg.lock.effective_max_retention_quarter(now_secs);
         Ok(serde_json::json!({
             "lock_pub": lock_pub_hex,
             "delegation": delegation,
-            "max_retention_quarter": cfg.lock.max_retention_quarter,
+            "max_retention_quarter": effective_max_q,
             "max_inodes": cfg.lock.max_inodes,
             "used_inodes": used_inodes,
             "inode_warning": inode_warning,
@@ -632,7 +640,8 @@ impl SyncDb {
             if is_quarter_retention_expired(req.retain_until_quarter, now_secs) {
                 return Err(DbError::http(410, "retention_expired"));
             }
-            if req.retain_until_quarter > cfg.lock.max_retention_quarter {
+            let effective_max_q = cfg.lock.effective_max_retention_quarter(now_secs);
+            if req.retain_until_quarter > effective_max_q {
                 return Err(DbError::http(
                     422,
                     "Requested retain_until_quarter exceeds server lock.max_retention_quarter",
@@ -642,9 +651,10 @@ impl SyncDb {
             let admin_table = write_txn.open_table(ADMIN_MEMBERS)?;
             let mut reg_table = write_txn.open_table(REGISTERED_USERS)?;
             let buckets = write_txn.open_table(LOCK_BUCKETS)?;
+            let mut ticket_quota = write_txn.open_table(LOCK_TICKET_QUOTA)?;
 
             // Authorize caller + replay protection
-            match caller {
+            let free_registered_pubkey = match caller {
                 TicketCallerAuth::SignedMember {
                     pubkey_hex,
                     timestamp,
@@ -708,6 +718,19 @@ impl SyncDb {
                             "Account is not authorized for lock tickets",
                         ));
                     }
+                    let is_free_pool = match reg_rec.as_ref() {
+                        Some(rec) => {
+                            Self::resolve_registered_profile(rec, cfg, now_secs)?
+                                .1
+                                .is_free_pool
+                        }
+                        None => false,
+                    };
+                    if !is_server_admin && !is_lock_admin_member && is_free_pool {
+                        Some(pubkey_hex)
+                    } else {
+                        None
+                    }
                 }
                 TicketCallerAuth::UnauthenticatedPow => {
                     if !cfg.lock.allow_pow_tickets {
@@ -753,8 +776,9 @@ impl SyncDb {
                         tuple_key.as_str(),
                         now_secs.saturating_add(TICKET_POW_REPLAY_TTL_SECS),
                     )?;
+                    None
                 }
-            }
+            };
 
             let lock_sk = load_lock_signing_key_read(&meta)?;
             let lock_pub = lock_sk.verifying_key().to_bytes();
@@ -791,6 +815,29 @@ impl SyncDb {
             let used_inodes = read_used_inodes(&meta)?;
             if used_inodes >= cfg.lock.max_inodes {
                 return Err(DbError::http(507, "Lock inode budget exhausted"));
+            }
+            if !bucket_exists && cfg.lock.free_tickets_per_day > 0 {
+                if let Some(free_pk) = free_registered_pubkey {
+                    let utc_day = now_secs / 86_400;
+                    let used_today = match ticket_quota.get(free_pk)? {
+                        Some(g) => {
+                            let (day, cnt) = g.value();
+                            if day == utc_day {
+                                cnt
+                            } else {
+                                0
+                            }
+                        }
+                        None => 0,
+                    };
+                    if used_today >= cfg.lock.free_tickets_per_day {
+                        return Err(DbError::http(
+                            429,
+                            "Daily lock ticket quota exceeded for free account",
+                        ));
+                    }
+                    ticket_quota.insert(free_pk, (utc_day, used_today.saturating_add(1)))?;
+                }
             }
 
             let mut ticket = GenesisTicket {
@@ -1145,7 +1192,9 @@ impl SyncDb {
                         }),
                     });
                 }
-                if manifest.retain_until_quarter > cfg.lock.max_retention_quarter {
+                if manifest.retain_until_quarter
+                    > cfg.lock.effective_max_retention_quarter(now_secs)
+                {
                     return Err(DbError::http(
                         422,
                         "Manifest retain_until_quarter exceeds server limit",

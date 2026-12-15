@@ -1593,17 +1593,17 @@ assert st507 == 507 and json.loads(b507)["error"] == "ticket_quota_exceeded"
 # Other ticket still works
 assert http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tickets2[1].hex()}, ent5)[0] == 200
 
-# 8 open_token entries cap -> 9th is 507 ticket_quota_exceeded
-for i in range(8):
+# 16 open_token entries cap across IPs; single IP caps at 3 -> 4th is 429 open_token_ip_quota_exceeded
+for i in range(3):
     ent, _ = make_entry(70 + i)
     assert http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": b64u(tok2)}, ent)[0] == 200
-ent_o9, _ = make_entry(79)
-sto, _, bo = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": b64u(tok2)}, ent_o9)
-assert sto == 507 and json.loads(bo)["error"] == "ticket_quota_exceeded"
+ent_o4, _ = make_entry(79)
+sto, _, bo = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": b64u(tok2)}, ent_o4)
+assert sto == 429 and json.loads(bo)["error"] == "open_token_ip_quota_exceeded"
 
-# Fill remaining 19 slots up to 32 across personal tickets 1..=9 -> 33rd is 507 inbox_full, 0 FIFO eviction
-# (Already in box: 4 on tickets2[0], 1 on tickets2[1], 8 on tok2 => 13 entries; need 19 more)
-for idx in range(19):
+# Fill remaining 24 slots up to 32 across personal tickets 1..=9 -> 33rd is 507 inbox_full, 0 FIFO eviction
+# (Already in box: 4 on tickets2[0], 1 on tickets2[1], 3 on tok2 => 8 entries; need 24 more)
+for idx in range(24):
     ent, _ = make_entry(100 + idx)
     tick = tickets2[2 + (idx // 3)]
     stx, _, bx = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tick.hex()}, ent)

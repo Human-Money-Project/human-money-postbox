@@ -218,7 +218,7 @@ async fn handle_sync_endpoint(
                 && query_params.len() == 2
             {
                 let slot = query_params.get("slot").map(String::as_str).unwrap_or("");
-                handle_post_deposit(&state, &headers, slot, body).await
+                handle_post_deposit(&state, &headers, slot, client_ip, body).await
             } else if query_params.contains_key("post_ack") && query_params.len() == 1 {
                 handle_post_ack(&state, &headers, body).await
             } else {
@@ -1093,7 +1093,7 @@ async fn handle_put_lock_delegate(state: &AppState, headers: &HeaderMap, body: B
     if !state.config.lock.enabled {
         return json_error(StatusCode::NOT_FOUND, "Lock channel is disabled");
     }
-    let (bytes, _now) = match verify_admin_request_with_body(
+    let (bytes, now) = match verify_admin_request_with_body(
         state,
         headers,
         body,
@@ -1111,7 +1111,7 @@ async fn handle_put_lock_delegate(state: &AppState, headers: &HeaderMap, body: B
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid lock delegation JSON"),
     };
 
-    match state.db.set_lock_delegation(&state.config, del) {
+    match state.db.set_lock_delegation(&state.config, del, now) {
         Ok(saved) => (StatusCode::OK, Json(saved)).into_response(),
         Err(e) => db_err_to_response(e),
     }
@@ -1696,6 +1696,7 @@ async fn handle_post_deposit(
     state: &AppState,
     headers: &HeaderMap,
     raw_slot: &str,
+    client_ip: std::net::IpAddr,
     body: Body,
 ) -> Response {
     let now = unix_now();
@@ -1719,7 +1720,7 @@ async fn handle_post_deposit(
     let raw_ticket = headers.get("x-post-ticket").and_then(|v| v.to_str().ok());
     match state
         .db
-        .deposit_post_entry(&state.config, &slot_pk, raw_ticket, &bytes, now)
+        .deposit_post_entry(&state.config, &slot_pk, raw_ticket, client_ip, &bytes, now)
     {
         Ok(out) => (
             StatusCode::OK,

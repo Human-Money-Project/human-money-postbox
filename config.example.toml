@@ -201,6 +201,8 @@ max_user_bytes = 52428800
 enabled = true
 # Maximum accepted bucket retention quarter (year * 4 + (q - 1), 8159 = 2039-Q4)
 max_retention_quarter = 8159
+# Relative retention horizon in quarters ahead of current UTC quarter (44 = 11 years, 0 = disabled)
+max_retention_quarters_ahead = 44
 # Base leading-zero-bits PoW difficulty on POST ?lock (0 = off, flat up to 16 bits)
 pow_base_bits = 0
 # Optional unauthenticated PoW admission for POST ?lock_ticket (in addition to member/registered/admin auth)
@@ -214,3 +216,5 @@ max_buckets = 50000
 max_entries_per_bucket = 1024
 # Maximum number of slots permitted inside a single-voucher bound_root_slot bucket
 max_entries_per_bound_bucket = 512
+# Daily new-bucket genesis-ticket quota for public free-pool accounts (0 = unlimited)
+free_tickets_per_day = 8

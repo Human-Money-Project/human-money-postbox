@@ -3292,3 +3292,141 @@ async fn test_admin_status_reports_exact_max_active_lock_quarter() {
         .unwrap();
     assert_eq!(st_after.max_active_lock_quarter, None);
 }
+
+#[tokio::test]
+async fn test_put_lock_delegate_rejects_future_issued_at() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let cfg = base_hybrid_config(&admin_pk);
+    let srv = TestServer::start(cfg).await;
+    let now = unix_now();
+    let info = srv
+        .state
+        .db
+        .get_lock_info_json(&srv.state.config, now)
+        .unwrap();
+    let lock_pub_hex = info["lock_pub"].as_str().unwrap().to_string();
+    let lock_pub_bytes: [u8; 32] = hex::decode(&lock_pub_hex).unwrap().try_into().unwrap();
+    let admin_pub_bytes: [u8; 32] = hex::decode(&admin_pk).unwrap().try_into().unwrap();
+
+    let sign_del = |issued_at: u64| {
+        let msg = humoco_proto::format_lock_delegate_message(
+            &admin_pub_bytes,
+            &lock_pub_bytes,
+            &format!("{}/sync.php", srv.base_url),
+            &format!("{}/data", srv.base_url),
+            issued_at,
+        );
+        let sig = admin_sk.sign(msg.as_bytes()).to_bytes();
+        humoco_sync_server::locks::LockDelegation {
+            admin_pub: admin_pub_bytes,
+            lock_pub: lock_pub_bytes,
+            write_url: format!("{}/sync.php", srv.base_url),
+            read_url: format!("{}/data", srv.base_url),
+            issued_at,
+            sig,
+        }
+    };
+
+    // Baseline at boundary now + 7200 succeeds
+    let ok_del = sign_del(now + 7200);
+    let saved = srv
+        .state
+        .db
+        .set_lock_delegation(&srv.state.config, ok_del, now)
+        .unwrap();
+    assert_eq!(saved.issued_at, now + 7200);
+
+    // Future skew now + 7201 fails closed with 400
+    let bad_del = sign_del(now + 7201);
+    let err = srv
+        .state
+        .db
+        .set_lock_delegation(&srv.state.config, bad_del, now)
+        .unwrap_err();
+    match err {
+        humoco_sync_server::db::DbError::Http { status, message } => {
+            assert_eq!(status, 400);
+            assert!(
+                message.contains("future"),
+                "expected future-skew error message, got: {message}"
+            );
+        }
+        other => panic!("expected Http 400, got: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_relative_retention_horizon_and_free_user_daily_ticket_quota() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (free_sk, free_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.lock.max_retention_quarter = humoco_proto::encode_quarter(2039, 4).unwrap();
+    cfg.lock.max_retention_quarters_ahead = 8;
+    cfg.lock.free_tickets_per_day = 2;
+    let srv = TestServer::start(cfg).await;
+    let now = unix_now();
+
+    assert_eq!(
+        srv.client
+            .post(format!("{}/register/open", srv.base_url))
+            .form(&[("pubkey", free_pk.as_str())])
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        303
+    );
+
+    let effective_max = srv.state.config.lock.effective_max_retention_quarter(now);
+    let info = srv
+        .state
+        .db
+        .get_lock_info_json(&srv.state.config, now)
+        .unwrap();
+    assert_eq!(
+        info["max_retention_quarter"].as_u64().unwrap(),
+        effective_max as u64
+    );
+
+    // Horizon boundary: effective_max succeeds, effective_max + 1 fails 422
+    assert_eq!(
+        fetch_ticket_signed(&srv, &free_sk, [0x01; 32], effective_max)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        fetch_ticket_signed(&srv, &free_sk, [0x02; 32], effective_max + 1)
+            .await
+            .0,
+        422
+    );
+
+    // 2nd distinct ticket on same day succeeds; 3rd fails 429 for free account
+    assert_eq!(
+        fetch_ticket_signed(&srv, &free_sk, [0x03; 32], effective_max)
+            .await
+            .0,
+        200
+    );
+    let (st_429, body_429) = fetch_ticket_signed(&srv, &free_sk, [0x04; 32], effective_max).await;
+    assert_eq!(st_429, 429);
+    assert!(
+        body_429["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Daily lock ticket quota exceeded"),
+        "unexpected 429 body: {body_429}"
+    );
+
+    // Admin is unaffected by free_tickets_per_day
+    for seed in 10u8..13 {
+        assert_eq!(
+            fetch_ticket_signed(&srv, &admin_sk, [seed; 32], effective_max)
+                .await
+                .0,
+            200
+        );
+    }
+}

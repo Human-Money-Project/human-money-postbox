@@ -468,10 +468,12 @@ async fn personal_ticket_quota_enforces_4_entries_and_512kib_with_isolation() {
 }
 
 #[tokio::test]
-async fn open_token_quota_caps_at_8_entries_and_1mib_leaving_contact_reserve() {
+async fn open_token_quota_caps_at_3_per_ip_16_entries_and_1mib_leaving_contact_reserve() {
     let (admin_sk, admin_pk) = gen_keypair();
     let (owner_sk, owner_pk) = gen_keypair();
-    let srv = TestServer::start(base_hybrid_config(&admin_pk)).await;
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.server.trusted_proxy_hops = 1;
+    let srv = TestServer::start(cfg).await;
     authorize_post_members(&srv, &admin_sk, &[&owner_pk]).await;
 
     let salt = [0x55u8; 16];
@@ -492,28 +494,82 @@ async fn open_token_quota_caps_at_8_entries_and_1mib_leaving_contact_reserve() {
         200
     );
 
-    // 8 open_token deposits across both token hashes hit 8-entry shared cap -> 9th 507
-    for i in 0u8..8 {
-        let tok = if i % 2 == 0 { &tok1 } else { &tok2 };
-        let (e, _, _) = build_post_box_entry(40 + i, 4096);
-        assert_eq!(
-            deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(tok)), &e)
-                .await
-                .status()
-                .as_u16(),
-            200
-        );
+    // 1. Single IP caps at 3 unacked open_token deposits -> 4th returns 429 open_token_ip_quota_exceeded
+    for i in 0u8..3 {
+        let (e, _, _) = build_post_box_entry(30 + i, 4096);
+        let resp = srv
+            .client
+            .post(format!(
+                "{}/sync.php?post_deposit&slot={}",
+                srv.base_url, owner_pk
+            ))
+            .header("X-Forwarded-For", "203.0.113.10")
+            .header("X-Post-Ticket", hex::encode(tok1))
+            .body(e)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
     }
-    let (e9, _, _) = build_post_box_entry(49, 4096);
-    let r9 = deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(tok2)), &e9).await;
-    assert_eq!(r9.status().as_u16(), 507);
+    let (e_troll4, _, _) = build_post_box_entry(34, 4096);
+    let troll4 = srv
+        .client
+        .post(format!(
+            "{}/sync.php?post_deposit&slot={}",
+            srv.base_url, owner_pk
+        ))
+        .header("X-Forwarded-For", "203.0.113.10")
+        .header("X-Post-Ticket", hex::encode(tok2))
+        .body(e_troll4)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(troll4.status().as_u16(), 429);
     assert_eq!(
-        r9.json::<serde_json::Value>().await.unwrap()["error"],
+        troll4.json::<serde_json::Value>().await.unwrap()["error"],
+        "open_token_ip_quota_exceeded"
+    );
+
+    // 2. Remaining 13 entries from distinct client IPs succeed up to 16 total -> 17th from fresh IP is 507
+    for i in 0u8..13 {
+        let tok = if i % 2 == 0 { &tok1 } else { &tok2 };
+        let ip = format!("203.0.113.{}", 20 + (i / 3));
+        let (e, _, _) = build_post_box_entry(40 + i, 4096);
+        let resp = srv
+            .client
+            .post(format!(
+                "{}/sync.php?post_deposit&slot={}",
+                srv.base_url, owner_pk
+            ))
+            .header("X-Forwarded-For", ip)
+            .header("X-Post-Ticket", hex::encode(tok))
+            .body(e)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+    let (e17, _, _) = build_post_box_entry(59, 4096);
+    let r17 = srv
+        .client
+        .post(format!(
+            "{}/sync.php?post_deposit&slot={}",
+            srv.base_url, owner_pk
+        ))
+        .header("X-Forwarded-For", "203.0.113.99")
+        .header("X-Post-Ticket", hex::encode(tok2))
+        .body(e17)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r17.status().as_u16(), 507);
+    assert_eq!(
+        r17.json::<serde_json::Value>().await.unwrap()["error"],
         "ticket_quota_exceeded"
     );
 
     // Contact still succeeds in reserved capacity
-    let (ec, _, _) = build_post_box_entry(50, 262_144);
+    let (ec, _, _) = build_post_box_entry(60, 262_144);
     assert_eq!(
         deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(contact)), &ec)
             .await
@@ -522,7 +578,7 @@ async fn open_token_quota_caps_at_8_entries_and_1mib_leaving_contact_reserve() {
         200
     );
 
-    // Drain open-token entries, then hit 1 MiB combined cap (2 * 524_202 + headers > 1_048_576, 1*524278 + 2*262220 = 1_048_718 > 1_048_576)
+    // Drain open-token entries, then hit 1 MiB combined cap across distinct IPs
     let inbox_raw = get_post_inbox(&srv, &owner_sk, None)
         .await
         .bytes()
@@ -537,9 +593,9 @@ async fn open_token_quota_caps_at_8_entries_and_1mib_leaving_contact_reserve() {
         200
     );
 
-    let (o1, _, _) = build_post_box_entry(51, 524_202);
-    let (o2, _, _) = build_post_box_entry(52, 262_144);
-    let (o3, _, _) = build_post_box_entry(53, 262_144);
+    let (o1, _, _) = build_post_box_entry(61, 524_202);
+    let (o2, _, _) = build_post_box_entry(62, 262_144);
+    let (o3, _, _) = build_post_box_entry(63, 262_144);
     assert_eq!(
         deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(tok1)), &o1)
             .await
@@ -792,6 +848,7 @@ async fn etag_304_idempotency_ttl_90d_and_legacy_rejection() {
             &srv.state.config,
             &owner_pk,
             Some(&hex::encode(t)),
+            std::net::IpAddr::from([127, 0, 0, 1]),
             &e_old,
             t_base - 90 * 86_400,
         )
@@ -802,6 +859,7 @@ async fn etag_304_idempotency_ttl_90d_and_legacy_rejection() {
             &srv.state.config,
             &owner_pk,
             Some(&hex::encode(t)),
+            std::net::IpAddr::from([127, 0, 0, 1]),
             &e_fresh,
             t_base - (90 * 86_400 - 1),
         )
@@ -1039,6 +1097,7 @@ async fn post_deposit_prunes_expired_entries_before_global_quota() {
                 &srv.state.config,
                 &owner_pk,
                 Some(&hex::encode(ticket)),
+                std::net::IpAddr::from([127, 0, 0, 1]),
                 &old_entry,
                 expired_ts,
             )

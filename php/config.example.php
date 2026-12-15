@@ -34,6 +34,7 @@ return [
         // <data_dir>/.lock_key.php) — active revocations still serve HTTP 410 + signed signpost.
         'enabled'                      => true,
         'max_retention_quarter'        => 8159,  // 2039-Q4
+        'max_retention_quarters_ahead' => 44,    // max 11 years ahead of current quarter (0 = disabled)
         'max_inodes'                   => 50000, // 80% soft warning in ?info, hard 507 on new tickets at 100%
         'max_buckets'                  => 50000, // hard cap on tracked lock buckets
         'max_entries_per_bucket'       => 1024,  // max slots per unbound series bucket

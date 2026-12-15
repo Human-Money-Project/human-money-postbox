@@ -31,7 +31,8 @@ define('HUMOCO_POST_INBOX_MAX_TOTAL_BYTES', 4 * 1024 * 1024);
 define('HUMOCO_POST_INBOX_MAX_ENTRY_BYTES', 524288);
 define('HUMOCO_POST_INBOX_PERSONAL_MAX_ENTRIES', 4);
 define('HUMOCO_POST_INBOX_PERSONAL_MAX_BYTES', 524288);
-define('HUMOCO_POST_INBOX_OPEN_TOKEN_MAX_ENTRIES', 8);
+define('HUMOCO_POST_INBOX_OPEN_TOKEN_MAX_ENTRIES', 16);
+define('HUMOCO_POST_INBOX_OPEN_TOKEN_PER_IP_MAX_ENTRIES', 3);
 define('HUMOCO_POST_INBOX_OPEN_TOKEN_MAX_BYTES', 1048576);
 define('HUMOCO_POST_ACL_MAX_TICKET_HASHES', 2000);
 define('HUMOCO_POST_ACL_MAX_OPEN_TOKEN_HASHES', 2);
@@ -183,6 +184,70 @@ if (!file_exists($dataHtaccess) || !is_string($existingHtaccess) || !str_contain
 require_once __DIR__ . '/lock_handler.php';
 lock_maybe_handle_request($config, $configFile, $dataDir, $dataDirSetting, $disableRateLimit);
 
+// Read bounded request body strictly BEFORE global .lock acquisition to prevent slowloris lock starvation
+$preReadMethod = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+$preReadLimit = null;
+if ($preReadMethod === 'POST' && isset($_GET['post_deposit'])) {
+    $preReadLimit = HUMOCO_POST_INBOX_MAX_ENTRY_BYTES;
+} elseif ($preReadMethod === 'POST' && isset($_GET['post_ack'])) {
+    $preReadLimit = 16 * 1024;
+} elseif ($preReadMethod === 'PUT' && isset($_GET['members'])) {
+    $preReadLimit = 8 * 1024 * 1024;
+} elseif ($preReadMethod === 'PUT' && isset($_GET['revoke'])) {
+    $preReadLimit = 64 * 1024;
+} elseif ($preReadMethod === 'PUT' && isset($_GET['admin_config'])) {
+    $preReadLimit = 16 * 1024;
+} elseif ($preReadMethod === 'PUT' && isset($_GET['post_acl'])) {
+    $preReadLimit = HUMOCO_POST_ACL_MAX_BODY_BYTES;
+} elseif ($preReadMethod === 'PUT') {
+    $maxChBytes = 0;
+    foreach ($channels as $chInfo) {
+        if (is_array($chInfo) && isset($chInfo['max_bytes'])) {
+            $maxChBytes = max($maxChBytes, (int)$chInfo['max_bytes']);
+        }
+    }
+    $preReadLimit = max($maxChBytes, 8 * 1024 * 1024);
+} elseif ($preReadMethod === 'GET' && isset($_GET['post_inbox'])) {
+    $preReadLimit = 16;
+}
+$syncPreReadBody = null;
+$syncPreReadOverflow = false;
+if ($preReadLimit !== null) {
+    if (isset($_SERVER['CONTENT_LENGTH'])) {
+        $clRaw = trim((string)$_SERVER['CONTENT_LENGTH']);
+        if (preg_match('/\A[0-9]+\z/', $clRaw) === 1 && (int)$clRaw > $preReadLimit) {
+            $syncPreReadOverflow = true;
+        }
+    }
+    if (!$syncPreReadOverflow) {
+        $inFp = fopen('php://input', 'rb');
+        if ($inFp === false) {
+            http_response_code(500);
+            header('Content-Type: text/plain; charset=utf-8');
+            echo "Internal Server Error\n";
+            exit;
+        }
+        $buf = '';
+        $readLen = 0;
+        while (!feof($inFp)) {
+            $chunk = fread($inFp, 8192);
+            if ($chunk === false || $chunk === '') {
+                break;
+            }
+            $readLen += strlen($chunk);
+            if ($readLen > $preReadLimit) {
+                $syncPreReadOverflow = true;
+                break;
+            }
+            $buf .= $chunk;
+        }
+        fclose($inFp);
+        if (!$syncPreReadOverflow) {
+            $syncPreReadBody = $buf;
+        }
+    }
+}
+
 // Global flock on .lock in script directory across all standard channel requests
 $lockFile = dirname($configFile) . DIRECTORY_SEPARATOR . '.lock';
 $lockFp = fopen($lockFile, 'c+');
@@ -244,6 +309,16 @@ function sync_is_int_timestamp($raw): bool {
 }
 
 function sync_read_bounded_body(int $maxBytes, $lockFp, array $commonHeaders, string $tooLargeMsg = 'Payload Too Large'): string {
+    global $syncPreReadBody, $syncPreReadOverflow;
+    if ($syncPreReadOverflow) {
+        sync_respond(413, $lockFp, $tooLargeMsg, $commonHeaders);
+    }
+    if (is_string($syncPreReadBody)) {
+        if (strlen($syncPreReadBody) > $maxBytes) {
+            sync_respond(413, $lockFp, $tooLargeMsg, $commonHeaders);
+        }
+        return $syncPreReadBody;
+    }
     if (isset($_SERVER['CONTENT_LENGTH'])) {
         $clRaw = trim((string)$_SERVER['CONTENT_LENGTH']);
         if (preg_match('/\A[0-9]+\z/', $clRaw) === 1 && (int)$clRaw > $maxBytes) {
@@ -2911,6 +2986,14 @@ if ($method === 'POST' && isset($_GET['post_deposit'], $_GET['slot']) && count($
         sync_respond_json_error(403, $lockFp, null, null, 'Forbidden', $commonHeaders);
     }
     $sourceKind = $matchedPersonal ? HUMOCO_POST_SOURCE_PERSONAL : HUMOCO_POST_SOURCE_OPEN_TOKEN;
+    if ($sourceKind === HUMOCO_POST_SOURCE_OPEN_TOKEN) {
+        $normIp = sync_rate_limit_ip_key(isset($_SERVER['REMOTE_ADDR']) ? (string)$_SERVER['REMOTE_ADDR'] : '127.0.0.1');
+        $saltBin = hex2bin((string)$acl['salt_hex']);
+        if ($saltBin === false) {
+            sync_respond_json_error(500, $lockFp, null, null, 'Corrupt post ACL salt', $commonHeaders);
+        }
+        $hash16Bin = substr(hash('sha256', "HUMOCO_OPEN_IP_V1\0" . $saltBin . $normIp, true), 0, 16);
+    }
 
     if (strlen($rawEntry) < HUMOCO_POST_ENTRY_HEADER_BYTES) {
         sync_respond_json_error(400, $lockFp, null, null, 'PostBoxEntry shorter than 76-byte header', $commonHeaders);
@@ -2982,11 +3065,18 @@ if ($method === 'POST' && isset($_GET['post_deposit'], $_GET['slot']) && count($
         } else {
             $oCount = 0;
             $oBytes = 0;
+            $oIpCount = 0;
             foreach ($entries as $e) {
                 if ($e['source_kind'] === HUMOCO_POST_SOURCE_OPEN_TOKEN) {
                     $oCount++;
                     $oBytes += strlen($e['raw_entry']);
+                    if ($e['source_hash16'] === $hash16Bin) {
+                        $oIpCount++;
+                    }
                 }
+            }
+            if ($oIpCount >= HUMOCO_POST_INBOX_OPEN_TOKEN_PER_IP_MAX_ENTRIES) {
+                return ['status' => 429, 'error' => 'open_token_ip_quota_exceeded'];
             }
             if ($oCount >= HUMOCO_POST_INBOX_OPEN_TOKEN_MAX_ENTRIES || ($oBytes + $entryLen) > HUMOCO_POST_INBOX_OPEN_TOKEN_MAX_BYTES) {
                 return ['status' => 507, 'error' => 'ticket_quota_exceeded'];

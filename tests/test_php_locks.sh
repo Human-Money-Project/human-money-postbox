@@ -709,5 +709,76 @@ assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: ap
 
 stop_php_server
 
+# ----------------------------------------------------------------------------
+# Stage 4: Hardening checks (PUT ?lock_delegate future-skew, relative retention horizon, per-entry inode cap)
+# ----------------------------------------------------------------------------
+H2_DOC="$TMP_DIR/php_harden"
+mkdir -p "$H2_DOC"
+cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$H2_DOC/"
+H2_PORT="$(pick_free_port)"
+read -r H2_ADMIN_SK H2_ADMIN_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+cat > "$H2_DOC/config.php" <<EOF
+<?php
+return [
+    'admin_pubkey' => '$H2_ADMIN_PK',
+    'data_dir' => 'humoco_sync_data',
+    'max_members' => 300,
+    'max_total_storage_mb' => 64,
+    'disable_rate_limit' => true,
+    'channels' => ['card' => ['max_bytes' => 524288, 'ttl_days' => 0]],
+    'lock' => [
+        'enabled' => true,
+        'max_retention_quarter' => 8199,
+        'max_retention_quarters_ahead' => 8,
+        'max_inodes' => 2,
+        'max_buckets' => 10,
+        'pow_base_bits' => 0,
+        'allow_pow_tickets' => true,
+        'ticket_pow_bits' => 4,
+    ],
+];
+EOF
+PHP_CLI_SERVER_WORKERS=2 php -S "127.0.0.1:${H2_PORT}" -t "$H2_DOC" "$H2_DOC/sync.php" > "$TMP_DIR/h2.log" 2>&1 &
+PHP_PID=$!
+for _ in $(seq 1 40); do
+  if curl -sf "http://127.0.0.1:${H2_PORT}/sync.php?info" >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+H2_URL="http://127.0.0.1:${H2_PORT}"
+H2_LP="$(curl -sf "${H2_URL}/sync.php?lock_selftest" | sed -n 's/.*"lock_pub":"\([0-9a-f]\{64\}\)".*/\1/p')"
+H2_NOW="$(date +%s)"
+
+# 1. PUT ?lock_delegate future skew > 7200s rejected with 400 (and <= 7200s accepted with 200)
+"$SERVER_BIN" sign-test sign-lock-delegate --sk "$H2_ADMIN_SK" --lock-pub "$H2_LP" --write-url "${H2_URL}/sync.php" --read-url "${H2_URL}/humoco_sync_data" --issued "$((H2_NOW + 7180))" > "$TMP_DIR/h2_del_ok.json"
+H2_DT0="$(date +%s)"; H2_DN0="$(rand_nonce)"
+H2_DS0="$("$SERVER_BIN" sign-test sign-admin --sk "$H2_ADMIN_SK" --action PUT_LOCK_DELEGATE --ts "$H2_DT0" --nonce "$H2_DN0" --body-file "$TMP_DIR/h2_del_ok.json")"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $H2_ADMIN_PK" -H "X-Drop-Timestamp: $H2_DT0" -H "X-Drop-Nonce: $H2_DN0" -H "X-Drop-Signature: $H2_DS0" --data-binary "@$TMP_DIR/h2_del_ok.json" "${H2_URL}/sync.php?lock_delegate")" "200" "PHP PUT ?lock_delegate accepts issued_at within +7200s skew"
+
+"$SERVER_BIN" sign-test sign-lock-delegate --sk "$H2_ADMIN_SK" --lock-pub "$H2_LP" --write-url "${H2_URL}/sync.php" --read-url "${H2_URL}/humoco_sync_data" --issued "$((H2_NOW + 7220))" > "$TMP_DIR/h2_del_bad.json"
+H2_DT1="$(date +%s)"; H2_DN1="$(rand_nonce)"
+H2_DS1="$("$SERVER_BIN" sign-test sign-admin --sk "$H2_ADMIN_SK" --action PUT_LOCK_DELEGATE --ts "$H2_DT1" --nonce "$H2_DN1" --body-file "$TMP_DIR/h2_del_bad.json")"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $H2_ADMIN_PK" -H "X-Drop-Timestamp: $H2_DT1" -H "X-Drop-Nonce: $H2_DN1" -H "X-Drop-Signature: $H2_DS1" --data-binary "@$TMP_DIR/h2_del_bad.json" "${H2_URL}/sync.php?lock_delegate")" "400" "PHP PUT ?lock_delegate rejects issued_at > now + 7200 with 400"
+
+# 2. Relative retention horizon (ahead = 8): effective_max + 1 rejected with 422
+H2_MAX_Q="$(curl -sf "${H2_URL}/sync.php?info" | python3 -c "import sys,json; print(json.load(sys.stdin)['lock']['max_retention_quarter'])")"
+H2_OVER_Q="$((H2_MAX_Q + 1))"
+H2_ANC_OVER="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$H2_LP" --admin-pub "$H2_ADMIN_PK" --admin-sk "$H2_ADMIN_SK" --quarter "$H2_OVER_Q" --anchor-tag "h-over" --variant anchor_id)"
+assert_eq "$(issue_ticket "$H2_URL" "$H2_ADMIN_SK" "$H2_ADMIN_PK" "$H2_ANC_OVER" "$H2_OVER_Q" "$TMP_DIR/h2_tkt_over.json")" "422" "PHP ?lock_ticket rejects quarter above max_retention_quarters_ahead with 422"
+
+# 3. Per-entry max_inodes enforcement inside a single batch (max_inodes=2: 3-entry batch fails 507 cleanly, then 2-entry baseline succeeds 200)
+H2_ANC="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$H2_LP" --admin-pub "$H2_ADMIN_PK" --admin-sk "$H2_ADMIN_SK" --quarter "$H2_MAX_Q" --anchor-tag "h-inodes" --variant anchor_id)"
+assert_eq "$(issue_ticket "$H2_URL" "$H2_ADMIN_SK" "$H2_ADMIN_PK" "$H2_ANC" "$H2_MAX_Q" "$TMP_DIR/h2_tkt_ok.json")" "200" "PHP issued ticket within max_retention_quarters_ahead"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$H2_LP" --admin-pub "$H2_ADMIN_PK" --admin-sk "$H2_ADMIN_SK" --quarter "$H2_MAX_Q" --ticket-json "$TMP_DIR/h2_tkt_ok.json" --anchor-tag "h-inodes" --variant seq:0 > "$TMP_DIR/h2_seq0.json"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$H2_LP" --admin-pub "$H2_ADMIN_PK" --admin-sk "$H2_ADMIN_SK" --quarter "$H2_MAX_Q" --ticket-json "$TMP_DIR/h2_tkt_ok.json" --anchor-tag "h-inodes" --variant child_of_seq:0 > "$TMP_DIR/h2_c1.json"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$H2_LP" --admin-pub "$H2_ADMIN_PK" --admin-sk "$H2_ADMIN_SK" --quarter "$H2_MAX_Q" --ticket-json "$TMP_DIR/h2_tkt_ok.json" --anchor-tag "h-inodes" --variant seq:1 > "$TMP_DIR/h2_seq1.json"
+php -r '$a=json_decode(file_get_contents($argv[1]),true); $b=json_decode(file_get_contents($argv[2]),true); $c=json_decode(file_get_contents($argv[3]),true); $a["entries"]=array_merge($a["entries"],$b["entries"],$c["entries"]); file_put_contents($argv[4],json_encode($a));' "$TMP_DIR/h2_seq0.json" "$TMP_DIR/h2_c1.json" "$TMP_DIR/h2_seq1.json" "$TMP_DIR/h2_batch3.json"
+assert_eq "$(curl -s -o "$TMP_DIR/h2_batch3_r.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/h2_batch3.json" "${H2_URL}/sync.php?lock")" "507" "PHP batch of 3 entries on fresh bucket enforces max_inodes=2 with 507"
+assert_contains "$(cat "$TMP_DIR/h2_batch3_r.json")" 'Lock inode budget exhausted' "PHP batch max_inodes error reports Lock inode budget exhausted"
+
+php -r '$a=json_decode(file_get_contents($argv[1]),true); $b=json_decode(file_get_contents($argv[2]),true); $a["entries"]=array_merge($a["entries"],$b["entries"]); file_put_contents($argv[3],json_encode($a));' "$TMP_DIR/h2_seq0.json" "$TMP_DIR/h2_c1.json" "$TMP_DIR/h2_batch2.json"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/h2_batch2.json" "${H2_URL}/sync.php?lock")" "200" "PHP batch of 2 entries succeeds at exact max_inodes=2 boundary"
+
+stop_php_server
+
 echo ""
 echo "All PHP lock concurrency, rollback, quota & GC tests passed! (${PASS} assertions)"

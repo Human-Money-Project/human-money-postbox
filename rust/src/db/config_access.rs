@@ -101,7 +101,7 @@ impl SyncDb {
         Ok(out)
     }
 
-    pub(super) fn resolve_registered_profile<'a>(
+    pub(crate) fn resolve_registered_profile<'a>(
         rec: &'a RegisteredUserRecord,
         cfg: &'a Config,
         now_secs: u64,

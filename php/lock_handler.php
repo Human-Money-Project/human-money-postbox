@@ -125,9 +125,14 @@ function lock_cfg(array $config): array {
     if (!is_int($ticketPowBits) || $ticketPowBits < 0 || $ticketPowBits > LOCK_MAX_POW_BITS) {
         lock_config_fail('Configuration error: invalid configuration: lock.ticket_pow_bits must be integer 0..=' . LOCK_MAX_POW_BITS);
     }
+    $ahead = array_key_exists('max_retention_quarters_ahead', $l) ? $l['max_retention_quarters_ahead'] : 44;
+    if (!is_int($ahead) || $ahead < 0) {
+        lock_config_fail('Configuration error: invalid configuration: lock.max_retention_quarters_ahead must be non-negative integer');
+    }
     return [
         'enabled' => array_key_exists('enabled', $l) ? (bool)$l['enabled'] : true,
         'max_retention_quarter' => (int)($l['max_retention_quarter'] ?? 8159),
+        'max_retention_quarters_ahead' => $ahead,
         'max_inodes' => max(1, (int)($l['max_inodes'] ?? 50000)),
         'max_buckets' => max(1, (int)($l['max_buckets'] ?? 50000)),
         'max_entries_per_bucket' => max(1, (int)($l['max_entries_per_bucket'] ?? 1024)),
@@ -201,6 +206,19 @@ function lock_purge_after_secs(int $q): ?int {
     $ny = ($qn === 4) ? $y + 1 : $y;
     $nm = ($qn === 4) ? 1 : ($qn * 3 + 1);
     return (new DateTimeImmutable('1970-01-01 00:00:00', new DateTimeZone('UTC')))->setDate($ny, $nm, 1)->setTime(0, 0, 0)->getTimestamp() + 30 * 86400;
+}
+function lock_current_quarter(int $now): int {
+    $dt = (new DateTimeImmutable('@' . max(0, $now)))->setTimezone(new DateTimeZone('UTC'));
+    $y = (int)$dt->format('Y');
+    $m = (int)$dt->format('n');
+    $q = intdiv($m - 1, 3) + 1;
+    return $y * 4 + ($q - 1);
+}
+function lock_effective_max_retention_quarter(array $cfg, int $now): int {
+    $staticMax = $cfg['max_retention_quarter'];
+    $ahead = $cfg['max_retention_quarters_ahead'];
+    if ($ahead <= 0) return $staticMax;
+    return min($staticMax, lock_current_quarter($now) + $ahead);
 }
 function lock_paths(string $dataDir): array {
     $meta = $dataDir . '/.locks_meta';
@@ -306,8 +324,36 @@ function lock_has_existing_buckets(array $p): bool {
     }
     return false;
 }
+function lock_bucket_count_read_file(array $p): ?int {
+    $path = $p['meta'] . '/used_buckets.txt';
+    clearstatcache(true, $path);
+    $raw = @file_get_contents($path);
+    if ($raw !== false && is_numeric(trim($raw))) return max(0, (int)trim($raw));
+    return null;
+}
+function lock_bucket_count_get(array $p): int {
+    $cur = lock_bucket_count_read_file($p);
+    if ($cur !== null) return $cur;
+    return lock_bucket_count_add($p, 0);
+}
+function lock_bucket_count_add(array $p, int $delta): int {
+    return lock_with_lock($p['meta'] . '/.buckets_cnt.lockdir', static function () use ($p, $delta): int {
+        $cur = lock_bucket_count_read_file($p);
+        if ($cur === null) {
+            $cur = count(glob($p['meta'] . '/buckets/*.json') ?: []);
+            if ($delta === 0) {
+                if (!lock_atomic_write($p['meta'] . '/used_buckets.txt', (string)$cur)) lock_fail(500, 'Failed to persist lock bucket counter');
+                return $cur;
+            }
+        }
+        if ($delta === 0) return $cur;
+        $next = max(0, $cur + $delta);
+        if (!lock_atomic_write($p['meta'] . '/used_buckets.txt', (string)$next)) lock_fail(500, 'Failed to persist lock bucket counter');
+        return $next;
+    });
+}
 function lock_bucket_count(array $p): int {
-    return count(glob($p['meta'] . '/buckets/*.json') ?: []);
+    return lock_bucket_count_get($p);
 }
 
 function lock_load_or_init_keys(string $dataDir): array {
@@ -454,7 +500,7 @@ function lock_get_info_payload(array $config, string $configFile, string $dataDi
         $selftest = lock_read_json($p['meta'] . '/selftest.json') ?? lock_build_selftest($dataDir, $cfg, $keys, $now);
         $del = lock_read_json($p['meta'] . '/delegation.json');
         $used = lock_used_inodes_get($p);
-        return ['lock_pub' => $keys['pkHex'], 'delegation' => $del, 'max_retention_quarter' => $cfg['max_retention_quarter'], 'max_inodes' => $cfg['max_inodes'], 'used_inodes' => $used, 'inode_warning' => ($used * 100 >= $cfg['max_inodes'] * 80), 'max_entries_per_bucket' => $cfg['max_entries_per_bucket'], 'max_entries_per_bound_bucket' => $cfg['max_entries_per_bound_bucket'], 'pow_base_bits' => $cfg['pow_base_bits'], 'allow_pow_tickets' => $cfg['allow_pow_tickets'], 'ticket_pow_bits' => $cfg['ticket_pow_bits'], 'selftest' => $selftest];
+        return ['lock_pub' => $keys['pkHex'], 'delegation' => $del, 'max_retention_quarter' => lock_effective_max_retention_quarter($cfg, $now), 'max_inodes' => $cfg['max_inodes'], 'used_inodes' => $used, 'inode_warning' => ($used * 100 >= $cfg['max_inodes'] * 80), 'max_entries_per_bucket' => $cfg['max_entries_per_bucket'], 'max_entries_per_bound_bucket' => $cfg['max_entries_per_bound_bucket'], 'pow_base_bits' => $cfg['pow_base_bits'], 'allow_pow_tickets' => $cfg['allow_pow_tickets'], 'ticket_pow_bits' => $cfg['ticket_pow_bits'], 'selftest' => $selftest];
     } catch (LockAbort) { return null; }
 }
 
@@ -631,7 +677,7 @@ function lock_handle_ticket(array $cfg, array $keys, string $configFile, string 
         $brsHex = bin2hex($brs32);
     }
     if (lock_is_retention_expired($q, $now)) lock_fail(410, 'retention_expired');
-    if ($q > $cfg['max_retention_quarter']) lock_fail(422, 'Requested retain_until_quarter exceeds server lock.max_retention_quarter');
+    if ($q > lock_effective_max_retention_quarter($cfg, $now)) lock_fail(422, 'Requested retain_until_quarter exceeds server lock.max_retention_quarter');
 
     if (isset($_SERVER['HTTP_X_DROP_PUBKEY']) || isset($_SERVER['HTTP_X_DROP_TIMESTAMP']) || isset($_SERVER['HTTP_X_DROP_NONCE']) || isset($_SERVER['HTTP_X_DROP_SIGNATURE'])) {
         $pk = strtolower(trim((string)($_SERVER['HTTP_X_DROP_PUBKEY'] ?? '')));
@@ -725,6 +771,12 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
             if ($b === null) {
                 $tomb = ['anchor_id' => $aHex, 'retain_until_quarter' => $kr['retain_until_quarter'], 'creator_root_pub' => str_repeat('00', 32), 'write_seq' => $kr['write_seq'], 'bucket_head' => $kr['bucket_head'], 'bound_root_slot' => null, 'ticket_admitted' => false, 'freeze_state' => ['self_frozen' => ['frozen_at' => $now, 'reason' => 'Rollback detected on missing bucket']], 'slots' => [], 'output_claims' => []];
                 lock_write_json($bFile, $tomb);
+                try {
+                    lock_bucket_count_add($p, 1);
+                } catch (\Throwable $t) {
+                    @unlink($bFile);
+                    throw $t;
+                }
                 return ['code' => 409, 'body' => ['error' => 'bucket_self_frozen', 'bucket' => $bHex]];
             }
             if ((int)$kr['write_seq'] > (int)$b['write_seq'] || ((int)$kr['write_seq'] === (int)$b['write_seq'] && $kr['bucket_head'] !== $b['bucket_head'])) {
@@ -744,7 +796,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
             if ($isDraining) return ['code' => 422, 'body' => ['error' => 'server_draining']];
             [$m, $q, $tBrsHex] = lock_admit_bucket_manifest_and_ticket($keys, $req, $a32, $aHex, $now);
             if (lock_is_retention_expired($q, $now)) return ['code' => 410, 'body' => ['error' => 'retention_expired']];
-            if ($q > $cfg['max_retention_quarter']) lock_fail(422, 'Manifest retain_until_quarter exceeds server limit');
+            if ($q > lock_effective_max_retention_quarter($cfg, $now)) lock_fail(422, 'Manifest retain_until_quarter exceeds server limit');
             if (lock_bucket_count($p) >= $cfg['max_buckets']) lock_fail(507, 'Lock bucket budget exhausted');
             if (lock_used_inodes_get($p) >= $cfg['max_inodes']) lock_fail(507, 'Lock inode budget exhausted');
             $b = ['anchor_id' => $aHex, 'retain_until_quarter' => $q, 'creator_root_pub' => $m['creator_root_pub'], 'write_seq' => 0, 'bucket_head' => hash('sha256', 'HUMOCO_BUCKET_INIT_V1' . $b32 . pack('v', $q)), 'bound_root_slot' => $tBrsHex, 'ticket_admitted' => true, 'freeze_state' => 'active', 'slots' => [], 'output_claims' => []];
@@ -752,6 +804,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
 
         $q = (int)$b['retain_until_quarter']; $qStr = lock_format_quarter($q); $slotDir = $p['locks'] . "/{$qStr}/{$bHex}";
         $maxBucketEntries = (($b['bound_root_slot'] ?? null) !== null) ? $cfg['max_entries_per_bound_bucket'] : $cfg['max_entries_per_bucket'];
+        $usedInodes = lock_used_inodes_get($p);
         $preSeq = (int)$b['write_seq']; $preHead = (string)$b['bucket_head'];
         $cRoot32 = hex2bin($b['creator_root_pub']);
         $batchAcc = []; $batchClaims = []; $pending = []; $conflict = null; $addedInodes = 0; $toWrite = [];
@@ -831,6 +884,9 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
             if (count($b['slots']) >= $maxBucketEntries) {
                 return ['code' => 507, 'body' => ['error' => 'bucket_entry_limit_reached']];
             }
+            if ($usedInodes + $addedInodes >= $cfg['max_inodes']) {
+                return ['code' => 507, 'body' => ['error' => 'Lock inode budget exhausted']];
+            }
             $toWrite[] = [$slotPath, $fileHex, $e['wire']];
             $b['slots'][$slotHex] = $fileHex;
             if ($matchedParentHashHex !== null) {
@@ -855,6 +911,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
         }
 
         $linkedPaths = [];
+        $createdBucketFile = false;
         try {
             lock_assert_within_deadline($lockAcquiredAt);
             if (!empty($toWrite)) {
@@ -867,10 +924,13 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
             lock_assert_within_deadline($lockAcquiredAt);
             if (!$bExisted) {
                 lock_write_new_bucket_json($bFile, $b);
+                $createdBucketFile = true;
+                lock_bucket_count_add($p, 1);
             } elseif ($addedInodes > 0) {
                 lock_write_json($bFile, $b);
             }
         } catch (\Throwable $t) {
+            if ($createdBucketFile) @unlink($bFile);
             foreach ($linkedPaths as $lp) @unlink($lp);
             if (!$bExisted && is_dir($slotDir)) @rmdir($slotDir);
             throw $t;
@@ -901,6 +961,8 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
 
 function lock_run_gc(string $dataDir, int $now): array {
     $p = lock_paths($dataDir); $purgedB = 0; $purgedInodes = 0;
+    // Seed used_buckets.txt before unlinking any expired buckets so cold upgrades don't undercount.
+    lock_bucket_count_get($p);
     foreach (glob($p['meta'] . '/buckets/*.json') ?: [] as $bf) {
         $b = lock_read_json($bf); if ($b === null) continue;
         $q = (int)($b['retain_until_quarter'] ?? 0); $thr = lock_purge_after_secs($q);
@@ -918,6 +980,7 @@ function lock_run_gc(string $dataDir, int $now): array {
         });
         @rmdir($p['locks'] . "/{$qStr}");
     }
+    if ($purgedB > 0) lock_bucket_count_add($p, -$purgedB);
     if ($purgedInodes > 0) lock_used_inodes_add($p, -$purgedInodes);
     return [$purgedB, $purgedInodes];
 }
@@ -1002,8 +1065,14 @@ function lock_maybe_handle_request(array $config, string $configFile, string $da
         $adminPub = (isset($config['admin_pubkey']) && is_string($config['admin_pubkey'])) ? strtolower(trim($config['admin_pubkey'])) : '';
         register_shutdown_function(static function () use ($dataDir): void {
             if (function_exists('fastcgi_finish_request')) @fastcgi_finish_request();
-            elseif (random_int(1, 100) !== 1) return;
-            try { lock_run_gc($dataDir, time()); } catch (\Throwable) {}
+            $p = lock_paths($dataDir);
+            $gcStamp = $p['meta'] . '/.gc_last';
+            clearstatcache(true, $gcStamp);
+            $last = @filemtime($gcStamp);
+            $nowGc = time();
+            if ($last !== false && ($nowGc - $last) < 300) return;
+            @touch($gcStamp, $nowGc);
+            try { lock_run_gc($dataDir, $nowGc); } catch (\Throwable) {}
         });
         if ($method === 'GET' && isset($_GET['lock_selftest']) && $qCount === 1) lock_ok(200, lock_read_json($p['meta'] . '/selftest.json') ?? lock_build_selftest($dataDir, $cfg, $keys, $now), true);
         if ($method === 'POST' && isset($_GET['lock_selftest']) && $qCount === 1) {
@@ -1031,6 +1100,9 @@ function lock_maybe_handle_request(array $config, string $configFile, string $da
             }
             if ($lp !== $keys['pkHex'] || !lock_is_valid_url($wu) || !lock_is_valid_url($ru) || $ia <= 0) {
                 lock_fail(400, 'Invalid lock delegation payload');
+            }
+            if ($ia > $now + 7200) {
+                lock_fail(400, 'Delegation issued_at is too far in the future');
             }
             if (!lock_verify_sig(hex2bin($adminPub), $sig, "HUMOCO-LOCK-DELEGATE-V1\n{$adminPub}\n{$keys['pkHex']}\n{$wu}\n{$ru}\n{$ia}")) lock_fail(401, 'Invalid lock delegation signature');
             $cleanDel = ['admin_pub' => $ap, 'lock_pub' => $lp, 'write_url' => $wu, 'read_url' => $ru, 'issued_at' => $ia, 'sig' => $del['sig']];

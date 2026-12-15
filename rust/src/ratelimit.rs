@@ -438,7 +438,7 @@ fn normalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-fn rate_limit_ip_key(ip: IpAddr) -> IpAddr {
+pub(crate) fn rate_limit_ip_key(ip: IpAddr) -> IpAddr {
     match normalize_ip(ip) {
         IpAddr::V6(v6) if !v6.is_loopback() => {
             let s = v6.segments();

@@ -18,7 +18,8 @@ pub const POST_INBOX_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 pub const POST_INBOX_MAX_ENTRY_BYTES: usize = 524_288;
 pub const POST_INBOX_PERSONAL_MAX_ENTRIES: usize = 4;
 pub const POST_INBOX_PERSONAL_MAX_BYTES: usize = 524_288;
-pub const POST_INBOX_OPEN_TOKEN_MAX_ENTRIES: usize = 8;
+pub const POST_INBOX_OPEN_TOKEN_MAX_ENTRIES: usize = 16;
+pub const POST_INBOX_OPEN_TOKEN_PER_IP_MAX_ENTRIES: usize = 3;
 pub const POST_INBOX_OPEN_TOKEN_MAX_BYTES: usize = 1_048_576;
 pub const POST_ACL_MAX_TICKET_HASHES: usize = 2_000;
 pub const POST_ACL_MAX_OPEN_TOKEN_HASHES: usize = 2;
@@ -412,6 +413,7 @@ impl SyncDb {
         cfg: &Config,
         slot_pubkey: &str,
         raw_ticket_hdr: Option<&str>,
+        client_ip: std::net::IpAddr,
         raw_entry: &[u8],
         now_secs: u64,
     ) -> Result<PostDepositOutcome, DbError> {
@@ -453,8 +455,17 @@ impl SyncDb {
             let raw_ticket = raw_ticket_hdr
                 .and_then(|h| decode_post_ticket_raw(h).ok())
                 .ok_or_else(|| DbError::http(403, "Forbidden"))?;
-            let (source_kind, source_hash16) = match_ticket_in_acl(&acl, &raw_ticket)
+            let (source_kind, mut source_hash16) = match_ticket_in_acl(&acl, &raw_ticket)
                 .ok_or_else(|| DbError::http(403, "Forbidden"))?;
+            if source_kind == POST_SOURCE_OPEN_TOKEN {
+                let norm_ip = crate::ratelimit::rate_limit_ip_key(client_ip).to_string();
+                let mut h = Sha256::new();
+                h.update(b"HUMOCO_OPEN_IP_V1\0");
+                h.update(acl.salt);
+                h.update(norm_ip.as_bytes());
+                let digest = h.finalize();
+                source_hash16.copy_from_slice(&digest[..16]);
+            }
 
             let tag16 = validate_post_entry_wire(raw_entry)?;
 
@@ -503,11 +514,18 @@ impl SyncDb {
                 } else {
                     let mut o_count = 0usize;
                     let mut o_bytes = 0usize;
+                    let mut o_ip_count = 0usize;
                     for e in &inbox.entries {
                         if e.source_kind == POST_SOURCE_OPEN_TOKEN {
                             o_count += 1;
                             o_bytes = o_bytes.saturating_add(e.raw_entry.len());
+                            if e.source_hash16 == source_hash16 {
+                                o_ip_count += 1;
+                            }
                         }
+                    }
+                    if o_ip_count >= POST_INBOX_OPEN_TOKEN_PER_IP_MAX_ENTRIES {
+                        return Err(DbError::http(429, "open_token_ip_quota_exceeded"));
                     }
                     if o_count >= POST_INBOX_OPEN_TOKEN_MAX_ENTRIES
                         || o_bytes.saturating_add(raw_entry.len()) > POST_INBOX_OPEN_TOKEN_MAX_BYTES

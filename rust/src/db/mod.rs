@@ -52,6 +52,8 @@ pub(crate) const LOCK_FILE_INDEX: TableDefinition<&str, &[u8]> =
     TableDefinition::new("lock_file_index");
 pub(crate) const LOCK_QUARTER_INDEX: TableDefinition<&str, &[u8]> =
     TableDefinition::new("lock_quarter_index");
+pub(crate) const LOCK_TICKET_QUOTA: TableDefinition<&str, (u64, u32)> =
+    TableDefinition::new("lock_ticket_quota");
 
 pub struct SyncDb {
     db: Database,
@@ -102,6 +104,7 @@ impl SyncDb {
             let _ = write_txn.open_table(LOCK_OUTPUT_CLAIMS)?;
             let _ = write_txn.open_table(LOCK_FILE_INDEX)?;
             let _ = write_txn.open_table(LOCK_QUARTER_INDEX)?;
+            let _ = write_txn.open_table(LOCK_TICKET_QUOTA)?;
 
             // Anti-Amnesia guard (SPEC Section 6.1): if lock buckets exist, the persistent
             // lock signing keypair MUST already exist inside redb.

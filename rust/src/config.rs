@@ -89,6 +89,8 @@ impl Default for Config {
 pub struct LockConfig {
     pub enabled: bool,
     pub max_retention_quarter: u16,
+    /// Relative retention cap in quarters ahead of the current UTC quarter (`0` = disabled).
+    pub max_retention_quarters_ahead: u16,
     pub pow_base_bits: u32,
     pub allow_pow_tickets: bool,
     pub ticket_pow_bits: u32,
@@ -96,13 +98,34 @@ pub struct LockConfig {
     pub max_buckets: u64,
     pub max_entries_per_bucket: u64,
     pub max_entries_per_bound_bucket: u64,
+    /// Daily new-bucket genesis-ticket quota for public free-pool accounts (`0` = unlimited).
+    pub free_tickets_per_day: u32,
+}
+
+impl LockConfig {
+    /// Returns the effective maximum retention quarter at `now_secs`, bounded by both
+    /// `max_retention_quarter` and `current_quarter + max_retention_quarters_ahead`.
+    pub fn effective_max_retention_quarter(&self, now_secs: u64) -> u16 {
+        if self.max_retention_quarters_ahead == 0 {
+            return self.max_retention_quarter;
+        }
+        let Some(now_ms) = now_secs.checked_mul(1_000) else {
+            return self.max_retention_quarter;
+        };
+        let Some(cur_q) = humoco_proto::quarter_of_timestamp_ms(now_ms) else {
+            return self.max_retention_quarter;
+        };
+        self.max_retention_quarter
+            .min(cur_q.saturating_add(self.max_retention_quarters_ahead))
+    }
 }
 
 impl Default for LockConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_retention_quarter: 8159, // 2039-Q4
+            max_retention_quarter: 8159,      // 2039-Q4
+            max_retention_quarters_ahead: 44, // 11 years
             pow_base_bits: humoco_proto::DEFAULT_LOCK_POW_BASE_BITS,
             allow_pow_tickets: false,
             ticket_pow_bits: 16,
@@ -110,6 +133,7 @@ impl Default for LockConfig {
             max_buckets: 50_000,
             max_entries_per_bucket: 1_024,
             max_entries_per_bound_bucket: 512,
+            free_tickets_per_day: 8,
         }
     }
 }
