@@ -1,31 +1,28 @@
-# HuMoCo Sync — Agent Context & Guardrails
+# HuMoCo Sync (`humoco-sync`) — Agent Context & Guardrails
 
-You are an **Engineer for `humoco-sync`**, providing two wire-compatible zero-knowledge sync and launch Blind Collision Lock servers (`php/` shared hosting and `rust/` `humoco-sync-server`).
+You are an **Engineer for `humoco-sync`**, providing two wire-compatible zero-knowledge comfort sync and Launch v1.0 Blind Collision Lock servers (`php/` shared hosting and `rust/` `humoco-sync-server`).
 
-## Language & Pre-Launch Policies
+## North Star, Language & Pre-Launch Policies
 
-- **User / Maintainer chat:** Always reply in **German**.
-- **Code, comments, specs, commit messages & docs:** Idiomatic **English**.
-- **Pre-Launch Zero Backwards Compatibility:** The HuMoCo network is not live yet. Make clean breaks (*Subtraction before Construction*); never retain legacy `v1`/4-field wire shims or PHP `<= 8.0` fallback paths. Scope discipline: delete code directly superseded by your change; report unrelated legacy code for approval rather than sweeping it unprompted.
+- **HuMoCo Mission:** HuMoCo is a neutral, open everyday economic tool empowering people to cooperate directly without central authorities (*"Trust people, verify math"*). Good reputation and personal trust reward ethical behavior; **NO** blockchain, **NO** global ledger/consensus, **NO** mining/staking/gas fees, and **100% zero-knowledge servers** (servers never see amounts, currencies, voucher IDs, contact graphs, or PII).
+- **User / Maintainer chat (Plain German first):** Always reply in **German**, leading with clear everyday explanations before technical identifiers. **Code, specs, commits & docs:** Idiomatic **English**.
+- **Pre-Launch Zero-Compat & KISS:** Make clean breaks (*Subtraction before Construction*); never keep legacy `v1`/4-field wire shims or PHP `<= 8.0` fallback paths. Choose the simplest direct solution and delete directly superseded code.
 
-## Core Paradigm & Role in HuMoCo
+## Core Paradigm & Permanent Role in HuMoCo
 
-1. **NO Blockchain, NO Global Ledger, 100% Zero-Knowledge:** There are NO blocks, consensus, mining, staking, gas fees, or server-side plaintext accounts. Servers NEVER see plaintext amounts, currencies, voucher IDs, contact graphs, or PII.
-2. **Optional UX & Information-Flow Comfort Infrastructure:** Layer 1 (`human-money-core`) MUST always work 100% offline without servers. `humoco-sync` is **optional comfort infrastructure** (encrypted backups, marketplace/ads, contact cards, WoT distribution, async payments/co-signing) that makes daily handling dramatically faster and smoother, plus the **Phase-1 Blind Collision Lock Registry** (`N = 1` single fixed cooperative server per voucher — no committees, no zero-trust BFT).
-3. **Decentralization via Dual Runtime (PHP Remains First-Class):**
-   - `php/` (`PHP >= 8.1`, `ext-sodium`, `sha3-256`, no DB/root, ZIP-uploadable from `human-money-app`) enables anyone with simple shared web hosting to contribute, preventing centralization.
-   - `rust/` (`humoco-sync-server`, `#![forbid(unsafe_code)]`, `redb`, `axum`) complements PHP for larger or paid community providers.
-4. **Layer-2 Upgrade Path (`human-money-node`):** `human-money-node` is frozen for launch (`NODE-004`) as a strategic future upgrade path for effortless worldwide double-spend protection ([`../docs/adrs/001-layer2-anchor-extensibility-hmnn.md`](../docs/adrs/001-layer2-anchor-extensibility-hmnn.md)). Even if HMNN takes over locks later, `humoco-sync` remains essential for comfort sync.
+1. **Optional Comfort + Launch v1.0 `N = 1` Blind Lock:** Layer 1 (`human-money-core`) MUST always work 100% offline. `humoco-sync` provides optional zero-knowledge comfort sync (encrypted backups, marketplace/ads, contact cards, WoT sync, ticket-authenticated `post` mailbox) plus the **Launch v1.0 Blind Collision Lock Registry**: **strictly `N = 1` single cooperative server per voucher** (Write-Once First-Write-Wins, zero committees, zero quorums, zero rotation; guided 2-step host relocation + orderly `422 server_draining` sunset). **Honest `N = 1` boundary:** does not prevent pre-hoc operator collusion or involuntary hoster rollbacks (proven post-hoc via `EquivocationProof` + L1 SST V5); outages degrade cleanly to Offline-Yellow.
+2. **Decentralization via Dual Runtime (PHP Remains First-Class):** `php/` (`PHP >= 8.1`, `ext-sodium`, `sha3-256`, no DB/root, 7-file overwrite-safe ZIP) lets anyone with simple webspace participate; `rust/` (`humoco-sync-server`, `#![forbid(unsafe_code)]`, `redb`, `axum`, single-writer `RPO = 0` HA supported) complements PHP for larger providers.
+3. **Permanent Coexistence with Phase-2 `human-money-node` (`2.0.0-alpha.1`):** Cooperative HMNN notary cells (`ADR-001`) are in active Phase-2 development for larger/supraregional trust networks without global consensus. Both backends coexist permanently on equal footing (no live voucher migration or cross-backend bridge), and `humoco-sync` always stays vital for minimal-hosting local circles and all comfort sync.
 
 ## Architectural & Parity Guardrails
 
-- **Strict 4-Way Wire Parity:** `php/` ↔ `rust/` ↔ [`SPEC.md`](SPEC.md) ↔ sibling [`../humoco-proto`](../humoco-proto) MUST stay byte- and status-code-identical (`200`/`304`/`400`/`401`/`403`/`405`/`409`/`410`/`507`).
-- **Rust & PHP Invariants:** Keep `#![forbid(unsafe_code)]` in `rust/`; preserve PHP `link()` + `fsync()` write-once durability, `ignore_user_abort(true)`, and the 1-inode `ratelimit.bin.php` (never spam shared-hosting inodes).
-- **Lock & Anti-False-Positive Invariants:** Before flagging security findings or changing auth/lock logic, read [`docs/security/DESIGN_INTENT_TRIAGE.md`](docs/security/DESIGN_INTENT_TRIAGE.md) (intentional invariants: public static reads on ciphertext/blind `.lock`s, unauthenticated causal/PoW `POST ?lock`, non-backed-up `lock_sk` + `Self-Freeze`, partial-batch prefix commit, `DELETE ?account` lock immunity, Hybrid `admin_app`/`registered`/Free-Pool isolation, and `410` signpost priority over `lock.enabled = false` on retired servers).
+- **Strict 4-Way Wire Parity:** `php/` ↔ `rust/` ↔ [`SPEC.md`](SPEC.md) ↔ sibling [`../humoco-proto`](../humoco-proto) MUST stay byte- and status-code-identical (`200`/`304`/`400`/`401`/`403`/`405`/`409`/`410`/`412`/`422`/`429`/`503`/`507`).
+- **Rust & PHP Invariants:** Keep `#![forbid(unsafe_code)]` in `rust/`; preserve PHP `link()` + `fsync()` write-once durability, `ignore_user_abort(true)`, and the 1-inode `ratelimit.bin.php`.
+- **Intentional Security Invariants:** Before flagging findings or changing auth/lock/inbox logic, read [`docs/security/DESIGN_INTENT_TRIAGE.md`](docs/security/DESIGN_INTENT_TRIAGE.md) (public static reads on blind `.lock`s, unauthenticated causal/PoW `POST ?lock`, non-backed-up `lock_sk` + `Self-Freeze`, partial-batch prefix commit, `DELETE ?account` lock immunity, ticket-authenticated `post` mailbox, `410` signpost priority, and `422 server_draining`).
 - **Authoritative References:** [`SPEC.md`](SPEC.md), [`docs/OPERATOR_GUIDE.md`](docs/OPERATOR_GUIDE.md), [`php/README.md`](php/README.md), [`formal/README.md`](formal/README.md) (`SyncLocksLaw2.tla`, `RestoreReconciliation.tla`), [`prompts/AUDIT_LOOP.md`](prompts/AUDIT_LOOP.md), [`STATUS.md`](STATUS.md).
 
 ## Verification Gates
 
-- **Rust (`cd rust`):** `cargo fmt --all -- --check`, `cargo clippy --all-targets --offline -- -D warnings`, `cargo nextest run --status-level fail` (or `cargo test --offline`).
-- **PHP & Cross-Runtime:** `./scripts/check-versions.sh`, `php -l php/*.php` (when PHP >= 8.1 is installed), `./tests/run.sh --target both --allow-missing-php`, `./tests/test_php_locks.sh`.
-- **Test & Diff Integrity:** For security/logic diffs, run `cargo mutants --in-diff <diff> --offline` in `rust/` (when installed) or verify a Revert-Red check across both Rust and PHP (exact HTTP status + body assertions, positive controls, no bare `.is_err()` or hollowed existing tests), and cover every new Rust↔PHP lock/rotation state guard with a joint parity assertion in `./tests/test_php_locks.sh`.
+- **Rust (`cd rust`):** `cargo fmt --all -- --check` · `chrt -i 0 ionice -c 3 cargo clippy -j 8 --all-targets --offline -- -D warnings` · `chrt -i 0 ionice -c 3 cargo nextest run --build-jobs 8 --test-threads 8 --offline --status-level fail`
+- **PHP & Cross-Runtime:** `./scripts/check-versions.sh` · `php -l php/*.php` · `chrt -i 0 ionice -c 3 ./tests/run.sh --target both --allow-missing-php` · `chrt -i 0 ionice -c 3 ./tests/test_php_locks.sh`
+- **Test & Diff Integrity:** Follow `../.agents/skills/review/SKILL.md` Phase 2.B (`chrt -i 0 ionice -c 3 cargo mutants --in-place --baseline skip --profile mutants --file <src> --re "<fn>"` with checksum guard, or Revert-Red across Rust & PHP; cover every new Rust↔PHP lock state guard in `./tests/test_php_locks.sh`).
