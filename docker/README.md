@@ -10,7 +10,7 @@ Choose **Option A (Docker + Caddy)** for a self-contained container stack with a
 2. In `Caddyfile`, replace `sync.example.org` with your real domain (DNS A/AAAA pointing to this server).
 3. In `config.toml`, set `public_base_url = "https://your-domain"` and configure `security.admin_token_hash`:
    ```bash
-   docker run --rm ghcr.io/minutogit/humoco-sync:latest hash-token
+   docker run --rm ghcr.io/human-money-project/humoco-sync:latest hash-token
    ```
 4. Start the stack:
    ```bash
@@ -19,7 +19,7 @@ Choose **Option A (Docker + Caddy)** for a self-contained container stack with a
 
 **Local source build (optional, without GHCR pull):**
 ```bash
-docker buildx build --build-context humoco-proto=../humoco-proto -t ghcr.io/minutogit/humoco-sync:latest .
+docker buildx build --build-context humoco-proto=../humoco-proto -t ghcr.io/human-money-project/humoco-sync:latest .
 ```
 
 **Update:**

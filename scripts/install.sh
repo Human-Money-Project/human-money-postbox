@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="minutogit/humoco-sync"
+REPO="Human-Money-Project/humoco-sync"
 VERSION="latest"
 LOCAL_BINARY=""
 LOCAL_SHA256=""
@@ -16,7 +16,7 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [OPTIONS]
   --version <vX.Y.Z>    Release tag to download (default: latest)
-  --repo <owner/repo>   GitHub repository (default: minutogit/humoco-sync)
+  --repo <owner/repo>   GitHub repository (default: Human-Money-Project/humoco-sync)
   --binary <path>       Install from local humoco-sync-server binary
   --sha256 <path>       Optional SHA256SUMS file for --binary verification
   --service-file <path> Optional path to humoco-sync.service

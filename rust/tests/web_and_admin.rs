@@ -883,7 +883,7 @@ fn test_s08_deployment_hardening_invariants() {
     );
 
     let compose = include_str!("../../docker/docker-compose.yml");
-    assert!(compose.contains("ghcr.io/minutogit/humoco-sync:latest"));
+    assert!(compose.contains("ghcr.io/human-money-project/humoco-sync:latest"));
     assert!(compose.contains("./config.toml:/etc/humoco-sync/config.toml:ro"));
     assert!(compose.contains("./Caddyfile:/etc/caddy/Caddyfile:ro"));
     assert!(compose.contains("caddy:2-alpine"));

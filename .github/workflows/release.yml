@@ -40,9 +40,9 @@ jobs:
       - name: Checkout sibling humoco-proto
         uses: actions/checkout@v4
         with:
-          repository: minutogit/humoco-proto
+          repository: Human-Money-Project/humoco-proto
           path: humoco-proto
-          # Set HUMOCO_PROTO_TOKEN secret (read-only PAT) if minutogit/humoco-proto is private
+          # Set HUMOCO_PROTO_TOKEN secret (read-only PAT) if Human-Money-Project/humoco-proto is private
           token: ${{ secrets.HUMOCO_PROTO_TOKEN || github.token }}
 
       - name: Install musl cross-compiler
@@ -132,7 +132,7 @@ jobs:
       - name: Checkout sibling humoco-proto
         uses: actions/checkout@v4
         with:
-          repository: minutogit/humoco-proto
+          repository: Human-Money-Project/humoco-proto
           path: humoco-proto
           token: ${{ secrets.HUMOCO_PROTO_TOKEN || github.token }}
 
@@ -155,11 +155,11 @@ jobs:
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
-            echo "tags=ghcr.io/minutogit/humoco-sync:latest,ghcr.io/minutogit/humoco-sync:${TAG}" >> "$GITHUB_OUTPUT"
+            echo "tags=ghcr.io/human-money-project/humoco-sync:latest,ghcr.io/human-money-project/humoco-sync:${TAG}" >> "$GITHUB_OUTPUT"
           elif [[ -n "${{ github.event.inputs.tag }}" ]]; then
-            echo "tags=ghcr.io/minutogit/humoco-sync:${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+            echo "tags=ghcr.io/human-money-project/humoco-sync:${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
           else
-            echo "tags=ghcr.io/minutogit/humoco-sync:edge" >> "$GITHUB_OUTPUT"
+            echo "tags=ghcr.io/human-money-project/humoco-sync:edge" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build and push multi-arch image

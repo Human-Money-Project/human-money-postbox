@@ -1,6 +1,6 @@
 services:
   humoco-sync:
-    image: ghcr.io/minutogit/humoco-sync:latest
+    image: ghcr.io/human-money-project/humoco-sync:latest
     container_name: humoco-sync-server
     restart: unless-stopped
     cap_drop:
