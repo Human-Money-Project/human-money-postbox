@@ -40,6 +40,8 @@ return [
         'max_entries_per_bucket'       => 1024,  // max slots per unbound series bucket
         'max_entries_per_bound_bucket' => 512,   // max slots per single-voucher bound bucket
         'pow_base_bits'                => 0,
+        // Keep false by default for stronger spam protection (requires a verified/registered account;
+        // operator can see which account requested a new bucket ticket, amounts/balances stay blind).
         'allow_pow_tickets'            => false,
         'ticket_pow_bits'              => 16,
     ],

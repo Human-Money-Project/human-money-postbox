@@ -205,7 +205,10 @@ max_retention_quarter = 8159
 max_retention_quarters_ahead = 44
 # Base leading-zero-bits PoW difficulty on POST ?lock (0 = off, flat up to 16 bits)
 pow_base_bits = 0
-# Optional unauthenticated PoW admission for POST ?lock_ticket (in addition to member/registered/admin auth)
+# Keep false by default for stronger spam protection (requires a verified/registered member account
+# or email registration instead of anonymous PoW). Tradeoff: the server operator can correlate which
+# registered account requested a new lock bucket ticket, while voucher amounts, balances, and
+# counterparties remain 100% blind. Set true only on open public servers accepting 16-bit PoW tickets.
 allow_pow_tickets = false
 ticket_pow_bits = 16
 # Maximum lock slot inodes before rejecting new genesis tickets (active buckets continue)

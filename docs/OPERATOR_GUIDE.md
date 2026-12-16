@@ -76,3 +76,11 @@ Because `AnchorManifest` pins only your cryptographic keys (`admin_pub`, `lock_p
     - **During draining (`now < effective_at`):** New registrations (`POST /register`), new `GenesisTicket`s (`POST ?lock_ticket`), new lock buckets, and new `depth == 0` vouchers return HTTP `422 server_draining` (`410` for `/register`), while existing vouchers (`depth >= 1`) and regular sync/backups keep running smoothly so connected apps automatically migrate backups and sync away to other healthy services.
     - **Abort before shutdown:** As long as `now < effective_at`, you can cancel the scheduled shutdown with 1 click (`PUT ?revoke` with `clear: true`).
   - Alternatively, **hand over / migrate** the server (Section 3) to another trusted community host, or let voucher creators voluntarily exchange live vouchers **1:1** onto a new server. Existing vouchers remain safely spendable offline in the meantime.
+
+---
+
+## 6. Lock Ticket Spam Protection vs. Metadata Privacy (`allow_pow_tickets`)
+
+- **Default (`allow_pow_tickets = false`, recommended for member/email-confirmed circles):** Creating a new lock bucket (`POST ?lock_ticket`) requires an authenticated member/registered account (`X-Drop-Pubkey`), giving stronger spam and storage protection than unauthenticated Proof-of-Work.
+- **Transparent Privacy Boundary:** Because `?lock_ticket` carries the signed member pubkey, the server operator can correlate **which registered account** requested a new lock bucket ticket. Voucher amounts, balances, counterparties, and everyday `POST ?lock` spends remain completely blind (`SPEC.md` §6).
+- **Public Open Mode (`allow_pow_tickets = true`):** Only enable this if your community accepts anonymous `ticket_pow_bits` (`<= 16`) requests instead of member/email admission and wants to avoid linking `?lock_ticket` to member accounts.
