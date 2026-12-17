@@ -1,22 +1,28 @@
 # `humoco-sync` — HuMoCo Sync & Lock Server (Rust & PHP)
 
-**`humoco-sync`** provides two wire-compatible server implementations for zero-knowledge comfort synchronization (encrypted backups, marketplace/media, contact cards, WoT distribution, async payments) and the **Phase-1 Blind Collision Lock Registry** (`N = 1` fixed server per voucher) in the **Human Money (HuMoCo)** ecosystem:
+**Version:** `0.4.1` · **Protocol:** `protocol_version = 1` · **License:** MIT
 
-1. **`php/` (`sync.php`)** — Zero-dependency PHP ($\ge 8.1$ + `ext-sodium`, `hash('sha3-256')`) drop-in (`sync.php`, `lock_handler.php`) for shared web hosting and small friend circles, keeping infrastructure decentralized without server admin overhead.
+Run a zero-knowledge community mailbox, encrypted backup store, and preventive double-spend lock in **5 minutes** on ordinary PHP shared web hosting or a small Linux VPS — keeping community infrastructure decentralized without giving servers access to plaintext vouchers, contacts, or balances.
+
+**`humoco-sync`** provides two wire-compatible implementations for **Human Money (HuMoCo)** Launch v1.0:
+
+1. **`php/` (`sync.php`)** — Zero-dependency PHP ($\ge 8.1$ + `ext-sodium`, `hash('sha3-256')`) drop-in (`sync.php`, `lock_handler.php`) built for shared hosting and friend circles without server admin overhead. Also distributed as an overwrite-safe 7-file update ZIP (`./scripts/build-php-release.sh`) or exported directly from **Settings → Own Sync Service** in `human-money-app`.
 2. **`rust/` (`humoco-sync-server`)** — High-performance, `#![forbid(unsafe_code)]`, async Rust daemon (`axum` + `tokio` + `redb`) built for public community hosting, VPS deployments, hybrid friend+public operation, storage pool isolation, quota profiles, and web/API self-service.
 
-Both servers implement the exact protocol defined in [`SPEC.md`](SPEC.md), so **Human Money App** treats them identically. Note that the Rust daemon links sibling [`../humoco-proto`](../humoco-proto) via relative path (`../../humoco-proto` in `rust/Cargo.toml`).
+Both runtimes implement [`SPEC.md`](SPEC.md) identically across comfort channels (`card`, `card_delta`, `wot`, `backup`, `backup_delta`, ticket-authenticated `HMPOST02` `post` mailbox, `media`), orderly server sunset (`422 server_draining` + `max_active_lock_quarter`), and account-bound lock tickets (`allow_pow_tickets = false` by default). The Rust daemon links sibling [`humoco-proto`](https://github.com/Human-Money-Project/humoco-proto) via relative path (`../../humoco-proto` in `rust/Cargo.toml`).
 
-> **Cooperative `N = 1` Model & High Availability (`SPEC.md` §7.2, [`docs/OPERATOR_GUIDE.md`](docs/OPERATOR_GUIDE.md)):** Phase 1 intentionally uses **strictly one fixed cooperative server per voucher (`N = 1`)** for groups and regions — short outages fall back cleanly to Offline-Yellow, and server dishonesty is exposed via `EquivocationProof` (+ Layer-1 SST V5). Running an HA cluster behind one `lock_pub` requires **strictly one active writer + synchronous replication (`RPO = 0`, fencing/STONITH before returning HTTP `200`)** — never Active-Active or async failover. Read-only replicas or CDNs for immutable static `.lock` files are safe. Multi-operator fault-tolerant cells belong strictly in Phase 2 (`human-money-node` / HMNN v2, `ADR-001`).
+> **Cooperative `N = 1` Model, Coexistence & High Availability (`SPEC.md` §7.2, [`docs/OPERATOR_GUIDE.md`](docs/OPERATOR_GUIDE.md)):** Launch v1.0 intentionally uses **strictly one fixed cooperative server per voucher (`N = 1`)** — short outages degrade cleanly to Offline-Yellow, guided 2-step relocation preserves continuity, and server dishonesty self-exposes via `EquivocationProof` (+ Layer-1 SST V5). Running an HA cluster behind one `lock_pub` requires **strictly one active writer + synchronous replication (`RPO = 0`, fencing/STONITH before HTTP `200`)** — never Active-Active or async failover. Read-only replicas or CDNs for immutable static `.lock` files are safe. `humoco-sync` coexists permanently on equal footing with Phase-2 cooperative notary cells in [`human-money-node`](https://github.com/Human-Money-Project/human-money-node) (`v2.0.0-alpha.1`).
 
-See also [`docs/OPERATOR_GUIDE.md`](docs/OPERATOR_GUIDE.md), [`AGENTS.md`](AGENTS.md), [`formal/README.md`](formal/README.md) (TLA+ proofs), [`docs/security/DESIGN_INTENT_TRIAGE.md`](docs/security/DESIGN_INTENT_TRIAGE.md), and [`prompts/AUDIT_LOOP.md`](prompts/AUDIT_LOOP.md).
+See also [`docs/OPERATOR_GUIDE.md`](docs/OPERATOR_GUIDE.md), [`php/README.md`](php/README.md), [`formal/README.md`](formal/README.md) (TLA+ proofs), [`AGENTS.md`](AGENTS.md), and [`STATUS.md`](STATUS.md).
 
 ---
 
 ## Quick Start: Rust Daemon
 
 ```bash
-cd rust
+git clone https://github.com/Human-Money-Project/humoco-proto.git
+git clone https://github.com/Human-Money-Project/humoco-sync.git
+cd humoco-sync/rust
 cargo build --release
 ./target/release/humoco-sync-server generate-config --admin-pubkey <64-hex-pubkey> --data-dir d-0000000000000000 > ../config.toml
 ./target/release/humoco-sync-server serve --config ../config.toml
@@ -28,10 +34,11 @@ See [`config.example.toml`](config.example.toml) and [`docker/`](docker/) for pr
 
 ## Quick Start: PHP (Shared Hosting)
 
-Upload the contents of `php/` (or export the pre-configured ZIP directly from **Settings → Own Sync Service** in `human-money-app`) to any PHP $\ge 8.1$ webspace with `ext-sodium`. For local development:
+Upload the contents of `php/` (or export a pre-configured ZIP directly from **Settings → Own Sync Service** in [`human-money-app`](https://github.com/Human-Money-Project/human-money-app)) to any PHP $\ge 8.1$ webspace with `ext-sodium` (`config.example.php` fails closed with HTTP `503` until `config.php` is configured). For local development or building the 7-file update archive:
 
 ```bash
 ./php/start-sync-server.sh
+./scripts/build-php-release.sh
 ```
 
 ---
@@ -47,8 +54,14 @@ Run the blackbox `curl` protocol suite against the Rust daemon, PHP, or both, pl
 ./tests/measure_hoster.sh --url https://hoster.example/sync.php --admin-sk <64-hex-sk> --out report.md
 ```
 
-Run Rust unit and integration tests (including hybrid mode, pool isolation, priority media eviction, Zero-PII email opt-in, redeem codes, and graceful downgrade):
+Run Rust unit and integration tests:
 
 ```bash
 cd rust && cargo test
 ```
+
+## Ecosystem & License
+
+Part of the [Human Money (HuMoCo)](https://github.com/Human-Money-Project) ecosystem alongside [`human-money-core`](https://github.com/Human-Money-Project/human-money-core), [`humoco-proto`](https://github.com/Human-Money-Project/humoco-proto), [`humoco-web-of-trust`](https://github.com/Human-Money-Project/humoco-web-of-trust), [`human-money-app`](https://github.com/Human-Money-Project/human-money-app), and [`human-money-node`](https://github.com/Human-Money-Project/human-money-node).
+
+Licensed under the **MIT License** — see [`LICENSE`](LICENSE) for details.
