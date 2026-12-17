@@ -2,7 +2,7 @@
 name = "humoco-sync-server"
 version = "0.4.1"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 description = "High-performance Hybrid Rust Drop Server for HuMoCo (wire-compatible with humoco-sync PHP)"
 
 [dependencies]
