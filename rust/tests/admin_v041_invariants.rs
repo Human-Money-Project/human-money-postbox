@@ -6,10 +6,10 @@ use axum::http::{header, Request, StatusCode};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ed25519_dalek::Signer as _;
-use humoco_sync_server::crypto::{
+use human_money_postbox::crypto::{
     format_delete_account_message, hash_admin_token, random_hex, unix_now,
 };
-use humoco_sync_server::db::{AccountStatus, DbError, ExpiryUpdate, LabelUpdate};
+use human_money_postbox::db::{AccountStatus, DbError, ExpiryUpdate, LabelUpdate};
 use tower::ServiceExt;
 
 async fn admin_ui_login(srv: &TestServer, secret: &str) -> (String, String) {
@@ -644,8 +644,8 @@ async fn enable_admin_ui_decoupled_from_enable_builtin_ui() {
     proxy_cfg.security.admin_token_hash = hash_admin_token("proxy-secret").unwrap();
     let dir = tempfile::TempDir::new().unwrap();
     proxy_cfg.server.db_path = dir.path().join("proxy.redb");
-    let state = humoco_sync_server::state::AppState::from_config(proxy_cfg).unwrap();
-    let app = humoco_sync_server::build_router(state.clone());
+    let state = human_money_postbox::state::AppState::from_config(proxy_cfg).unwrap();
+    let app = human_money_postbox::build_router(state.clone());
     let resp = app
         .oneshot(
             Request::builder()

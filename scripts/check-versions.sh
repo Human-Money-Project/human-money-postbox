@@ -17,8 +17,8 @@ if [[ -z "${PHP_VERSION}" ]]; then
   exit 1
 fi
 if [[ "${RUST_VERSION}" != "${PHP_VERSION}" ]]; then
-  echo "ERROR: humoco-sync version mismatch: rust/Cargo.toml=${RUST_VERSION} != php/sync.php=${PHP_VERSION}" >&2
+  echo "ERROR: human-money-postbox version mismatch: rust/Cargo.toml=${RUST_VERSION} != php/sync.php=${PHP_VERSION}" >&2
   exit 1
 fi
 
-echo "OK: humoco-sync versions synchronized (${RUST_VERSION})"
+echo "OK: human-money-postbox versions synchronized (${RUST_VERSION})"

@@ -1,4 +1,4 @@
-// Phase 1 (`humoco-sync`) intentionally uses strictly `N = 1` (one fixed, pubkey-pinned
+// Phase 1 (`human-money-postbox`) intentionally uses strictly `N = 1` (one fixed, pubkey-pinned
 // cooperative server per voucher for groups/regions — no custody, no zero-trust blockchain BFT).
 // Outages degrade cleanly to Offline-Yellow; server dishonesty is cryptographically exposed via
 // `EquivocationProof` (and double-spenders via Layer-1 SST V5). Multi-operator fault-tolerant /

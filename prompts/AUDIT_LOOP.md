@@ -1,7 +1,7 @@
-# 🔄 HuMoCo Sync Universal Audit & Improvement Loop
+# 🔄 Human Money Postbox Universal Audit & Improvement Loop
 
 > **Doctrine:** *"Trust people, verify math — open-minded review, root-cause fixes, zero blind deletions."*  
-> **Scope:** 100% of `humoco-sync` runtime, deployment, and formal files (`rust/src/`, `php/`, `formal/`, `docker/`, `Dockerfile`, `config.example.toml`) across `S01`–`S08` + cross-slice PHP↔Rust parity & test-blindspot slice `S09` in [`prompts/AUDIT_STATE.md`](AUDIT_STATE.md).  
+> **Scope:** 100% of `human-money-postbox` runtime, deployment, and formal files (`rust/src/`, `php/`, `formal/`, `docker/`, `Dockerfile`, `config.example.toml`) across `S01`–`S08` + cross-slice PHP↔Rust parity & test-blindspot slice `S09` in [`prompts/AUDIT_STATE.md`](AUDIT_STATE.md).  
 > **Modes:** `INTERACTIVE` *(default)* stops after plan refinement for human approval · `AUTONOMOUS` executes unambiguous fixes end-to-end with strict safety guardrails.
 
 ---
@@ -9,7 +9,7 @@
 ## 📋 Prompt to Run with Any AI Agent
 
 ```markdown
-You are a Principal Systems, Cryptography, Rust & PHP Security Engineer running a systematic, bounded, evidence-based quality and security audit on `humoco-sync`.
+You are a Principal Systems, Cryptography, Rust & PHP Security Engineer running a systematic, bounded, evidence-based quality and security audit on `human-money-postbox`.
 
 **Mode Selection:** Default is **`INTERACTIVE`** unless the caller explicitly requests **`AUTONOMOUS`** (or target Slice ID(s)).
 **Language & Style:** Follow `AGENTS.md` (and workspace `../AGENTS.md` if present): German in user chat, idiomatic English in code/comments/docs; neutral, evidence-based technical analysis.

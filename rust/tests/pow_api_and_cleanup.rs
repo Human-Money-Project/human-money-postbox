@@ -2,11 +2,11 @@ mod common;
 use common::*;
 
 use ed25519_dalek::{Signer, SigningKey};
-use humoco_sync_server::config::Config;
-use humoco_sync_server::crypto::{
+use human_money_postbox::config::Config;
+use human_money_postbox::crypto::{
     create_pow_challenge, format_pow_registration_message, leading_zero_bits, sha256_hex, unix_now,
 };
-use humoco_sync_server::db::{AccountStatus, ConditionalPrecondition};
+use human_money_postbox::db::{AccountStatus, ConditionalPrecondition};
 use sha2::{Digest, Sha256};
 
 fn solve_pow_nonce(challenge: &str, difficulty_bits: u8) -> String {
@@ -819,7 +819,7 @@ async fn browser_landing_page_serves_html_only_for_explicit_text_html_accept() {
 #[test]
 fn default_storage_config_uses_90_day_inactive_free_account_retention() {
     assert_eq!(
-        humoco_sync_server::config::StorageConfig::default().inactive_free_account_days,
+        human_money_postbox::config::StorageConfig::default().inactive_free_account_days,
         90
     );
 }
@@ -1049,7 +1049,7 @@ async fn maintenance_90_day_cleanup_frees_free_pool_cap_and_preserves_locks() {
     assert!(
         matches!(
             cap_err,
-            humoco_sync_server::db::DbError::Http { status: 503, .. }
+            human_money_postbox::db::DbError::Http { status: 503, .. }
         ),
         "expected HTTP 503 pool cap error, got {:?}",
         cap_err
@@ -1073,7 +1073,7 @@ async fn maintenance_90_day_cleanup_frees_free_pool_cap_and_preserves_locks() {
     let q_str = humoco_proto::format_quarter(quarter).unwrap();
     let file_s = hex::encode(humoco_proto::derive_slot_file_id(&e0.slot, &lock_pub));
     let lock_url = format!(
-        "{}/humoco_sync_data/locks/{}/{}/{}.lock",
+        "{}/postbox_data/locks/{}/{}/{}.lock",
         srv.base_url,
         q_str,
         hex::encode(bucket),

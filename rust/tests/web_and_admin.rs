@@ -2,19 +2,19 @@ mod common;
 use common::*;
 
 use ed25519_dalek::SigningKey;
-use humoco_sync_server::crypto::{
+use human_money_postbox::crypto::{
     create_pow_challenge, hash_admin_token, hmac_email, leading_zero_bits, random_hex, sha256_hex,
     sign_stateless_token, unix_now, SignedActionToken,
 };
-use humoco_sync_server::db::{AccountStatus, AdminUserSummary};
+use human_money_postbox::db::{AccountStatus, AdminUserSummary};
 
 #[tokio::test]
 async fn test_s05_registration_prechecks_pow_replay_and_delete_binding() {
-    use humoco_sync_server::crypto::{
+    use human_money_postbox::crypto::{
         create_pow_challenge, hmac_email, leading_zero_bits, sign_stateless_token,
         SignedActionToken,
     };
-    use humoco_sync_server::db::AccountStatus;
+    use human_money_postbox::db::AccountStatus;
     use sha2::{Digest, Sha256};
 
     let (_, admin_pk) = gen_keypair();
@@ -353,7 +353,7 @@ async fn test_s05_registration_prechecks_pow_replay_and_delete_binding() {
 
 #[tokio::test]
 async fn test_s05_admin_ui_duration_validation_cookie_and_panic_safety() {
-    use humoco_sync_server::crypto::hash_admin_token;
+    use human_money_postbox::crypto::hash_admin_token;
 
     let (_, admin_pk) = gen_keypair();
     let (_, target_pk) = gen_keypair();
@@ -511,7 +511,7 @@ async fn test_s05_admin_ui_duration_validation_cookie_and_panic_safety() {
 
 #[tokio::test]
 async fn test_s05_admin_api_rate_limit_preauth_and_cache_control() {
-    use humoco_sync_server::crypto::hash_admin_token;
+    use human_money_postbox::crypto::hash_admin_token;
 
     let (_, admin_pk) = gen_keypair();
     let (_, target_pk) = gen_keypair();
@@ -605,7 +605,7 @@ async fn test_s05_admin_api_rate_limit_preauth_and_cache_control() {
 
 #[tokio::test]
 async fn test_s05_recheck_admin_api_bounds_and_ui_session_hardening() {
-    use humoco_sync_server::crypto::hash_admin_token;
+    use human_money_postbox::crypto::hash_admin_token;
 
     let (_, admin_pk) = gen_keypair();
     let (_, target_pk) = gen_keypair();
@@ -842,16 +842,18 @@ fn test_s08_deployment_hardening_invariants() {
     let dockerfile = include_str!("../../Dockerfile");
     assert!(dockerfile.contains("USER humoco"));
     assert!(
-        dockerfile.contains("/var/lib/humoco-sync/data"),
-        "Dockerfile must pre-create /var/lib/humoco-sync/data for non-root Docker volume ownership"
+        dockerfile.contains("/var/lib/human-money-postbox/data"),
+        "Dockerfile must pre-create /var/lib/human-money-postbox/data for non-root Docker volume ownership"
     );
     assert!(
-        dockerfile.contains("chmod 0700 /var/lib/humoco-sync/data"),
-        "Dockerfile must restrict /var/lib/humoco-sync/data permissions to 0700"
+        dockerfile.contains("chmod 0700 /var/lib/human-money-postbox/data"),
+        "Dockerfile must restrict /var/lib/human-money-postbox/data permissions to 0700"
     );
     assert!(
-        !dockerfile.contains("chown -R humoco:humoco /var/lib/humoco-sync /etc/humoco-sync"),
-        "Dockerfile must not grant humoco user write ownership over /etc/humoco-sync"
+        !dockerfile.contains(
+            "chown -R humoco:humoco /var/lib/human-money-postbox /etc/human-money-postbox"
+        ),
+        "Dockerfile must not grant humoco user write ownership over /etc/human-money-postbox"
     );
     assert!(
         dockerfile.contains("humoco-proto"),
@@ -883,18 +885,18 @@ fn test_s08_deployment_hardening_invariants() {
     );
 
     let compose = include_str!("../../docker/docker-compose.yml");
-    assert!(compose.contains("ghcr.io/human-money-project/humoco-sync:latest"));
-    assert!(compose.contains("./config.toml:/etc/humoco-sync/config.toml:ro"));
+    assert!(compose.contains("ghcr.io/human-money-project/human-money-postbox:latest"));
+    assert!(compose.contains("./config.toml:/etc/human-money-postbox/config.toml:ro"));
     assert!(compose.contains("./Caddyfile:/etc/caddy/Caddyfile:ro"));
     assert!(compose.contains("caddy:2-alpine"));
     assert!(compose.contains("cap_drop:"));
     assert!(compose.contains("ALL"));
     assert!(compose.contains("no-new-privileges:true"));
 
-    let systemd = include_str!("../../docker/humoco-sync.service");
+    let systemd = include_str!("../../docker/human-money-postbox.service");
     for required in [
-        "User=humoco-sync",
-        "Group=humoco-sync",
+        "User=humoco-postbox",
+        "Group=humoco-postbox",
         "UMask=0077",
         "NoNewPrivileges=true",
         "ProtectSystem=strict",

@@ -2,7 +2,7 @@ mod common;
 use common::*;
 
 use ed25519_dalek::{Signer, SigningKey};
-use humoco_sync_server::crypto::{
+use human_money_postbox::crypto::{
     format_admin_put_members_message, format_admin_status_message, format_delete_account_message,
     parse_member_message, random_hex, sha256_hex, unix_now,
 };
@@ -54,22 +54,22 @@ async fn test_lock_delegation_selftest_probe_and_ticket_auth() {
     bad_ticket_cfg.lock.ticket_pow_bits = humoco_proto::MAX_LOCK_POW_BITS + 1;
     assert!(matches!(
         bad_ticket_cfg.validate(),
-        Err(humoco_sync_server::config::ConfigError::Validation(_))
+        Err(human_money_postbox::config::ConfigError::Validation(_))
     ));
 
     let mut bad_pow_cfg = base_hybrid_config(&admin_pk);
     bad_pow_cfg.lock.pow_base_bits = humoco_proto::MAX_LOCK_POW_BITS + 1;
     assert!(matches!(
         bad_pow_cfg.validate(),
-        Err(humoco_sync_server::config::ConfigError::Validation(_))
+        Err(human_money_postbox::config::ConfigError::Validation(_))
     ));
     assert!(info["lock"]["delegation"].is_null());
 
     // 2. PUT ?lock_delegate + POST ?lock_selftest
     let issued_at = unix_now();
     let del_write_url = format!("{}/sync.php", srv.base_url);
-    let del_read_url = format!("{}/humoco_sync_data", srv.base_url);
-    let del_msg = humoco_sync_server::crypto::format_lock_delegate_signature_message(
+    let del_read_url = format!("{}/postbox_data", srv.base_url);
+    let del_msg = human_money_postbox::crypto::format_lock_delegate_signature_message(
         &admin_pk,
         &lock_pub_hex,
         &del_write_url,
@@ -87,7 +87,7 @@ async fn test_lock_delegation_selftest_probe_and_ticket_auth() {
     .unwrap();
     let ts = unix_now() as i64;
     let nonce = random_hex(16);
-    let admin_msg = humoco_sync_server::crypto::format_admin_put_lock_delegate_message(
+    let admin_msg = human_money_postbox::crypto::format_admin_put_lock_delegate_message(
         ts,
         &nonce,
         &sha256_hex(&del_body),
@@ -110,10 +110,10 @@ async fn test_lock_delegation_selftest_probe_and_ticket_auth() {
 
     let ts_st = unix_now() as i64;
     let nonce_st = random_hex(16);
-    let st_msg = humoco_sync_server::crypto::format_admin_post_lock_selftest_message(
+    let st_msg = human_money_postbox::crypto::format_admin_post_lock_selftest_message(
         ts_st,
         &nonce_st,
-        humoco_sync_server::crypto::EMPTY_SHA256_HEX,
+        human_money_postbox::crypto::EMPTY_SHA256_HEX,
     );
     let st_resp = srv
         .client
@@ -143,12 +143,12 @@ async fn test_lock_delegation_selftest_probe_and_ticket_auth() {
         .await
         .unwrap();
     assert_eq!(probe_resp["probe_ok"], true);
-    let probe_sig_msg = humoco_sync_server::crypto::format_lock_probe_signature_message(
+    let probe_sig_msg = human_money_postbox::crypto::format_lock_probe_signature_message(
         &lock_pub_hex,
         probe_resp["client_nonce"].as_str().unwrap(),
         probe_resp["server_time"].as_u64().unwrap(),
     );
-    assert!(humoco_sync_server::crypto::verify_ed25519_hex(
+    assert!(human_money_postbox::crypto::verify_ed25519_hex(
         &lock_pub_hex,
         probe_resp["sig"].as_str().unwrap(),
         probe_sig_msg.as_bytes()
@@ -338,7 +338,7 @@ async fn test_lock_batch_idempotency_conflict_partial_batch_rollback_and_gc_immu
         "genesis_ticket": ticket,
         "known_head_receipt": serde_json::Value::Null,
     });
-    let resp1: humoco_sync_server::locks::LockBatchResponse = srv
+    let resp1: human_money_postbox::locks::LockBatchResponse = srv
         .client
         .post(format!("{}/sync.php?lock", srv.base_url))
         .json(&req1)
@@ -358,7 +358,7 @@ async fn test_lock_batch_idempotency_conflict_partial_batch_rollback_and_gc_immu
     let q_str = humoco_proto::format_quarter(quarter).unwrap();
     let file_s = hex::encode(humoco_proto::derive_slot_file_id(&e0_v1.slot, &lock_pub));
     let read_url = format!(
-        "{}/humoco_sync_data/locks/{}/{}/{}.lock",
+        "{}/postbox_data/locks/{}/{}/{}.lock",
         srv.base_url,
         q_str,
         hex::encode(bucket),
@@ -376,7 +376,7 @@ async fn test_lock_batch_idempotency_conflict_partial_batch_rollback_and_gc_immu
     assert_eq!(static_bytes.as_ref(), &e0_v1.to_wire_bytes().unwrap());
 
     // Idempotent retry does not advance write_seq
-    let retry_resp: humoco_sync_server::locks::LockBatchResponse = srv
+    let retry_resp: human_money_postbox::locks::LockBatchResponse = srv
         .client
         .post(format!("{}/sync.php?lock", srv.base_url))
         .json(&serde_json::json!({
@@ -430,7 +430,7 @@ async fn test_lock_batch_idempotency_conflict_partial_batch_rollback_and_gc_immu
     let e1_v1_conflict = sign_lock_entry_helper(
         anchor_id, [0x03; 32], e0_v1.slot, 0, 1, [0x31; 32], &r1_sk, [0x79; 32], None, None, 8,
     );
-    let conflict_resp: humoco_sync_server::locks::LockBatchResponse = srv
+    let conflict_resp: human_money_postbox::locks::LockBatchResponse = srv
         .client
         .post(format!("{}/sync.php?lock", srv.base_url))
         .json(&serde_json::json!({
@@ -575,7 +575,7 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
 
     // 1. Open server DB, commit write_seq = 1, close cleanly and take DB snapshot
     let (anchor_id, bucket, lock_pub, manifest, ticket, e0_v1, e1_v1) = {
-        let db = humoco_sync_server::db::SyncDb::open(&db_path, "").unwrap();
+        let db = human_money_postbox::db::SyncDb::open(&db_path, "").unwrap();
         let lp = db.lock_pubkey_bytes().unwrap();
         let admin_sk_local = SigningKey::from_bytes(&[9u8; 32]);
         let man = build_single_server_manifest(&admin_sk_local, lp, creator_mig_pub, quarter);
@@ -587,8 +587,8 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
         let tkt = db
             .issue_genesis_ticket(
                 &cfg,
-                humoco_sync_server::locks::TicketCallerAuth::UnauthenticatedPow,
-                humoco_sync_server::locks::LockTicketRequest {
+                human_money_postbox::locks::TicketCallerAuth::UnauthenticatedPow,
+                human_money_postbox::locks::LockTicketRequest {
                     anchor_id: aid,
                     retain_until_quarter: quarter,
                     bound_root_slot: None,
@@ -619,7 +619,7 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
             aid, [0x12; 32], e0.slot, 0, 1, [0x22; 32], &r_sk, [0x77; 32], None, None, 8,
         );
 
-        let req = humoco_sync_server::locks::LockBatchRequest {
+        let req = human_money_postbox::locks::LockBatchRequest {
             anchor_id: aid,
             bucket: bkt,
             recipient_nonce: [0xC1; 32],
@@ -636,12 +636,12 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
 
     // 2. Reopen server DB: same lock_pub survives restart; advance to write_seq = 2 and grab receipt
     let receipt_seq2: humoco_proto::LockReceipt = {
-        let db = humoco_sync_server::db::SyncDb::open(&db_path, "").unwrap();
+        let db = human_money_postbox::db::SyncDb::open(&db_path, "").unwrap();
         assert_eq!(db.lock_pubkey_bytes().unwrap(), lock_pub);
         let (code, resp_val) = db
             .process_lock_batch(
                 &cfg,
-                humoco_sync_server::locks::LockBatchRequest {
+                human_money_postbox::locks::LockBatchRequest {
                     anchor_id,
                     bucket,
                     recipient_nonce: [0xC2; 32],
@@ -654,7 +654,7 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
             )
             .unwrap();
         assert_eq!(code, 200);
-        let parsed: humoco_sync_server::locks::LockBatchResponse =
+        let parsed: human_money_postbox::locks::LockBatchResponse =
             serde_json::from_value(resp_val).unwrap();
         assert_eq!(parsed.receipts[0].write_seq, 2);
         parsed.receipts.into_iter().next().unwrap()
@@ -662,14 +662,14 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
 
     // 3. Simulate hoster DB snapshot rollback back to write_seq = 1
     std::fs::copy(&snap_path, &db_path).unwrap();
-    let rolled_back_db = humoco_sync_server::db::SyncDb::open(&db_path, "").unwrap();
+    let rolled_back_db = human_money_postbox::db::SyncDb::open(&db_path, "").unwrap();
     assert_eq!(rolled_back_db.lock_pubkey_bytes().unwrap(), lock_pub);
 
     // Client retries with its higher known_head_receipt (write_seq = 2 > local write_seq = 1) -> Self-Freeze!
     let (rb_code, rb_val) = rolled_back_db
         .process_lock_batch(
             &cfg,
-            humoco_sync_server::locks::LockBatchRequest {
+            human_money_postbox::locks::LockBatchRequest {
                 anchor_id,
                 bucket,
                 recipient_nonce: [0xC3; 32],
@@ -688,7 +688,7 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
     let (sub_code, sub_val) = rolled_back_db
         .process_lock_batch(
             &cfg,
-            humoco_sync_server::locks::LockBatchRequest {
+            human_money_postbox::locks::LockBatchRequest {
                 anchor_id,
                 bucket,
                 recipient_nonce: [0xC4; 32],
@@ -823,7 +823,7 @@ fn test_s01_ticket_replay_rejected_at_exact_expiry_boundary() {
     cfg.lock.ticket_pow_bits = 8;
 
     let dir = TempDir::new().unwrap();
-    let db = humoco_sync_server::db::SyncDb::open(&dir.path().join("sync.redb"), "").unwrap();
+    let db = human_money_postbox::db::SyncDb::open(&dir.path().join("sync.redb"), "").unwrap();
 
     let anchor_id = [0x61; 32];
     let quarter = humoco_proto::encode_quarter(2031, 3).unwrap();
@@ -846,7 +846,7 @@ fn test_s01_ticket_replay_rejected_at_exact_expiry_boundary() {
         &sha256_hex(&raw_body),
     );
     let sig = hex::encode(admin_sk.sign(msg.as_bytes()).to_bytes());
-    let req = humoco_sync_server::locks::LockTicketRequest {
+    let req = human_money_postbox::locks::LockTicketRequest {
         anchor_id,
         retain_until_quarter: quarter,
         bound_root_slot: None,
@@ -857,7 +857,7 @@ fn test_s01_ticket_replay_rejected_at_exact_expiry_boundary() {
     assert!(db
         .issue_genesis_ticket(
             &cfg,
-            humoco_sync_server::locks::TicketCallerAuth::SignedMember {
+            human_money_postbox::locks::TicketCallerAuth::SignedMember {
                 pubkey_hex: &admin_pk,
                 timestamp: ts_signed,
                 nonce: &nonce,
@@ -872,7 +872,7 @@ fn test_s01_ticket_replay_rejected_at_exact_expiry_boundary() {
     let err_member = db
         .issue_genesis_ticket(
             &cfg,
-            humoco_sync_server::locks::TicketCallerAuth::SignedMember {
+            human_money_postbox::locks::TicketCallerAuth::SignedMember {
                 pubkey_hex: &admin_pk,
                 timestamp: ts_signed,
                 nonce: &nonce,
@@ -885,7 +885,7 @@ fn test_s01_ticket_replay_rejected_at_exact_expiry_boundary() {
         .unwrap_err();
     assert!(matches!(
         err_member,
-        humoco_sync_server::db::DbError::Http { status: 409, .. }
+        human_money_postbox::db::DbError::Http { status: 409, .. }
     ));
 
     // 2. UnauthenticatedPow exact-boundary replay: pow_ts = t0 + 300, first call at t0 -> exp = t0 + 600.
@@ -893,7 +893,7 @@ fn test_s01_ticket_replay_rejected_at_exact_expiry_boundary() {
     let pow_ts = t0 + 300;
     let pow_nonce =
         humoco_proto::solve_ticket_pow(&anchor_id, quarter, pow_ts, 8, 0, 200_000).unwrap();
-    let pow_req = humoco_sync_server::locks::LockTicketRequest {
+    let pow_req = human_money_postbox::locks::LockTicketRequest {
         anchor_id,
         retain_until_quarter: quarter,
         bound_root_slot: None,
@@ -904,7 +904,7 @@ fn test_s01_ticket_replay_rejected_at_exact_expiry_boundary() {
     assert!(db
         .issue_genesis_ticket(
             &cfg,
-            humoco_sync_server::locks::TicketCallerAuth::UnauthenticatedPow,
+            human_money_postbox::locks::TicketCallerAuth::UnauthenticatedPow,
             pow_req.clone(),
             t0,
         )
@@ -913,14 +913,14 @@ fn test_s01_ticket_replay_rejected_at_exact_expiry_boundary() {
     let err_pow = db
         .issue_genesis_ticket(
             &cfg,
-            humoco_sync_server::locks::TicketCallerAuth::UnauthenticatedPow,
+            human_money_postbox::locks::TicketCallerAuth::UnauthenticatedPow,
             pow_req,
             t0 + 600,
         )
         .unwrap_err();
     assert!(matches!(
         err_pow,
-        humoco_sync_server::db::DbError::Http { status: 409, .. }
+        human_money_postbox::db::DbError::Http { status: 409, .. }
     ));
 }
 
@@ -1126,10 +1126,10 @@ async fn test_s09_f2_lock_selftest_delegate_and_probe_parity() {
 
     let ts_st = unix_now() as i64;
     let nonce_st = random_hex(16);
-    let st_msg = humoco_sync_server::crypto::format_admin_post_lock_selftest_message(
+    let st_msg = human_money_postbox::crypto::format_admin_post_lock_selftest_message(
         ts_st,
         &nonce_st,
-        humoco_sync_server::crypto::EMPTY_SHA256_HEX,
+        human_money_postbox::crypto::EMPTY_SHA256_HEX,
     );
     let st_nonadmin = srv
         .client
@@ -1155,10 +1155,10 @@ async fn test_s09_f2_lock_selftest_delegate_and_probe_parity() {
     assert_eq!(st_del.status().as_u16(), 405);
 
     let nonce_st2 = random_hex(16);
-    let st_msg2 = humoco_sync_server::crypto::format_admin_post_lock_selftest_message(
+    let st_msg2 = human_money_postbox::crypto::format_admin_post_lock_selftest_message(
         ts_st,
         &nonce_st2,
-        humoco_sync_server::crypto::EMPTY_SHA256_HEX,
+        human_money_postbox::crypto::EMPTY_SHA256_HEX,
     );
     let st_post_resp = srv
         .client
@@ -1180,7 +1180,7 @@ async fn test_s09_f2_lock_selftest_delegate_and_probe_parity() {
     // 2. PUT ?lock_delegate error codes (403 mismatched admin_pub, 400 bad url/uppercase sig, 401 wrong sig) & GET ?info persistence
     let issued_at = unix_now();
     let del_write = format!("{}/sync.php", srv.base_url);
-    let del_read = format!("{}/humoco_sync_data", srv.base_url);
+    let del_read = format!("{}/postbox_data", srv.base_url);
     let send_delegate = |body_bytes: Vec<u8>| {
         let srv = &srv;
         let admin_sk = &admin_sk;
@@ -1188,7 +1188,7 @@ async fn test_s09_f2_lock_selftest_delegate_and_probe_parity() {
         async move {
             let ts = unix_now() as i64;
             let nonce = random_hex(16);
-            let msg = humoco_sync_server::crypto::format_admin_put_lock_delegate_message(
+            let msg = human_money_postbox::crypto::format_admin_put_lock_delegate_message(
                 ts,
                 &nonce,
                 &sha256_hex(&body_bytes),
@@ -1211,7 +1211,7 @@ async fn test_s09_f2_lock_selftest_delegate_and_probe_parity() {
         }
     };
 
-    let bad_admin_msg = humoco_sync_server::crypto::format_lock_delegate_signature_message(
+    let bad_admin_msg = human_money_postbox::crypto::format_lock_delegate_signature_message(
         &other_pk,
         &lock_pub_hex,
         &del_write,
@@ -1234,7 +1234,7 @@ async fn test_s09_f2_lock_selftest_delegate_and_probe_parity() {
         403
     );
 
-    let ok_del_msg = humoco_sync_server::crypto::format_lock_delegate_signature_message(
+    let ok_del_msg = human_money_postbox::crypto::format_lock_delegate_signature_message(
         &admin_pk,
         &lock_pub_hex,
         &del_write,
@@ -1670,7 +1670,7 @@ async fn test_s09_f2_lock_ticket_batch_split_branches_and_inode_warning() {
     let q_str = humoco_proto::format_quarter(quarter).unwrap();
     let file_id = humoco_proto::derive_slot_file_id(&child_b1.slot, &lock_pub_bytes);
     let lock_url = format!(
-        "{}/humoco_sync_data/locks/{}/{}/{}.lock",
+        "{}/postbox_data/locks/{}/{}/{}.lock",
         srv.base_url,
         q_str,
         hex::encode(bucket),
@@ -1910,7 +1910,7 @@ async fn test_plan03_flat_pow_defaults_and_entry_limits() {
         .db
         .process_lock_batch(
             &srv.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
+            human_money_postbox::locks::LockBatchRequest {
                 anchor_id: aid,
                 bucket,
                 recipient_nonce: [0x21; 32],
@@ -1930,7 +1930,7 @@ async fn test_plan03_flat_pow_defaults_and_entry_limits() {
         .db
         .process_lock_batch(
             &srv.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
+            human_money_postbox::locks::LockBatchRequest {
                 anchor_id: aid,
                 bucket,
                 recipient_nonce: [0x22; 32],
@@ -1981,7 +1981,7 @@ async fn test_plan03_flat_pow_defaults_and_entry_limits() {
         .db
         .process_lock_batch(
             &srv8.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
+            human_money_postbox::locks::LockBatchRequest {
                 anchor_id: aid8,
                 bucket: bkt8,
                 recipient_nonce: [0x23; 32],
@@ -1995,7 +1995,7 @@ async fn test_plan03_flat_pow_defaults_and_entry_limits() {
         .unwrap_err();
     assert!(matches!(
         err8,
-        humoco_sync_server::db::DbError::Http { status: 422, ref message }
+        human_money_postbox::db::DbError::Http { status: 422, ref message }
             if message.to_ascii_lowercase().contains("proof-of-work")
     ));
 
@@ -2044,7 +2044,7 @@ async fn test_plan03_flat_pow_defaults_and_entry_limits() {
         .db
         .process_lock_batch(
             &srv8.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
+            human_money_postbox::locks::LockBatchRequest {
                 anchor_id: aid8,
                 bucket: bkt8,
                 recipient_nonce: [0x24; 32],
@@ -2133,7 +2133,7 @@ async fn test_plan03_bound_root_slot_and_410_retention_expiry() {
         .db
         .process_lock_batch(
             &srv.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
+            human_money_postbox::locks::LockBatchRequest {
                 anchor_id: aid,
                 bucket,
                 recipient_nonce: [0x12; 32],
@@ -2152,7 +2152,7 @@ async fn test_plan03_bound_root_slot_and_410_retention_expiry() {
         .db
         .process_lock_batch(
             &srv.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
+            human_money_postbox::locks::LockBatchRequest {
                 anchor_id: aid,
                 bucket,
                 recipient_nonce: [0x13; 32],
@@ -2166,7 +2166,7 @@ async fn test_plan03_bound_root_slot_and_410_retention_expiry() {
         .unwrap_err();
     assert!(matches!(
         err_second_root,
-        humoco_sync_server::db::DbError::Http { status: 403, .. }
+        human_money_postbox::db::DbError::Http { status: 403, .. }
     ));
 
     // 2. Valid depth=1 child_a commits (entry_count=2), then 3rd slot hits bound limit 507
@@ -2175,7 +2175,7 @@ async fn test_plan03_bound_root_slot_and_410_retention_expiry() {
         .db
         .process_lock_batch(
             &srv.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
+            human_money_postbox::locks::LockBatchRequest {
                 anchor_id: aid,
                 bucket,
                 recipient_nonce: [0x14; 32],
@@ -2207,7 +2207,7 @@ async fn test_plan03_bound_root_slot_and_410_retention_expiry() {
         .db
         .process_lock_batch(
             &srv.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
+            human_money_postbox::locks::LockBatchRequest {
                 anchor_id: aid,
                 bucket,
                 recipient_nonce: [0x16; 32],
@@ -2229,8 +2229,8 @@ async fn test_plan03_bound_root_slot_and_410_retention_expiry() {
         .db
         .issue_genesis_ticket(
             &srv.state.config,
-            humoco_sync_server::locks::TicketCallerAuth::UnauthenticatedPow,
-            humoco_sync_server::locks::LockTicketRequest {
+            human_money_postbox::locks::TicketCallerAuth::UnauthenticatedPow,
+            human_money_postbox::locks::LockTicketRequest {
                 anchor_id: aid,
                 retain_until_quarter: q,
                 bound_root_slot: Some(root_a.slot),
@@ -2244,7 +2244,7 @@ async fn test_plan03_bound_root_slot_and_410_retention_expiry() {
         .unwrap_err();
     assert!(matches!(
         tkt_exp_err,
-        humoco_sync_server::db::DbError::Http { status: 410, ref message } if message == "retention_expired"
+        human_money_postbox::db::DbError::Http { status: 410, ref message } if message == "retention_expired"
     ));
 
     let (b_exp_c, b_exp_v) = srv
@@ -2252,7 +2252,7 @@ async fn test_plan03_bound_root_slot_and_410_retention_expiry() {
         .db
         .process_lock_batch(
             &srv.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
+            human_money_postbox::locks::LockBatchRequest {
                 anchor_id: aid,
                 bucket,
                 recipient_nonce: [0x15; 32],
@@ -2324,7 +2324,7 @@ async fn test_lock_missing_parent_returns_canonical_422() {
         .db
         .process_lock_batch(
             &s1.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
+            human_money_postbox::locks::LockBatchRequest {
                 anchor_id: aid,
                 bucket: b1,
                 recipient_nonce: [0x21; 32],
@@ -2345,7 +2345,7 @@ async fn test_lock_missing_parent_returns_canonical_422() {
         .db
         .process_lock_batch(
             &s1.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
+            human_money_postbox::locks::LockBatchRequest {
                 anchor_id: aid,
                 bucket: b1,
                 recipient_nonce: [0x22; 32],
@@ -2383,14 +2383,14 @@ async fn test_parse_json_strict_rejects_duplicate_keys_and_trailing_garbage() {
                 "members&channel=post" => {
                     format_admin_put_members_message("post", ts, &nonce, &body_hash)
                 }
-                "admin_config" => humoco_sync_server::crypto::format_admin_put_config_message(
+                "admin_config" => human_money_postbox::crypto::format_admin_put_config_message(
                     ts, &nonce, &body_hash,
                 ),
-                "revoke" => humoco_sync_server::crypto::format_admin_put_revoke_message(
+                "revoke" => human_money_postbox::crypto::format_admin_put_revoke_message(
                     ts, &nonce, &body_hash,
                 ),
                 "lock_delegate" => {
-                    humoco_sync_server::crypto::format_admin_put_lock_delegate_message(
+                    human_money_postbox::crypto::format_admin_put_lock_delegate_message(
                         ts, &nonce, &body_hash,
                     )
                 }
@@ -2566,7 +2566,7 @@ async fn test_n1_manifest_rejects_foreign_server_and_legacy_committee_shape() {
     let foreign_manifest = humoco_proto::AnchorManifest {
         server: signed_server_entry(
             format!("{}/sync.php", srv.base_url),
-            format!("{}/humoco_sync_data", srv.base_url),
+            format!("{}/postbox_data", srv.base_url),
             &admin_sk,
             other_lock_pub,
         ),
@@ -2681,20 +2681,20 @@ async fn test_revoked_post_lock_routes_return_410_even_when_lock_disabled() {
     // Install active revocation notice directly (simulating a retired migrated server).
     let ts = unix_now();
     let expected_write = format!("{}/sync.php", srv.base_url);
-    let mut notice = humoco_sync_server::crypto::RevocationNotice {
+    let mut notice = human_money_postbox::crypto::RevocationNotice {
         drop_pub: admin_pk.clone(),
         write_url: expected_write,
         issued_at: ts,
         effective_at: ts,
         reason: Some("moved to new host".to_string()),
-        replacement: Some(humoco_sync_server::crypto::RevocationReplacementTarget {
+        replacement: Some(human_money_postbox::crypto::RevocationReplacementTarget {
             write_url: "https://new-sync.example/sync.php".to_string(),
-            read_url: "https://new-sync.example/humoco_sync_data".to_string(),
+            read_url: "https://new-sync.example/postbox_data".to_string(),
             drop_pub: admin_pk.clone(),
         }),
         signature: String::new(),
     };
-    let msg = humoco_sync_server::crypto::canonical_revocation_message(&notice);
+    let msg = human_money_postbox::crypto::canonical_revocation_message(&notice);
     notice.signature = hex::encode(admin_sk.sign(msg.as_bytes()).to_bytes());
     srv.state.db.set_revocation(Some(&notice)).unwrap();
 
@@ -2729,7 +2729,7 @@ fn install_revocation_for_test(
     effective_at: u64,
     reason: &str,
 ) {
-    let mut notice = humoco_sync_server::crypto::RevocationNotice {
+    let mut notice = human_money_postbox::crypto::RevocationNotice {
         drop_pub: admin_pk.to_string(),
         write_url: format!("{}/sync.php", srv.base_url),
         issued_at,
@@ -2738,7 +2738,7 @@ fn install_revocation_for_test(
         replacement: None,
         signature: String::new(),
     };
-    let msg = humoco_sync_server::crypto::canonical_revocation_message(&notice);
+    let msg = human_money_postbox::crypto::canonical_revocation_message(&notice);
     notice.signature = hex::encode(admin_sk.sign(msg.as_bytes()).to_bytes());
     srv.state.db.set_revocation(Some(&notice)).unwrap();
 }
@@ -2955,7 +2955,7 @@ async fn test_draining_mode_locks_allow_depth_ge1_and_block_new_vouchers() {
         .db
         .process_lock_batch(
             &s1.state.config,
-            humoco_sync_server::locks::LockBatchRequest {
+            human_money_postbox::locks::LockBatchRequest {
                 anchor_id: aid,
                 bucket: b1,
                 recipient_nonce: [0x11; 32],
@@ -3101,7 +3101,7 @@ async fn test_draining_and_revoked_block_public_registration_with_410() {
     );
 
     let now = unix_now();
-    let mut notice = humoco_sync_server::crypto::RevocationNotice {
+    let mut notice = human_money_postbox::crypto::RevocationNotice {
         drop_pub: admin_pk.clone(),
         write_url: format!("{}/sync.php", srv.base_url),
         issued_at: now,
@@ -3110,7 +3110,7 @@ async fn test_draining_and_revoked_block_public_registration_with_410() {
         replacement: None,
         signature: String::new(),
     };
-    let msg = humoco_sync_server::crypto::canonical_revocation_message(&notice);
+    let msg = human_money_postbox::crypto::canonical_revocation_message(&notice);
     notice.signature = hex::encode(admin_sk.sign(msg.as_bytes()).to_bytes());
     srv.state.db.set_revocation(Some(&notice)).unwrap();
 
@@ -3198,7 +3198,7 @@ async fn test_admin_status_reports_exact_max_active_lock_quarter() {
             .db
             .process_lock_batch(
                 &srv.state.config,
-                humoco_sync_server::locks::LockBatchRequest {
+                human_money_postbox::locks::LockBatchRequest {
                     anchor_id: aid,
                     bucket: bkt,
                     recipient_nonce: [0x20 + idx as u8; 32],
@@ -3217,7 +3217,7 @@ async fn test_admin_status_reports_exact_max_active_lock_quarter() {
     assert_eq!(filled["max_active_lock_quarter"], q_high);
 
     // Direct SyncDb::issue_genesis_ticket enforces draining/revoked inside write_txn (no HTTP bypass)
-    let notice_drain = humoco_sync_server::crypto::RevocationNotice {
+    let notice_drain = human_money_postbox::crypto::RevocationNotice {
         drop_pub: admin_pk.clone(),
         write_url: format!("{}/sync.php", srv.base_url),
         issued_at: now + 10,
@@ -3240,8 +3240,8 @@ async fn test_admin_status_reports_exact_max_active_lock_quarter() {
         .db
         .issue_genesis_ticket(
             &srv.state.config,
-            humoco_sync_server::locks::TicketCallerAuth::UnauthenticatedPow,
-            humoco_sync_server::locks::LockTicketRequest {
+            human_money_postbox::locks::TicketCallerAuth::UnauthenticatedPow,
+            human_money_postbox::locks::LockTicketRequest {
                 anchor_id: aid2,
                 retain_until_quarter: q_high,
                 bound_root_slot: None,
@@ -3253,10 +3253,10 @@ async fn test_admin_status_reports_exact_max_active_lock_quarter() {
         .unwrap_err();
     assert!(matches!(
         err_drain,
-        humoco_sync_server::db::DbError::ServerDraining
+        human_money_postbox::db::DbError::ServerDraining
     ));
 
-    let notice_rev = humoco_sync_server::crypto::RevocationNotice {
+    let notice_rev = human_money_postbox::crypto::RevocationNotice {
         effective_at: now + 15,
         issued_at: now + 15,
         ..notice_drain
@@ -3267,8 +3267,8 @@ async fn test_admin_status_reports_exact_max_active_lock_quarter() {
         .db
         .issue_genesis_ticket(
             &srv.state.config,
-            humoco_sync_server::locks::TicketCallerAuth::UnauthenticatedPow,
-            humoco_sync_server::locks::LockTicketRequest {
+            human_money_postbox::locks::TicketCallerAuth::UnauthenticatedPow,
+            human_money_postbox::locks::LockTicketRequest {
                 anchor_id: aid2,
                 retain_until_quarter: q_high,
                 bound_root_slot: None,
@@ -3280,7 +3280,7 @@ async fn test_admin_status_reports_exact_max_active_lock_quarter() {
         .unwrap_err();
     assert!(matches!(
         err_rev,
-        humoco_sync_server::db::DbError::Revoked(_)
+        human_money_postbox::db::DbError::Revoked(_)
     ));
 
     // Once past q_high + 30d purge boundary, admin_status returns max_active_lock_quarter: None
@@ -3317,7 +3317,7 @@ async fn test_put_lock_delegate_rejects_future_issued_at() {
             issued_at,
         );
         let sig = admin_sk.sign(msg.as_bytes()).to_bytes();
-        humoco_sync_server::locks::LockDelegation {
+        human_money_postbox::locks::LockDelegation {
             admin_pub: admin_pub_bytes,
             lock_pub: lock_pub_bytes,
             write_url: format!("{}/sync.php", srv.base_url),
@@ -3344,7 +3344,7 @@ async fn test_put_lock_delegate_rejects_future_issued_at() {
         .set_lock_delegation(&srv.state.config, bad_del, now)
         .unwrap_err();
     match err {
-        humoco_sync_server::db::DbError::Http { status, message } => {
+        human_money_postbox::db::DbError::Http { status, message } => {
             assert_eq!(status, 400);
             assert!(
                 message.contains("future"),

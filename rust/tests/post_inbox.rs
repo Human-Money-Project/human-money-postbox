@@ -6,7 +6,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use common::{base_hybrid_config, gen_keypair, sign_member_headers, TestServer};
 use ed25519_dalek::{Signer, SigningKey};
-use humoco_sync_server::crypto::{
+use human_money_postbox::crypto::{
     format_admin_put_members_message, format_delete_account_message, parse_member_message,
     random_hex, sha256_hex, unix_now,
 };
@@ -787,7 +787,7 @@ async fn etag_304_idempotency_ttl_90d_and_legacy_rejection() {
     assert_eq!(
         srv.client
             .get(format!(
-                "{}/humoco_sync_data/{}.post.bin",
+                "{}/postbox_data/{}.post.bin",
                 srv.base_url, owner_pk
             ))
             .send()
@@ -916,7 +916,7 @@ async fn etag_304_idempotency_ttl_90d_and_legacy_rejection() {
 #[tokio::test]
 async fn post_inbox_revocation_parity_blocks_writes_allows_drain_and_ack() {
     use ed25519_dalek::Signer as _;
-    use humoco_sync_server::crypto::{canonical_revocation_message, RevocationNotice};
+    use human_money_postbox::crypto::{canonical_revocation_message, RevocationNotice};
 
     let (admin_sk, admin_pk) = gen_keypair();
     let (owner_sk, owner_pk) = gen_keypair();

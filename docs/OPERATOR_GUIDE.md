@@ -1,6 +1,6 @@
-# Operator Guide — `humoco-sync` (`N = 1` Cooperative Single-Server)
+# Operator Guide — `human-money-postbox` (`N = 1` Cooperative Single-Server)
 
-This guide is for local clubs, regional associations, mutual-aid circles, and community admins running a `humoco-sync` server (PHP shared hosting or the Rust daemon) as a fixed single protection server (`N = 1`) for Human Money vouchers.
+This guide is for local clubs, regional associations, mutual-aid circles, and community admins running a `human-money-postbox` server (PHP shared hosting or the Rust daemon) as a fixed single protection server (`N = 1`) for Human Money vouchers.
 
 ---
 
@@ -9,7 +9,7 @@ This guide is for local clubs, regional associations, mutual-aid circles, and co
 A voucher's protection is bound to your server's **`lock_pub` key** AND its **Write-Once lock history**:
 
 - **PHP:** `<data_dir>/.lock_key.php`, `<data_dir>/locks/`, `<data_dir>/.locks_meta/`, and `<data_dir>/revocation.json`.
-- **Rust (`humoco-sync-server`):** your `db_path` (e.g. `./data/humoco-sync.redb`, which stores both `SERVER_META["lock_key"]` and all lock buckets) together with `<data_dir>/`.
+- **Rust (`human-money-postbox`):** your `db_path` (e.g. `./data/postbox.redb`, which stores both `SERVER_META["lock_key"]` and all lock buckets) together with `<data_dir>/`.
 
 > [!CAUTION]
 > **Never restore an outdated lock database backup while keeping the same `lock_pub`!**
@@ -40,7 +40,7 @@ Because `AnchorManifest` pins only your cryptographic keys (`admin_pub`, `lock_p
 3. Keep `post.ttl_days` in mind (**default 21 days** on PHP, configurable higher in `config.example.php` / `config.toml` if your members stay offline longer between server moves).
 
 ### Copy Data Safely
-4. **Stop the server** (`systemctl stop humoco-sync-server` on Rust, or keep the old PHP server frozen) **before** copying `<data_dir>` / `db.redb` (including `revocation.json` / `revocation` state, `.lock_key.php` or `SERVER_META["lock_key"]`, `locks/`, and pending `post` inbox messages) to the new host.
+4. **Stop the server** (`systemctl stop humoco-postbox` on Rust, or keep the old PHP server frozen) **before** copying `<data_dir>` / `db.redb` (including `revocation.json` / `revocation` state, `.lock_key.php` or `SERVER_META["lock_key"]`, `locks/`, and pending `post` inbox messages) to the new host.
    *(If migrating PHP → Rust, import/migrate `<data_dir>` cleanly and preserve `admin_pubkey` + `lock_key`.)*
 5. Configure the new server with the **new** `public_base_url`, same `data_dir` name, and `lock.enabled = true`. Because the copied state carries the active `revocation`, the new server boots **safely paused (`410`)** and cannot accept conflicting writes prematurely.
 

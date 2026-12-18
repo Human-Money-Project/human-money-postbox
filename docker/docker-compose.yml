@@ -1,21 +1,21 @@
 services:
-  humoco-sync:
-    image: ghcr.io/human-money-project/humoco-sync:latest
-    container_name: humoco-sync-server
+  postbox:
+    image: ghcr.io/human-money-project/human-money-postbox:latest
+    container_name: human-money-postbox
     restart: unless-stopped
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
     volumes:
-      - ./config.toml:/etc/humoco-sync/config.toml:ro
-      - humoco_sync_data:/var/lib/humoco-sync/data
+      - ./config.toml:/etc/human-money-postbox/config.toml:ro
+      - postbox_data:/var/lib/human-money-postbox/data
     expose:
       - "8080"
 
   caddy:
     image: caddy:2-alpine
-    container_name: humoco-sync-caddy
+    container_name: human-money-postbox-caddy
     restart: unless-stopped
     ports:
       - "80:80"
@@ -25,9 +25,9 @@ services:
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
-      - humoco-sync
+      - postbox
 
 volumes:
-  humoco_sync_data:
+  postbox_data:
   caddy_data:
   caddy_config:

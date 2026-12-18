@@ -227,7 +227,7 @@ pub(crate) fn layout_html_with_width(
 <div class="wrap">
   <header><h1>{svc}</h1></header>
   <main>{body}</main>
-  <footer class="footer">HuMoCo Sync Service &mdash; Encrypted Zero-Knowledge Relay{contact_html}</footer>
+  <footer class="footer">Human Money Postbox &mdash; Encrypted Zero-Knowledge Relay{contact_html}</footer>
 </div>
 </body>
 </html>"#,
@@ -254,7 +254,7 @@ pub(crate) fn render_sync_landing_html_response(state: &AppState) -> Response {
         .trim()
         .trim_end_matches('/');
     let mut body = format!(
-        r#"<div class="card"><h2>HuMoCo Sync Service</h2><p class="muted">Use this zero-knowledge sync server in the Human Money App to exchange encrypted vouchers, contacts, backups, and messages.</p><p class="muted">Server address: <code>{}</code></p>"#,
+        r#"<div class="card"><h2>Human Money Postbox</h2><p class="muted">Use this zero-knowledge postbox server in the Human Money App to exchange encrypted vouchers, contacts, backups, and messages.</p><p class="muted">Server address: <code>{}</code></p>"#,
         escape_html(short_url)
     );
     if let Some(deep_link) = build_humoco_sync_deeplink(short_url) {
@@ -664,7 +664,7 @@ async fn register_email_submit(
         state.config.server.public_base_url, state.config.mode.register_path, token
     );
     let mail_body = format!(
-        "Hello,\n\nPlease confirm your HuMoCo Sync registration for public sync key:\n{}\n\nClick here to activate:\n{}\n\nThis link expires in {} minutes.\n",
+        "Hello,\n\nPlease confirm your Human Money Postbox registration for public key:\n{}\n\nClick here to activate:\n{}\n\nThis link expires in {} minutes.\n",
         pubkey, confirm_link, state.config.email.token_ttl_minutes
     );
     if let Err(err) = state
@@ -1302,7 +1302,7 @@ async fn register_delete_request(
                 state.config.server.public_base_url, state.config.mode.register_path, token
             );
             let mail_body = format!(
-                "Hello,\n\nSomeone requested permanent deletion of your HuMoCo Sync account and encrypted blobs for key:\n{}\n\nClick to permanently delete:\n{}\n\nIf you did not request this, ignore this email.\n",
+                "Hello,\n\nSomeone requested permanent deletion of your Human Money Postbox account and encrypted blobs for key:\n{}\n\nClick to permanently delete:\n{}\n\nIf you did not request this, ignore this email.\n",
                 pubkey, del_link
             );
             let _ = state

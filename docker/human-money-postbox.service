@@ -1,14 +1,14 @@
 [Unit]
-Description=HuMoCo Sync Drop Server (Rust)
+Description=Human Money Postbox Server (Rust)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=humoco-sync
-Group=humoco-sync
-WorkingDirectory=/var/lib/humoco-sync
-ExecStart=/usr/local/bin/humoco-sync-server serve --config /etc/humoco-sync/config.toml
+User=humoco-postbox
+Group=humoco-postbox
+WorkingDirectory=/var/lib/human-money-postbox
+ExecStart=/usr/local/bin/human-money-postbox serve --config /etc/human-money-postbox/config.toml
 Restart=on-failure
 RestartSec=3
 
@@ -19,7 +19,7 @@ PrivateTmp=true
 PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/humoco-sync
+ReadWritePaths=/var/lib/human-money-postbox
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectKernelLogs=true

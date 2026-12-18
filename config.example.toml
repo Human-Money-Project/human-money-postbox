@@ -1,15 +1,15 @@
-# HuMoCo Sync Server — Example Configuration
+# Human Money Postbox Server — Example Configuration
 # Copy to config.toml and customize for your deployment.
 # Generate a template quickly via:
-#   humoco-sync-server generate-config --mode hybrid --admin-pubkey <64-hex>
+#   human-money-postbox generate-config --mode hybrid --admin-pubkey <64-hex>
 
 [server]
 bind = "127.0.0.1:8080"
 # Canonical HTTPS base URL for this server (update to the NEW domain when migrating).
 public_base_url = "https://sync.example.org"
 # Keep data_dir (and db_path contents including SERVER_META["lock_key"]) intact when migrating!
-data_dir = "humoco_sync_data"
-db_path = "./data/humoco-sync.redb"
+data_dir = "postbox_data"
+db_path = "./data/postbox.redb"
 # Operator Ed25519 pubkey (64 lowercase hex chars). Required when enable_admin_app = true.
 admin_pubkey = ""
 # Optional HMAC/Token/Encryption pepper (>= 64 hex chars). Auto-generated & persisted in DB if omitted.
@@ -32,7 +32,7 @@ default_public_profile = "free"
 registration_gates = ["email", "code"]
 enable_builtin_ui = true
 enable_admin_ui = true
-service_name = "HuMoCo Community Sync"
+service_name = "Human Money Community Postbox"
 operator_contact = "ops@example.org"
 register_path = "/register"
 
@@ -56,7 +56,7 @@ max_channel_mb = 512        # Global Priority-3 media cap
 ttl_days = 90
 
 [security]
-# Generate via: humoco-sync-server hash-token
+# Generate via: human-money-postbox hash-token
 admin_token_hash = ""
 # Optional separate Bearer token hash for billing/voucher webhooks (/api/v1/admin/*)
 api_bearer_token_hash = ""
@@ -78,7 +78,7 @@ smtp_password = ""
 # "starttls" | "tls" | "plain"
 smtp_tls_mode = "starttls"
 from_address = "noreply@example.org"
-from_name = "HuMoCo Sync"
+from_name = "Human Money Postbox"
 token_ttl_minutes = 30
 sendmail_path = "/usr/sbin/sendmail"
 

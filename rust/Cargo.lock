@@ -708,24 +708,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
-name = "humoco-proto"
-version = "0.3.0"
-dependencies = [
- "bincode",
- "blake3",
- "curve25519-dalek",
- "ed25519-dalek",
- "hex",
- "hmac",
- "rand_core 0.6.4",
- "serde",
- "sha2",
- "sha3",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "humoco-sync-server"
+name = "human-money-postbox"
 version = "0.4.1"
 dependencies = [
  "argon2",
@@ -763,6 +746,23 @@ dependencies = [
  "url",
  "webpki-roots",
  "zeroize",
+]
+
+[[package]]
+name = "humoco-proto"
+version = "0.3.0"
+dependencies = [
+ "bincode",
+ "blake3",
+ "curve25519-dalek",
+ "ed25519-dalek",
+ "hex",
+ "hmac",
+ "rand_core 0.6.4",
+ "serde",
+ "sha2",
+ "sha3",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

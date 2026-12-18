@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="Human-Money-Project/humoco-sync"
+REPO="Human-Money-Project/human-money-postbox"
 VERSION="latest"
 LOCAL_BINARY=""
 LOCAL_SHA256=""
@@ -16,10 +16,10 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [OPTIONS]
   --version <vX.Y.Z>    Release tag to download (default: latest)
-  --repo <owner/repo>   GitHub repository (default: Human-Money-Project/humoco-sync)
-  --binary <path>       Install from local humoco-sync-server binary
+  --repo <owner/repo>   GitHub repository (default: Human-Money-Project/human-money-postbox)
+  --binary <path>       Install from local human-money-postbox binary
   --sha256 <path>       Optional SHA256SUMS file for --binary verification
-  --service-file <path> Optional path to humoco-sync.service
+  --service-file <path> Optional path to human-money-postbox.service
   --root <dir>          Install under custom root directory (for isolated tests)
   --non-interactive     Skip interactive domain / admin password / Caddy prompts
   --update              Update binary only (never touches config.toml or DB)
@@ -46,11 +46,11 @@ while [[ $# -gt 0 ]]; do
 done
 
 ROOT_PREFIX="${ROOT_PREFIX%/}"
-ETC_DIR="${ROOT_PREFIX}/etc/humoco-sync"
+ETC_DIR="${ROOT_PREFIX}/etc/human-money-postbox"
 CONF_FILE="${ETC_DIR}/config.toml"
-DATA_DIR="${ROOT_PREFIX}/var/lib/humoco-sync/data"
-BIN_DEST="${ROOT_PREFIX}/usr/local/bin/humoco-sync-server"
-SERVICE_DEST="${ROOT_PREFIX}/etc/systemd/system/humoco-sync.service"
+DATA_DIR="${ROOT_PREFIX}/var/lib/human-money-postbox/data"
+BIN_DEST="${ROOT_PREFIX}/usr/local/bin/human-money-postbox"
+SERVICE_DEST="${ROOT_PREFIX}/etc/systemd/system/human-money-postbox.service"
 CADDY_FILE="${ROOT_PREFIX}/etc/caddy/Caddyfile"
 
 if [[ -z "$ROOT_PREFIX" && "${EUID}" -ne 0 ]]; then
@@ -64,7 +64,7 @@ case "$(uname -m)" in
   *) echo "Unsupported CPU architecture: $(uname -m)" >&2; exit 1 ;;
 esac
 
-ASSET_NAME="humoco-sync-server-linux-${ARCH}"
+ASSET_NAME="human-money-postbox-linux-${ARCH}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -147,21 +147,21 @@ echo "Installed binary to ${BIN_DEST}"
 
 if [[ "$UPDATE_ONLY" -eq 1 ]]; then
   if [[ "$SKIP_SYSTEMD" -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
-    systemctl restart humoco-sync
-    echo "Restarted humoco-sync systemd service (config.toml and DB untouched)."
+    systemctl restart human-money-postbox
+    echo "Restarted human-money-postbox systemd service (config.toml and DB untouched)."
   fi
   exit 0
 fi
 
-if [[ "$SKIP_SYSTEMD" -eq 0 ]] && ! id -u humoco-sync >/dev/null 2>&1; then
-  useradd --system --home-dir /var/lib/humoco-sync --shell /usr/sbin/nologin humoco-sync
+if [[ "$SKIP_SYSTEMD" -eq 0 ]] && ! id -u humoco-postbox >/dev/null 2>&1; then
+  useradd --system --home-dir /var/lib/human-money-postbox --shell /usr/sbin/nologin humoco-postbox
 fi
 
 mkdir -p "$ETC_DIR" "$DATA_DIR" "$(dirname "$SERVICE_DEST")"
 chmod 0755 "$ETC_DIR"
 chmod 0700 "$DATA_DIR"
 if [[ "$SKIP_SYSTEMD" -eq 0 ]]; then
-  chown -R humoco-sync:humoco-sync "${ROOT_PREFIX}/var/lib/humoco-sync"
+  chown -R humoco-postbox:humoco-postbox "${ROOT_PREFIX}/var/lib/human-money-postbox"
 fi
 
 if [[ -f "$CONF_FILE" ]]; then
@@ -200,29 +200,29 @@ fi
 
 chmod 0600 "$CONF_FILE"
 if [[ "$SKIP_SYSTEMD" -eq 0 ]]; then
-  chown humoco-sync:humoco-sync "$CONF_FILE"
+  chown humoco-postbox:humoco-postbox "$CONF_FILE"
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -n "$SERVICE_SRC" && -f "$SERVICE_SRC" ]]; then
   cp "$SERVICE_SRC" "$SERVICE_DEST"
-elif [[ -f "./humoco-sync.service" ]]; then
-  cp "./humoco-sync.service" "$SERVICE_DEST"
-elif [[ -f "${SCRIPT_DIR}/../docker/humoco-sync.service" ]]; then
-  cp "${SCRIPT_DIR}/../docker/humoco-sync.service" "$SERVICE_DEST"
+elif [[ -f "./human-money-postbox.service" ]]; then
+  cp "./human-money-postbox.service" "$SERVICE_DEST"
+elif [[ -f "${SCRIPT_DIR}/../docker/human-money-postbox.service" ]]; then
+  cp "${SCRIPT_DIR}/../docker/human-money-postbox.service" "$SERVICE_DEST"
 else
   cat > "$SERVICE_DEST" <<'EOF'
 [Unit]
-Description=HuMoCo Sync Drop Server (Rust)
+Description=Human Money Postbox Server (Rust)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=humoco-sync
-Group=humoco-sync
-WorkingDirectory=/var/lib/humoco-sync
-ExecStart=/usr/local/bin/humoco-sync-server serve --config /etc/humoco-sync/config.toml
+User=humoco-postbox
+Group=humoco-postbox
+WorkingDirectory=/var/lib/human-money-postbox
+ExecStart=/usr/local/bin/human-money-postbox serve --config /etc/human-money-postbox/config.toml
 Restart=on-failure
 RestartSec=3
 UMask=0077
@@ -236,12 +236,12 @@ chmod 0644 "$SERVICE_DEST"
 
 if [[ "$SKIP_SYSTEMD" -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload
-  systemctl enable --now humoco-sync
+  systemctl enable --now human-money-postbox
   sleep 1
   if command -v curl >/dev/null 2>&1 && curl -fsS "http://127.0.0.1:8080/sync?info" >/dev/null 2>&1; then
     echo "Healthcheck passed: http://127.0.0.1:8080/sync?info"
   else
-    echo "Service started; check status via: systemctl status humoco-sync"
+    echo "Service started; check status via: systemctl status human-money-postbox"
   fi
 fi
 

@@ -1,4 +1,4 @@
-# HuMoCo Sync Service (`humoco-sync/php`)
+# Human Money Postbox (`human-money-postbox/php`)
 
 The **HuMoCo PHP Sync Service** is an ultra-lightweight, zero-dependency PHP script for privacy-preserving, zero-knowledge synchronization (backups, marketplace listings/media, contact cards, Web of Trust sync, async dual-delivery payments) and the **Phase-1 Blind Collision Lock Channel** (`N = 1` single server per voucher) in the decentralized **Human Money (HuMoCo)** ecosystem. It runs on ordinary PHP $\ge 8.1$ shared web hosting with zero database or daemon setup so anyone with simple webspace can contribute and prevent centralization. See [`../docs/OPERATOR_GUIDE.md`](../docs/OPERATOR_GUIDE.md) for backup, HA, and server-move instructions.
 
@@ -34,7 +34,7 @@ php/
 └── start-sync-server.sh # Local dev server runner (PHP >= 8.1)
 ```
 
-> **Safe Shared-Hoster Updates:** Build a release/update ZIP via `./scripts/build-php-release.sh` (or export `humoco-sync-update.zip` from `human-money-app`). Update ZIPs omit `config.php` and `.htaccess` so extracting over an existing webspace never overwrites live config, `.htaccess`, `members.*.php`, or `<data_dir>/.lock_key.php`. If `config.php` is missing or still uses the all-zero placeholder `admin_pubkey`, `sync.php` fails closed with HTTP `503`.
+> **Safe Shared-Hoster Updates:** Build a release/update ZIP via `./scripts/build-php-release.sh` (or export `postbox-update.zip` from `human-money-app`). Update ZIPs omit `config.php` and `.htaccess` so extracting over an existing webspace never overwrites live config, `.htaccess`, `members.*.php`, or `<data_dir>/.lock_key.php`. If `config.php` is missing or still uses the all-zero placeholder `admin_pubkey`, `sync.php` fails closed with HTTP `503`.
 
 `<data_dir>` contains:
 - `index.json`: Public catalog of published slots (`[{"id": "<pubkey64>", "channel": "<ch>", "mtime": <int>, "size": <int>, "etag": "<sha256>"}]`).

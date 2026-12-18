@@ -1,9 +1,9 @@
 [package]
-name = "humoco-sync-server"
+name = "human-money-postbox"
 version = "0.4.1"
 edition = "2021"
 license = "Apache-2.0"
-description = "High-performance Hybrid Rust Drop Server for HuMoCo (wire-compatible with humoco-sync PHP)"
+description = "High-performance Hybrid Rust Postbox Server for Human Money (wire-compatible with human-money-postbox PHP)"
 
 [dependencies]
 humoco-proto = { path = "../../humoco-proto" }

@@ -3,7 +3,7 @@
  * HuMoCo Lock Channel Handler (SPEC.md Section 6).
  * Strictly single-server (N = 1), pubkey-pinned Write-Once First-Write-Wins lock registry.
  *
- * Phase 1 (humoco-sync) intentionally uses strictly N = 1 (one fixed cooperative server per
+ * Phase 1 (human-money-postbox) intentionally uses strictly N = 1 (one fixed cooperative server per
  * voucher for groups/regions -- no custody, no zero-trust blockchain BFT). Outages degrade cleanly
  * to Offline-Yellow; server dishonesty is cryptographically exposed via EquivocationProof (and
  * double-spenders via Layer-1 SST V5). Multi-operator cells belong in Phase 2 (HMNN v2, ADR-001).

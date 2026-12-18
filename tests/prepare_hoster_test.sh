@@ -16,7 +16,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 [--out-dir /tmp/humoco-hoster-test] [--bin /path/to/humoco-sync-server]"
+      echo "Usage: $0 [--out-dir /tmp/humoco-hoster-test] [--bin /path/to/human-money-postbox]"
       exit 0
       ;;
     *)
@@ -27,9 +27,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$SERVER_BIN" ]]; then
-  SERVER_BIN="${ROOT_DIR}/rust/target/debug/humoco-sync-server"
+  SERVER_BIN="${ROOT_DIR}/rust/target/debug/human-money-postbox"
   if [[ ! -x "$SERVER_BIN" ]]; then
-    echo "Building humoco-sync-server (offline)..." >&2
+    echo "Building human-money-postbox (offline)..." >&2
     cargo build --offline --manifest-path "${ROOT_DIR}/rust/Cargo.toml" >&2
   fi
 fi

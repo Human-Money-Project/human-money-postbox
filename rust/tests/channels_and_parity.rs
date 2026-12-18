@@ -5,16 +5,16 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use ed25519_dalek::{Signer, SigningKey};
-use humoco_sync_server::build_router;
-use humoco_sync_server::config::{ChannelQuotaConfig, Config, ProfileConfig};
-use humoco_sync_server::crypto::{
+use human_money_postbox::build_router;
+use human_money_postbox::config::{ChannelQuotaConfig, Config, ProfileConfig};
+use human_money_postbox::crypto::{
     canonical_revocation_message, format_admin_put_config_message,
     format_admin_put_members_message, format_admin_put_revoke_message, format_admin_status_message,
     format_delete_account_message, parse_member_message, random_hex, sha256_hex, unix_now,
     RevocationNotice, RevocationReplacementTarget,
 };
-use humoco_sync_server::db::{ConditionalPrecondition, DbError};
-use humoco_sync_server::state::AppState;
+use human_money_postbox::db::{ConditionalPrecondition, DbError};
+use human_money_postbox::state::AppState;
 use tempfile::TempDir;
 
 #[tokio::test]
@@ -221,7 +221,7 @@ async fn test_1_wire_parity_and_delete_account() {
         .to_string();
 
     // Static GET + If-None-Match -> 304
-    let slot_url = format!("{}/humoco_sync_data/{}.card.bin", srv.base_url, friend_pk);
+    let slot_url = format!("{}/postbox_data/{}.card.bin", srv.base_url, friend_pk);
     let get_blob = srv.client.get(&slot_url).send().await.unwrap();
     assert_eq!(get_blob.status().as_u16(), 200);
     assert_eq!(
@@ -342,7 +342,7 @@ async fn test_1_wire_parity_and_delete_account() {
 
     let rev_json_resp = srv
         .client
-        .get(format!("{}/humoco_sync_data/revocation.json", srv.base_url))
+        .get(format!("{}/postbox_data/revocation.json", srv.base_url))
         .send()
         .await
         .unwrap();
@@ -1084,7 +1084,7 @@ async fn test_s04_static_lock_304_etag_members_capacity_and_fast_fail() {
     let q_str = humoco_proto::format_quarter(quarter).unwrap();
     let file_s = hex::encode(humoco_proto::derive_slot_file_id(&e0.slot, &lock_pub));
     let lock_url = format!(
-        "{}/humoco_sync_data/locks/{}/{}/{}.lock",
+        "{}/postbox_data/locks/{}/{}/{}.lock",
         srv.base_url,
         q_str,
         hex::encode(bucket),
@@ -1734,7 +1734,7 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
 
     let idx_exp: Vec<serde_json::Value> = srv
         .client
-        .get(format!("{}/humoco_sync_data/index.json", srv.base_url))
+        .get(format!("{}/postbox_data/index.json", srv.base_url))
         .send()
         .await
         .unwrap()
@@ -1772,7 +1772,7 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
     assert_eq!(
         srv.client
             .get(format!(
-                "{}/humoco_sync_data/{}.card_delta.bin",
+                "{}/postbox_data/{}.card_delta.bin",
                 srv.base_url, friend_pk
             ))
             .send()
@@ -1826,7 +1826,7 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
     assert_eq!(
         srv.client
             .get(format!(
-                "{}/humoco_sync_data/{}.media.bin",
+                "{}/postbox_data/{}.media.bin",
                 srv.base_url, fm_a_id
             ))
             .send()
@@ -1849,7 +1849,7 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
     assert_eq!(
         srv.client
             .get(format!(
-                "{}/humoco_sync_data/{}.media.bin",
+                "{}/postbox_data/{}.media.bin",
                 srv.base_url, fm_b_id
             ))
             .send()
@@ -1862,7 +1862,7 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
     assert_eq!(
         srv.client
             .get(format!(
-                "{}/humoco_sync_data/{}.media.bin",
+                "{}/postbox_data/{}.media.bin",
                 srv.base_url, f2_mid
             ))
             .send()
@@ -1947,7 +1947,7 @@ async fn test_audit_decisions_cluster2_auth_permissions_and_ttl() {
             .unwrap()
             .join("sub");
         let sub_db = sub_dir.join("perm_check.redb");
-        let _ = humoco_sync_server::db::SyncDb::open(&sub_db, "").unwrap();
+        let _ = human_money_postbox::db::SyncDb::open(&sub_db, "").unwrap();
         let dir_mode = std::fs::metadata(&sub_dir).unwrap().permissions().mode() & 0o777;
         let sub_db_mode = std::fs::metadata(&sub_db).unwrap().permissions().mode() & 0o777;
         assert_eq!(
@@ -2061,10 +2061,7 @@ async fn test_audit_decisions_cluster2_auth_permissions_and_ttl() {
     );
     assert_eq!(
         srv.client
-            .get(format!(
-                "{}/humoco_sync_data/{}.media.bin",
-                srv.base_url, c_mid
-            ))
+            .get(format!("{}/postbox_data/{}.media.bin", srv.base_url, c_mid))
             .send()
             .await
             .unwrap()
@@ -2094,10 +2091,7 @@ async fn test_audit_decisions_cluster2_auth_permissions_and_ttl() {
         .unwrap();
     assert_eq!(
         srv.client
-            .get(format!(
-                "{}/humoco_sync_data/{}.media.bin",
-                srv.base_url, m_mid
-            ))
+            .get(format!("{}/postbox_data/{}.media.bin", srv.base_url, m_mid))
             .send()
             .await
             .unwrap()
@@ -2110,10 +2104,7 @@ async fn test_audit_decisions_cluster2_auth_permissions_and_ttl() {
         .unwrap();
     assert_eq!(
         srv.client
-            .get(format!(
-                "{}/humoco_sync_data/{}.media.bin",
-                srv.base_url, m_mid
-            ))
+            .get(format!("{}/postbox_data/{}.media.bin", srv.base_url, m_mid))
             .send()
             .await
             .unwrap()
@@ -2146,7 +2137,7 @@ async fn test_audit_decisions_cluster2_auth_permissions_and_ttl() {
     .unwrap();
     db.set_user_status(
         &susp_pk,
-        humoco_sync_server::db::AccountStatus::Suspended,
+        human_money_postbox::db::AccountStatus::Suspended,
         now_u,
     )
     .unwrap();
@@ -2580,7 +2571,7 @@ async fn test_s04_static_lock_non_ascii_quarter_no_panic() {
     let get_res = srv
         .client
         .get(format!(
-            "{}/humoco_sync_data/locks/a%C3%A4%C3%A4%C3%A4/{}/{}.lock",
+            "{}/postbox_data/locks/a%C3%A4%C3%A4%C3%A4/{}/{}.lock",
             srv.base_url, dummy_hex, dummy_hex
         ))
         .send()
@@ -2591,7 +2582,7 @@ async fn test_s04_static_lock_non_ascii_quarter_no_panic() {
     let head_res = srv
         .client
         .head(format!(
-            "{}/humoco_sync_data/locks/%C3%A4%C3%A4%C3%A4a/{}/1.lock",
+            "{}/postbox_data/locks/%C3%A4%C3%A4%C3%A4a/{}/1.lock",
             srv.base_url, dummy_hex
         ))
         .send()
@@ -2812,7 +2803,7 @@ async fn test_delta_channels_inheritance_pruning_index_and_revocation_write_url(
         let static_get = srv
             .client
             .get(format!(
-                "{}/humoco_sync_data/{}.{}.bin",
+                "{}/postbox_data/{}.{}.bin",
                 srv.base_url, member_pk, ch
             ))
             .send()
@@ -2824,7 +2815,7 @@ async fn test_delta_channels_inheritance_pruning_index_and_revocation_write_url(
 
     let idx_json = srv
         .client
-        .get(format!("{}/humoco_sync_data/index.json", srv.base_url))
+        .get(format!("{}/postbox_data/index.json", srv.base_url))
         .send()
         .await
         .unwrap()
@@ -2868,7 +2859,7 @@ async fn test_delta_channels_inheritance_pruning_index_and_revocation_write_url(
         assert_eq!(
             srv.client
                 .get(format!(
-                    "{}/humoco_sync_data/{}.{}.bin",
+                    "{}/postbox_data/{}.{}.bin",
                     srv.base_url, member_pk, pruned_ch
                 ))
                 .send()
@@ -3191,7 +3182,7 @@ async fn test_companion_match_atomic_rollover_clears_delta() {
     let got_base = srv
         .client
         .get(format!(
-            "{}/humoco_sync_data/{}.backup.bin",
+            "{}/postbox_data/{}.backup.bin",
             srv.base_url, member_pk
         ))
         .send()
@@ -3203,7 +3194,7 @@ async fn test_companion_match_atomic_rollover_clears_delta() {
     let got_delta = srv
         .client
         .get(format!(
-            "{}/humoco_sync_data/{}.backup_delta.bin",
+            "{}/postbox_data/{}.backup_delta.bin",
             srv.base_url, member_pk
         ))
         .send()
@@ -3425,10 +3416,7 @@ async fn test_companion_match_reclaims_delta_quota_without_media_eviction() {
     // Media must still be present
     assert_eq!(
         srv.client
-            .get(format!(
-                "{}/humoco_sync_data/{}.media.bin",
-                srv.base_url, mid
-            ))
+            .get(format!("{}/postbox_data/{}.media.bin", srv.base_url, mid))
             .send()
             .await
             .unwrap()

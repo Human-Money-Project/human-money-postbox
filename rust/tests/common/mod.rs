@@ -6,10 +6,10 @@ use ed25519_dalek::{Signer, SigningKey};
 use rand::rngs::OsRng;
 use tempfile::TempDir;
 
-use humoco_sync_server::build_router;
-use humoco_sync_server::config::Config;
-use humoco_sync_server::crypto::{parse_member_message, random_hex, sha256_hex, unix_now};
-use humoco_sync_server::state::AppState;
+use human_money_postbox::build_router;
+use human_money_postbox::config::Config;
+use human_money_postbox::crypto::{parse_member_message, random_hex, sha256_hex, unix_now};
+use human_money_postbox::state::AppState;
 
 pub struct TestServer {
     pub base_url: String,
@@ -204,7 +204,7 @@ pub fn build_single_server_manifest(
     humoco_proto::AnchorManifest {
         server: signed_server_entry(
             "https://sync1.example/sync.php",
-            "https://sync1.example/humoco_sync_data",
+            "https://sync1.example/postbox_data",
             admin_sk,
             lock_pub,
         ),
@@ -263,7 +263,7 @@ pub async fn fetch_bound_ticket_signed(
 pub fn server_entry_for_test(srv: &TestServer, admin_sk: &SigningKey) -> humoco_proto::ServerEntry {
     signed_server_entry(
         format!("{}/sync.php", srv.base_url),
-        format!("{}/humoco_sync_data", srv.base_url),
+        format!("{}/postbox_data", srv.base_url),
         admin_sk,
         srv.state.db.lock_pubkey_bytes().unwrap(),
     )
@@ -323,8 +323,8 @@ pub fn issue_bound_ticket_for_test(
         .db
         .issue_genesis_ticket(
             &srv.state.config,
-            humoco_sync_server::locks::TicketCallerAuth::UnauthenticatedPow,
-            humoco_sync_server::locks::LockTicketRequest {
+            human_money_postbox::locks::TicketCallerAuth::UnauthenticatedPow,
+            human_money_postbox::locks::LockTicketRequest {
                 anchor_id,
                 retain_until_quarter: quarter,
                 bound_root_slot,
@@ -356,7 +356,7 @@ pub fn verify_selftest_report_sig(report: &serde_json::Value) {
         free_inodes
     );
     let checks_digest_hex = sha256_hex(checks_line.as_bytes());
-    let msg = humoco_sync_server::crypto::format_lock_selftest_signature_message(
+    let msg = human_money_postbox::crypto::format_lock_selftest_signature_message(
         runtime,
         checked_at,
         lock_pub,
@@ -364,7 +364,7 @@ pub fn verify_selftest_report_sig(report: &serde_json::Value) {
         &checks_digest_hex,
     );
     assert!(
-        humoco_sync_server::crypto::verify_ed25519_hex(
+        human_money_postbox::crypto::verify_ed25519_hex(
             lock_pub,
             report["sig"].as_str().unwrap(),
             msg.as_bytes(),

@@ -11,9 +11,9 @@ use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use tracing::{error, info};
 
-use humoco_sync_server::build_router;
-use humoco_sync_server::config::Config;
-use humoco_sync_server::crypto::{
+use human_money_postbox::build_router;
+use human_money_postbox::config::Config;
+use human_money_postbox::crypto::{
     canonical_revocation_message, format_admin_post_lock_selftest_message,
     format_admin_put_config_message, format_admin_put_lock_delegate_message,
     format_admin_put_members_message, format_admin_put_revoke_message, format_admin_status_message,
@@ -21,14 +21,14 @@ use humoco_sync_server::crypto::{
     leading_zero_bits, parse_member_message, random_hex, sha256_hex, unix_now, RevocationNotice,
     RevocationReplacementTarget,
 };
-use humoco_sync_server::locks::LockDelegation;
-use humoco_sync_server::state::AppState;
+use human_money_postbox::locks::LockDelegation;
+use human_money_postbox::state::AppState;
 
 #[derive(Parser)]
 #[command(
-    name = "humoco-sync-server",
+    name = "human-money-postbox",
     version,
-    about = "High-performance Hybrid Rust Drop Server for HuMoCo"
+    about = "High-performance Hybrid Rust Postbox Server for Human Money"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -287,7 +287,7 @@ async fn run_serve(config_opt: Option<PathBuf>, bind_override: Option<String>) -
         public_base_url = %cfg.server.public_base_url,
         enable_admin_app = cfg.mode.enable_admin_app,
         enable_public_registration = cfg.mode.enable_public_registration,
-        "humoco-sync-server listening"
+        "human-money-postbox listening"
     );
 
     if let Err(e) = axum::serve(
@@ -1071,7 +1071,7 @@ mod tests {
         let valid_pk = "a".repeat(64);
         // 1. README.md generate-config --data-dir CLI flag must parse
         let parsed = Cli::try_parse_from([
-            "humoco-sync-server",
+            "human-money-postbox",
             "generate-config",
             "--admin-pubkey",
             &valid_pk,

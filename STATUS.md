@@ -1,10 +1,10 @@
-# Project Status: `humoco-sync`
+# Project Status: `human-money-postbox`
 
 **Version:** `v0.4.1`  
 **Last Updated:** 2026-12-15
 
 ## Overview
-`humoco-sync` is the 6th repository in the HuMoCo ecosystem, housing both the lightweight PHP sync script (`php/`) and the high-performance Rust sync daemon (`rust/humoco-sync-server`), unified under [`SPEC.md`](SPEC.md) and verified by a shared blackbox integration test suite (`tests/run.sh`). Phase-1 Layer-2 Sync-Locks use strictly single-server (`N = 1`) static pubkey-pinned locks (pure Write-Once First-Write-Wins) with pubkey-based domain relocation and zero committees.
+`human-money-postbox` (formerly `humoco-sync`) is the 6th repository in the HuMoCo ecosystem, housing both the lightweight PHP Postbox script (`php/`) and the high-performance Rust Postbox daemon (`rust/human-money-postbox`), unified under [`SPEC.md`](SPEC.md) and verified by a shared blackbox integration test suite (`tests/run.sh`). Phase-1 Layer-2 Sync-Locks use strictly single-server (`N = 1`) static pubkey-pinned locks (pure Write-Once First-Write-Wins) with pubkey-based domain relocation and zero committees.
 
 ## Task Progress
 

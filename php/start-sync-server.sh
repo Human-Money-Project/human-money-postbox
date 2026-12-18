@@ -3,7 +3,7 @@
 # HuMoCo Lokaler Sync-Server (Development & Testing)
 # ==============================================================================
 # Startet einen lokalen PHP-Webserver im Verzeichnis dieses Skripts.
-# Hier können die Dateien aus "humoco-sync-setup.zip" oder config.php
+# Hier können die Dateien aus "postbox-setup.zip" oder config.php
 # direkt abgelegt und mit der HuMoCo-App getestet werden.
 # ==============================================================================
 

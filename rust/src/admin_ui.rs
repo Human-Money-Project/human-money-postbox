@@ -195,7 +195,7 @@ async fn admin_dashboard(
             "Admin Setup Required",
             &state.config.mode.service_name,
             &state.config.mode.operator_contact,
-            r#"<div class="card"><h2>Admin Dashboard Locked</h2><p class="muted">Configure <code>security.admin_token_hash</code> in <code>config.toml</code> (generate via <code>humoco-sync-server hash-token</code>).</p></div>"#,
+            r#"<div class="card"><h2>Admin Dashboard Locked</h2><p class="muted">Configure <code>security.admin_token_hash</code> in <code>config.toml</code> (generate via <code>human-money-postbox hash-token</code>).</p></div>"#,
             860,
         );
         return admin_html_response(StatusCode::SERVICE_UNAVAILABLE, html, &nonce);

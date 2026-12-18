@@ -1,9 +1,9 @@
-# 🤖 HuMoCo Sync Universal Audit & Improvement Loop
+# 🤖 Human Money Postbox Universal Audit & Improvement Loop
 
 > **Credo:** *"Trust people, verify math."*  
 > **Doctrine:** *"Open-minded review, root-cause fixes, zero blind deletions — 100% coverage with persistent memory."*
 
-This directory contains the self-orchestrating AI quality and security review system for `humoco-sync`. It combines an open-ended adversarial/hygiene audit, an active falsifier gate, root-cause KISS plan refinement, and two explicit operating modes (`INTERACTIVE` and `AUTONOMOUS`) backed by a persistent coverage ledger.
+This directory contains the self-orchestrating AI quality and security review system for `human-money-postbox`. It combines an open-ended adversarial/hygiene audit, an active falsifier gate, root-cause KISS plan refinement, and two explicit operating modes (`INTERACTIVE` and `AUTONOMOUS`) backed by a persistent coverage ledger.
 
 ---
 

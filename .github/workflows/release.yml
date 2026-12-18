@@ -32,10 +32,10 @@ jobs:
             linker: aarch64-linux-musl-gcc
             pkg: gcc-aarch64-linux-musl
     steps:
-      - name: Checkout humoco-sync
+      - name: Checkout human-money-postbox
         uses: actions/checkout@v4
         with:
-          path: humoco-sync
+          path: human-money-postbox
 
       - name: Checkout sibling humoco-proto
         uses: actions/checkout@v4
@@ -61,34 +61,34 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            humoco-sync/rust/target
-          key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('humoco-sync/rust/Cargo.lock') }}
+            human-money-postbox/rust/target
+          key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('human-money-postbox/rust/Cargo.lock') }}
 
-      - name: Build static humoco-sync-server
-        working-directory: humoco-sync/rust
+      - name: Build static human-money-postbox
+        working-directory: human-money-postbox/rust
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.linker }}
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.linker }}
         run: |
           cargo build --release --locked --target ${{ matrix.target }}
           mkdir -p ../../artifacts
-          cp target/${{ matrix.target }}/release/humoco-sync-server ../../artifacts/humoco-sync-server-linux-${{ matrix.arch }}
+          cp target/${{ matrix.target }}/release/human-money-postbox ../../artifacts/human-money-postbox-linux-${{ matrix.arch }}
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
         with:
           name: binary-${{ matrix.arch }}
-          path: artifacts/humoco-sync-server-linux-${{ matrix.arch }}
+          path: artifacts/human-money-postbox-linux-${{ matrix.arch }}
 
   package-and-release:
     name: Package Assets & Publish Release
     needs: [build-binaries]
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout humoco-sync
+      - name: Checkout human-money-postbox
         uses: actions/checkout@v4
         with:
-          path: humoco-sync
+          path: human-money-postbox
 
       - name: Download built binaries
         uses: actions/download-artifact@v4
@@ -100,12 +100,12 @@ jobs:
       - name: Build PHP release archive and SHA256SUMS
         run: |
           mkdir -p release-assets
-          cp downloaded/humoco-sync-server-linux-* release-assets/
-          chmod 0755 release-assets/humoco-sync-server-linux-*
-          bash humoco-sync/scripts/build-php-release.sh release-assets/humoco-sync-php.zip
+          cp downloaded/human-money-postbox-linux-* release-assets/
+          chmod 0755 release-assets/human-money-postbox-linux-*
+          bash human-money-postbox/scripts/build-php-release.sh release-assets/human-money-postbox-php.zip
           (
             cd release-assets
-            sha256sum humoco-sync-server-linux-* humoco-sync-php.zip > SHA256SUMS
+            sha256sum human-money-postbox-linux-* human-money-postbox-php.zip > SHA256SUMS
           )
 
       - name: Upload combined release assets artifact
@@ -124,10 +124,10 @@ jobs:
     name: Build & Push Multi-Arch Docker Image
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout humoco-sync
+      - name: Checkout human-money-postbox
         uses: actions/checkout@v4
         with:
-          path: humoco-sync
+          path: human-money-postbox
 
       - name: Checkout sibling humoco-proto
         uses: actions/checkout@v4
@@ -155,18 +155,18 @@ jobs:
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
-            echo "tags=ghcr.io/human-money-project/humoco-sync:latest,ghcr.io/human-money-project/humoco-sync:${TAG}" >> "$GITHUB_OUTPUT"
+            echo "tags=ghcr.io/human-money-project/human-money-postbox:latest,ghcr.io/human-money-project/human-money-postbox:${TAG}" >> "$GITHUB_OUTPUT"
           elif [[ -n "${{ github.event.inputs.tag }}" ]]; then
-            echo "tags=ghcr.io/human-money-project/humoco-sync:${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+            echo "tags=ghcr.io/human-money-project/human-money-postbox:${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
           else
-            echo "tags=ghcr.io/human-money-project/humoco-sync:edge" >> "$GITHUB_OUTPUT"
+            echo "tags=ghcr.io/human-money-project/human-money-postbox:edge" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build and push multi-arch image
         uses: docker/build-push-action@v6
         with:
-          context: humoco-sync
-          file: humoco-sync/Dockerfile
+          context: human-money-postbox
+          file: human-money-postbox/Dockerfile
           build-contexts: |
             humoco-proto=./humoco-proto
           platforms: linux/amd64,linux/arm64

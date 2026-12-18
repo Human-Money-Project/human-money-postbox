@@ -1,6 +1,6 @@
 <?php
 /**
- * HuMoCo Sync-Dienst – Hardened Privacy-Preserving HTTP Sync v1.2.0 (Multi-Channel + Lock Channel)
+ * Human Money Postbox – Hardened Privacy-Preserving HTTP Sync & Lock v1.2.0 (Multi-Channel + Lock Channel)
  *
  * Requirements: PHP >= 8.1 with ext-sodium and hash('sha3-256'), zero database, zero Composer.
  * Strictly enforces 64-hex lowercase Ed25519 signatures, 1-inode rate limiting,
@@ -57,7 +57,7 @@ if (PHP_SAPI === 'cli-server') {
 if (!is_file($configFile)) {
     http_response_code(503);
     header('Content-Type: text/plain; charset=utf-8');
-    echo "HuMoCo Sync is not configured yet: copy config.example.php to config.php and configure admin_pubkey and data_dir.\n";
+    echo "Human Money Postbox is not configured yet: copy config.example.php to config.php and configure admin_pubkey and data_dir.\n";
     exit;
 }
 
@@ -73,7 +73,7 @@ $cfgAdminPub = (isset($config['admin_pubkey']) && is_string($config['admin_pubke
 if (preg_match('/\A[0-9a-f]{64}\z/', $cfgAdminPub) !== 1 || $cfgAdminPub === str_repeat('0', 64)) {
     http_response_code(503);
     header('Content-Type: text/plain; charset=utf-8');
-    echo "HuMoCo Sync configuration invalid: set a non-zero 64-hex admin_pubkey in config.php.\n";
+    echo "Human Money Postbox configuration invalid: set a non-zero 64-hex admin_pubkey in config.php.\n";
     exit;
 }
 
@@ -1446,7 +1446,7 @@ if ($method === 'GET' && empty($_GET) && sync_accept_allows_html()) {
     }
 
     $trustedShortUrl = sync_resolve_trusted_short_url($config, $state, $dataDir);
-    $bodyHtml = '<div class="card"><h2>HuMoCo Sync Service</h2><p class="muted">Use this zero-knowledge sync server in the Human Money App to exchange encrypted vouchers, contacts, backups, and messages.</p>';
+    $bodyHtml = '<div class="card"><h2>Human Money Postbox</h2><p class="muted">Use this zero-knowledge postbox server in the Human Money App to exchange encrypted vouchers, contacts, backups, and messages.</p>';
     if ($trustedShortUrl !== null) {
         $escUrl = htmlspecialchars($trustedShortUrl, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         $deepLink = 'humoco://sync?url=' . rawurlencode($trustedShortUrl);
@@ -1458,7 +1458,7 @@ if ($method === 'GET' && empty($_GET) && sync_accept_allows_html()) {
     }
     $bodyHtml .= '</div>';
 
-    $html = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>HuMoCo Sync Service</title>\n<style>:root{--bg:#0f172a;--card:#1e293b;--muted:#94a3b8;--text:#f8fafc;--acc:#38bdf8;--border:#334155;}*{box-sizing:border-box;}body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);line-height:1.5;}.wrap{max-width:680px;margin:2rem auto;padding:0 1rem;}.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1.25rem;}.btn{display:inline-block;margin-top:.85rem;padding:.6rem 1rem;background:var(--acc);color:#062033;font-weight:600;border-radius:8px;text-decoration:none;}.muted{color:var(--muted);font-size:.9rem;}code{background:#0b1220;padding:.1rem .35rem;border-radius:4px;word-break:break-all;}</style>\n</head>\n<body><div class=\"wrap\"><h1>HuMoCo Sync Service</h1>{$bodyHtml}</div></body>\n</html>";
+    $html = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Human Money Postbox</title>\n<style>:root{--bg:#0f172a;--card:#1e293b;--muted:#94a3b8;--text:#f8fafc;--acc:#38bdf8;--border:#334155;}*{box-sizing:border-box;}body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);line-height:1.5;}.wrap{max-width:680px;margin:2rem auto;padding:0 1rem;}.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1.25rem;}.btn{display:inline-block;margin-top:.85rem;padding:.6rem 1rem;background:var(--acc);color:#062033;font-weight:600;border-radius:8px;text-decoration:none;}.muted{color:var(--muted);font-size:.9rem;}code{background:#0b1220;padding:.1rem .35rem;border-radius:4px;word-break:break-all;}</style>\n</head>\n<body><div class=\"wrap\"><h1>Human Money Postbox</h1>{$bodyHtml}</div></body>\n</html>";
 
     sync_respond(200, $lockFp, $html, array_merge($commonHeaders, [
         'Content-Type'            => 'text/html; charset=utf-8',

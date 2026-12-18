@@ -8,7 +8,7 @@
 
 Automated AI security auditors often evaluate backend HTTP/storage servers using generic web-API or centralized database heuristics (e.g., assuming user accounts own plaintext data on the server, expecting session-authenticated reads, or treating unauthenticated lock submission endpoints as missing auth).
 
-In **`humoco-sync`**, the security model is a **100% blind, zero-knowledge encrypted drop and blind collision lock registry** implemented in wire parity across `php/` and `rust/`:
+In **`human-money-postbox`** (formerly `humoco-sync`), the security model is a **100% blind, zero-knowledge encrypted drop and blind collision lock registry** implemented in wire parity across `php/` and `rust/`:
 * **Zero Plaintext Knowledge:** Client slots (`card`, `card_delta`, `wot`, `backup`, `backup_delta`, `post`), media blobs, and 701-byte `LockEntry` records carry zero unencrypted amounts, currencies, identities, or PII.
 * **Two Wire-Equivalent Runtimes (`SPEC.md`):** Shared-hosting PHP ($\ge 8.1$) and the `#![forbid(unsafe_code)]` Rust daemon (`redb` + `axum`) share one canonical HTTP wire specification and must stay parity-aligned without legacy compatibility branches.
 * **Byzantine Lock Safety vs. Static Public Reads:** Public static reads maximize scalability and caching while write-once lock admission, anti-amnesia self-freeze, and `EquivocationProof` deterrence (`SyncLocksLaw2.tla`) defend against server equivocation and rollback under strictly `N = 1` single-server Phase-1 Sync-Locks.

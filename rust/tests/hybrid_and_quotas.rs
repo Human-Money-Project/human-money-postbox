@@ -4,12 +4,12 @@ use common::*;
 use std::collections::BTreeMap;
 
 use ed25519_dalek::Signer;
-use humoco_sync_server::config::{ChannelQuotaConfig, ProfileConfig};
-use humoco_sync_server::crypto::{
+use human_money_postbox::config::{ChannelQuotaConfig, ProfileConfig};
+use human_money_postbox::crypto::{
     format_admin_put_members_message, format_delete_account_message, random_hex, sha256_hex,
     unix_now,
 };
-use humoco_sync_server::db::{AccountStatus, ConditionalPrecondition};
+use human_money_postbox::db::{AccountStatus, ConditionalPrecondition};
 
 #[tokio::test]
 async fn test_2_hybrid_isolation_and_index_json_privacy() {
@@ -91,7 +91,7 @@ async fn test_2_hybrid_isolation_and_index_json_privacy() {
     // index.json must contain ONLY Friend A's card, never User B, never media
     let idx: Vec<serde_json::Value> = srv
         .client
-        .get(format!("{}/humoco_sync_data/index.json", srv.base_url))
+        .get(format!("{}/postbox_data/index.json", srv.base_url))
         .send()
         .await
         .unwrap()
@@ -106,7 +106,7 @@ async fn test_2_hybrid_isolation_and_index_json_privacy() {
     assert_eq!(
         srv.client
             .get(format!(
-                "{}/humoco_sync_data/{}.card.bin",
+                "{}/postbox_data/{}.card.bin",
                 srv.base_url, public_pk
             ))
             .send()
@@ -143,7 +143,7 @@ async fn test_2_hybrid_isolation_and_index_json_privacy() {
     assert_eq!(
         srv.client
             .get(format!(
-                "{}/humoco_sync_data/{}.card.bin",
+                "{}/postbox_data/{}.card.bin",
                 srv.base_url, friend_pk
             ))
             .send()
@@ -155,7 +155,7 @@ async fn test_2_hybrid_isolation_and_index_json_privacy() {
     );
     let idx_after: Vec<serde_json::Value> = srv
         .client
-        .get(format!("{}/humoco_sync_data/index.json", srv.base_url))
+        .get(format!("{}/postbox_data/index.json", srv.base_url))
         .send()
         .await
         .unwrap()
@@ -184,7 +184,7 @@ async fn test_2_hybrid_isolation_and_index_json_privacy() {
     assert_eq!(
         srv.client
             .get(format!(
-                "{}/humoco_sync_data/{}.card.bin",
+                "{}/postbox_data/{}.card.bin",
                 srv.base_url, public_pk
             ))
             .send()
@@ -197,10 +197,7 @@ async fn test_2_hybrid_isolation_and_index_json_privacy() {
     let mid_b = sha256_hex(b"public-card");
     assert_eq!(
         srv.client
-            .get(format!(
-                "{}/humoco_sync_data/{}.media.bin",
-                srv.base_url, mid_b
-            ))
+            .get(format!("{}/postbox_data/{}.media.bin", srv.base_url, mid_b))
             .send()
             .await
             .unwrap()
@@ -635,7 +632,7 @@ async fn test_s03_nonce_boundary_and_public_account_integrity() {
     // 1. SYNC-S03-01: Nonce replay MUST fail at exact expiry boundary (exp == now_secs)
     let nonce = random_hex(16);
     assert!(db.check_and_consume_nonce(&nonce, now).unwrap());
-    let exp = now + humoco_sync_server::crypto::NONCE_TTL_SECS;
+    let exp = now + human_money_postbox::crypto::NONCE_TTL_SECS;
     db.run_maintenance(&srv.state.config, exp).unwrap();
     assert!(
         !db.check_and_consume_nonce(&nonce, exp).unwrap(),
@@ -702,7 +699,7 @@ async fn test_s03_nonce_boundary_and_public_account_integrity() {
     assert!(
         matches!(
             pow_err,
-            humoco_sync_server::db::DbError::Http { status: 409, .. }
+            human_money_postbox::db::DbError::Http { status: 409, .. }
         ),
         "Expected 409 for duplicate public registration, got {pow_err:?}"
     );
@@ -768,7 +765,7 @@ async fn test_s03_nonce_boundary_and_public_account_integrity() {
     .unwrap();
     db.set_user_status(
         &suspended_pk,
-        humoco_sync_server::db::AccountStatus::Suspended,
+        human_money_postbox::db::AccountStatus::Suspended,
         now,
     )
     .unwrap();
@@ -787,7 +784,7 @@ async fn test_s03_nonce_boundary_and_public_account_integrity() {
     assert!(
         matches!(
             susp_open_err,
-            humoco_sync_server::db::DbError::Http { status: 403, .. }
+            human_money_postbox::db::DbError::Http { status: 403, .. }
         ),
         "Suspended account must NOT reactivate via open gate, got {susp_open_err:?}"
     );
@@ -796,7 +793,7 @@ async fn test_s03_nonce_boundary_and_public_account_integrity() {
             .unwrap()
             .unwrap()
             .status,
-        humoco_sync_server::db::AccountStatus::Suspended
+        human_money_postbox::db::AccountStatus::Suspended
     );
 
     // 4. SYNC-S03-03: Redeem code protections (suspended blocked, downgrade blocked, timed->unlimited protected)
@@ -811,7 +808,7 @@ async fn test_s03_nonce_boundary_and_public_account_integrity() {
     assert!(
         matches!(
             susp_code_err,
-            humoco_sync_server::db::DbError::Http { status: 403, .. }
+            human_money_postbox::db::DbError::Http { status: 403, .. }
         ),
         "Suspended account must NOT redeem code, got {susp_code_err:?}"
     );
@@ -822,7 +819,7 @@ async fn test_s03_nonce_boundary_and_public_account_integrity() {
     assert!(
         matches!(
             downgrade_code_err,
-            humoco_sync_server::db::DbError::Http { status: 409, .. }
+            human_money_postbox::db::DbError::Http { status: 409, .. }
         ),
         "Invite code must NOT downgrade active pro user, got {downgrade_code_err:?}"
     );
@@ -860,7 +857,7 @@ async fn test_s03_nonce_boundary_and_public_account_integrity() {
     assert!(
         matches!(
             perm_err,
-            humoco_sync_server::db::DbError::Http { status: 409, .. }
+            human_money_postbox::db::DbError::Http { status: 409, .. }
         ),
         "Timed pro code must NOT overwrite permanent pro valid_until=None, got {perm_err:?}"
     );
@@ -969,13 +966,13 @@ async fn test_s03_suspended_pool_isolation_empty_put_and_hybrid_prune() {
     // Suspend pro_pk & hybrid_pk
     db.set_user_status(
         &pro_pk,
-        humoco_sync_server::db::AccountStatus::Suspended,
+        human_money_postbox::db::AccountStatus::Suspended,
         now + 1,
     )
     .unwrap();
     db.set_user_status(
         &hybrid_pk,
-        humoco_sync_server::db::AccountStatus::Suspended,
+        human_money_postbox::db::AccountStatus::Suspended,
         now + 1,
     )
     .unwrap();
@@ -1012,7 +1009,7 @@ async fn test_s03_suspended_pool_isolation_empty_put_and_hybrid_prune() {
     assert!(
         matches!(
             evict_err,
-            humoco_sync_server::db::DbError::Http { status: 507, .. }
+            human_money_postbox::db::DbError::Http { status: 507, .. }
         ),
         "Free user must receive 507 instead of evicting suspended pro media, got {evict_err:?}"
     );
@@ -1024,7 +1021,7 @@ async fn test_s03_suspended_pool_isolation_empty_put_and_hybrid_prune() {
     );
     db.set_user_status(
         &pro_pk,
-        humoco_sync_server::db::AccountStatus::Active,
+        human_money_postbox::db::AccountStatus::Active,
         now + 2,
     )
     .unwrap();
@@ -1049,7 +1046,7 @@ async fn test_s03_suspended_pool_isolation_empty_put_and_hybrid_prune() {
     assert!(
         matches!(
             empty_slot_err,
-            humoco_sync_server::db::DbError::Http { status: 400, .. }
+            human_money_postbox::db::DbError::Http { status: 400, .. }
         ),
         "Empty put_slot must return 400, got {empty_slot_err:?}"
     );
@@ -1066,7 +1063,7 @@ async fn test_s03_suspended_pool_isolation_empty_put_and_hybrid_prune() {
     assert!(
         matches!(
             empty_media_err,
-            humoco_sync_server::db::DbError::Http { status: 400, .. }
+            human_money_postbox::db::DbError::Http { status: 400, .. }
         ),
         "Empty put_media must return 400, got {empty_media_err:?}"
     );
@@ -1089,7 +1086,7 @@ async fn test_s03_suspended_pool_isolation_empty_put_and_hybrid_prune() {
     );
     db.set_user_status(
         &hybrid_pk,
-        humoco_sync_server::db::AccountStatus::Active,
+        human_money_postbox::db::AccountStatus::Active,
         now + 4,
     )
     .unwrap();
@@ -1239,7 +1236,7 @@ async fn test_s03_lock_disabled_capability_ttl_expiry_and_profile_safety() {
         .unwrap_err();
     assert!(matches!(
         stale_im_err,
-        humoco_sync_server::db::DbError::Http { status: 412, .. }
+        human_money_postbox::db::DbError::Http { status: 412, .. }
     ));
 
     db.put_slot(
@@ -1260,7 +1257,7 @@ async fn test_s03_lock_disabled_capability_ttl_expiry_and_profile_safety() {
         .unwrap_err();
     assert!(matches!(
         missing_prof_err,
-        humoco_sync_server::db::DbError::Http { status: 500, .. }
+        human_money_postbox::db::DbError::Http { status: 500, .. }
     ));
 }
 
@@ -1316,13 +1313,13 @@ async fn test_s03_suspended_media_ttl_enforcement() {
     // Suspend both users
     db.set_user_status(
         &free_pk,
-        humoco_sync_server::db::AccountStatus::Suspended,
+        human_money_postbox::db::AccountStatus::Suspended,
         now,
     )
     .unwrap();
     db.set_user_status(
         &pro_pk,
-        humoco_sync_server::db::AccountStatus::Suspended,
+        human_money_postbox::db::AccountStatus::Suspended,
         now,
     )
     .unwrap();
@@ -1375,7 +1372,7 @@ async fn test_s03_suspended_media_ttl_enforcement() {
         1,
         "run_maintenance must prune Suspended free expired media and keep Suspended pro media"
     );
-    db.set_user_status(&pro_pk, humoco_sync_server::db::AccountStatus::Active, now)
+    db.set_user_status(&pro_pk, human_money_postbox::db::AccountStatus::Active, now)
         .unwrap();
     assert!(
         db.get_media_blob(base_cfg, &m_pro, now).unwrap().is_some(),
@@ -1395,7 +1392,7 @@ async fn test_s03_admin_config_overrides_applied_across_all_db_paths() {
     cfg.mode.registration_gates = vec!["open".to_string(), "code".to_string()];
     cfg.profiles.insert(
         "starter_backup".to_string(),
-        humoco_sync_server::config::ProfileConfig {
+        human_money_postbox::config::ProfileConfig {
             display_name: "Starter Backup".to_string(),
             max_total_bytes: 15 * 1024 * 1024, // 15 MiB (< default 25 MiB friends, > 10 MiB overridden friends)
             is_free_pool: false,
@@ -1403,7 +1400,7 @@ async fn test_s03_admin_config_overrides_applied_across_all_db_paths() {
             channels: std::collections::BTreeMap::from([
                 (
                     "card".to_string(),
-                    humoco_sync_server::config::ChannelQuotaConfig {
+                    human_money_postbox::config::ChannelQuotaConfig {
                         max_bytes: 524_288,
                         ttl_days: 90,
                         max_user_count: None,
@@ -1412,7 +1409,7 @@ async fn test_s03_admin_config_overrides_applied_across_all_db_paths() {
                 ),
                 (
                     "backup".to_string(),
-                    humoco_sync_server::config::ChannelQuotaConfig {
+                    human_money_postbox::config::ChannelQuotaConfig {
                         max_bytes: 524_288,
                         ttl_days: 90,
                         max_user_count: None,
@@ -1436,7 +1433,7 @@ async fn test_s03_admin_config_overrides_applied_across_all_db_paths() {
 
     // Override admin_app_profile ("friends") to 200 MiB (> pro's 100 MiB).
     // Now effective chosen_prof for dual_pk is "friends" (card TTL 0 = infinite, media TTL 90d).
-    db.set_admin_config_overrides(&humoco_sync_server::db::AdminConfigOverrides {
+    db.set_admin_config_overrides(&human_money_postbox::db::AdminConfigOverrides {
         max_total_storage_mb: 2048,
         max_members: 300,
         max_user_storage_mb: 200,
@@ -1520,7 +1517,7 @@ async fn test_s03_admin_config_overrides_applied_across_all_db_paths() {
         .redeem_code_for_pubkey(base_cfg, &reg_friends_pk, &pro_codes[0].code, now)
         .unwrap_err();
     assert!(
-        matches!(err, humoco_sync_server::db::DbError::Http { status: 409, .. }),
+        matches!(err, human_money_postbox::db::DbError::Http { status: 409, .. }),
         "redeem_code_for_pubkey must block downgrade from 200 MiB effective friends to 100 MiB pro, got {err:?}"
     );
 
@@ -1541,7 +1538,7 @@ async fn test_s03_admin_config_overrides_applied_across_all_db_paths() {
         now,
     )
     .unwrap();
-    db.set_admin_config_overrides(&humoco_sync_server::db::AdminConfigOverrides {
+    db.set_admin_config_overrides(&human_money_postbox::db::AdminConfigOverrides {
         max_total_storage_mb: 2048,
         max_members: 300,
         max_user_storage_mb: 10, // lowers friends to 10 MiB < starter_backup 15 MiB
@@ -1768,7 +1765,7 @@ async fn test_s09_f4_hybrid_admin_vs_registered_media_and_index_json() {
     assert_eq!(
         srv.client
             .get(format!(
-                "{}/humoco_sync_data/{}.media.bin",
+                "{}/postbox_data/{}.media.bin",
                 srv.base_url, friend_media_id
             ))
             .send()
@@ -1807,7 +1804,7 @@ async fn test_s09_f4_hybrid_admin_vs_registered_media_and_index_json() {
     assert_eq!(
         srv.client
             .get(format!(
-                "{}/humoco_sync_data/{}.media.bin",
+                "{}/postbox_data/{}.media.bin",
                 srv.base_url, friend_media_id
             ))
             .send()
@@ -1821,7 +1818,7 @@ async fn test_s09_f4_hybrid_admin_vs_registered_media_and_index_json() {
     assert_eq!(
         srv.client
             .get(format!(
-                "{}/humoco_sync_data/{}.card.bin",
+                "{}/postbox_data/{}.card.bin",
                 srv.base_url, friend_pk
             ))
             .send()
@@ -1852,7 +1849,7 @@ async fn test_s09_f4_hybrid_admin_vs_registered_media_and_index_json() {
     assert_eq!(
         srv.client
             .get(format!(
-                "{}/humoco_sync_data/{}.media.bin",
+                "{}/postbox_data/{}.media.bin",
                 srv.base_url, free_media_id
             ))
             .send()
@@ -1866,7 +1863,7 @@ async fn test_s09_f4_hybrid_admin_vs_registered_media_and_index_json() {
     // index.json must include friend's card slot and exclude registered wot slot & all media blobs
     let idx_resp = srv
         .client
-        .get(format!("{}/humoco_sync_data/index.json", srv.base_url))
+        .get(format!("{}/postbox_data/index.json", srv.base_url))
         .send()
         .await
         .unwrap();
@@ -2127,7 +2124,7 @@ async fn test_s09_f4_suspended_http_matrix_and_self_delete() {
     assert_eq!(
         srv.client
             .get(format!(
-                "{}/humoco_sync_data/{}.card.bin",
+                "{}/postbox_data/{}.card.bin",
                 srv.base_url, susp_pk
             ))
             .send()
@@ -2140,7 +2137,7 @@ async fn test_s09_f4_suspended_http_matrix_and_self_delete() {
     assert_eq!(
         srv.client
             .get(format!(
-                "{}/humoco_sync_data/{}.media.bin",
+                "{}/postbox_data/{}.media.bin",
                 srv.base_url, susp_media_id
             ))
             .send()
@@ -2188,7 +2185,7 @@ async fn test_s09_f4_redeem_codes_expiry_exhaustion_and_http_errors() {
         .unwrap_err();
     assert!(matches!(
         exp_err,
-        humoco_sync_server::db::DbError::Http { status: 410, .. }
+        human_money_postbox::db::DbError::Http { status: 410, .. }
     ));
 
     let one_use = srv
@@ -2218,21 +2215,21 @@ async fn test_s09_f4_redeem_codes_expiry_exhaustion_and_http_errors() {
         .unwrap_err();
     assert!(matches!(
         conflict_err,
-        humoco_sync_server::db::DbError::Http { status: 409, .. }
+        human_money_postbox::db::DbError::Http { status: 409, .. }
     ));
     assert!(matches!(
         srv.state
             .db
             .redeem_code_for_pubkey(&srv.state.config, &pro_pk, "NO-SUCH-CODE", now)
             .unwrap_err(),
-        humoco_sync_server::db::DbError::Http { status: 404, .. }
+        human_money_postbox::db::DbError::Http { status: 404, .. }
     ));
     assert!(matches!(
         srv.state
             .db
             .redeem_code_for_pubkey(&srv.state.config, &pro_pk, "   ", now)
             .unwrap_err(),
-        humoco_sync_server::db::DbError::Http { status: 400, .. }
+        human_money_postbox::db::DbError::Http { status: 400, .. }
     ));
 
     let bad_redeem_http = srv
@@ -2322,7 +2319,7 @@ async fn test_s09_f4_tight_global_storage_and_free_pool_eviction() {
         srv_pool
             .client
             .get(format!(
-                "{}/humoco_sync_data/{}.media.bin",
+                "{}/postbox_data/{}.media.bin",
                 srv_pool.base_url, free_id1
             ))
             .send()
@@ -2348,7 +2345,7 @@ async fn test_s09_f4_tight_global_storage_and_free_pool_eviction() {
         srv_pool
             .client
             .get(format!(
-                "{}/humoco_sync_data/{}.media.bin",
+                "{}/postbox_data/{}.media.bin",
                 srv_pool.base_url, free_id1
             ))
             .send()
@@ -2363,7 +2360,7 @@ async fn test_s09_f4_tight_global_storage_and_free_pool_eviction() {
         srv_pool
             .client
             .get(format!(
-                "{}/humoco_sync_data/{}.media.bin",
+                "{}/postbox_data/{}.media.bin",
                 srv_pool.base_url, pro_id1
             ))
             .send()
@@ -2390,7 +2387,7 @@ async fn test_s09_f4_tight_global_storage_and_free_pool_eviction() {
         srv_pool
             .client
             .get(format!(
-                "{}/humoco_sync_data/{}.media.bin",
+                "{}/postbox_data/{}.media.bin",
                 srv_pool.base_url, pro_id1
             ))
             .send()
@@ -2404,7 +2401,7 @@ async fn test_s09_f4_tight_global_storage_and_free_pool_eviction() {
         srv_pool
             .client
             .get(format!(
-                "{}/humoco_sync_data/{}.media.bin",
+                "{}/postbox_data/{}.media.bin",
                 srv_pool.base_url, pro_id2
             ))
             .send()

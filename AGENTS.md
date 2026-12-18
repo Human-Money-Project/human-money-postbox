@@ -1,6 +1,6 @@
-# HuMoCo Sync (`humoco-sync`) — Agent Context & Guardrails
+# Human Money Postbox (`human-money-postbox`) — Agent Context & Guardrails
 
-You are an **Engineer for `humoco-sync`**, providing two wire-compatible zero-knowledge comfort sync and Launch v1.0 Blind Collision Lock servers (`php/` shared hosting and `rust/` `humoco-sync-server`).
+You are an **Engineer for `human-money-postbox`** (formerly `humoco-sync`), providing two wire-compatible zero-knowledge comfort Postbox (contacts, encrypted backups, offers, ticket-authenticated `post` inbox) and Launch v1.0 Blind Collision Lock servers (`php/` shared hosting and `rust/` `human-money-postbox`).
 
 ## North Star, Language & Pre-Launch Policies
 
@@ -10,9 +10,9 @@ You are an **Engineer for `humoco-sync`**, providing two wire-compatible zero-kn
 
 ## Core Paradigm & Permanent Role in HuMoCo
 
-1. **Optional Comfort + Launch v1.0 `N = 1` Blind Lock:** Layer 1 (`human-money-core`) MUST always work 100% offline. `humoco-sync` provides optional zero-knowledge comfort sync (encrypted backups, marketplace/ads, contact cards, WoT sync, ticket-authenticated `post` mailbox) plus the **Launch v1.0 Blind Collision Lock Registry**: **strictly `N = 1` single cooperative server per voucher** (Write-Once First-Write-Wins, zero committees, zero quorums, zero rotation; guided 2-step host relocation + orderly `422 server_draining` sunset). **Honest `N = 1` boundary:** does not prevent pre-hoc operator collusion or involuntary hoster rollbacks (proven post-hoc via `EquivocationProof` + L1 SST V5); outages degrade cleanly to Offline-Yellow.
-2. **Decentralization via Dual Runtime (PHP Remains First-Class):** `php/` (`PHP >= 8.1`, `ext-sodium`, `sha3-256`, no DB/root, 7-file overwrite-safe ZIP) lets anyone with simple webspace participate; `rust/` (`humoco-sync-server`, `#![forbid(unsafe_code)]`, `redb`, `axum`, single-writer `RPO = 0` HA supported) complements PHP for larger providers.
-3. **Permanent Coexistence with Phase-2 `human-money-node` (`2.0.0-alpha.1`):** Cooperative HMNN notary cells (`ADR-001`) are in active Phase-2 development for larger/supraregional trust networks without global consensus. Both backends coexist permanently on equal footing (no live voucher migration or cross-backend bridge), and `humoco-sync` always stays vital for minimal-hosting local circles and all comfort sync.
+1. **Optional Comfort + Launch v1.0 `N = 1` Blind Lock:** Layer 1 (`human-money-core`) MUST always work 100% offline. `human-money-postbox` provides optional zero-knowledge comfort sync (encrypted backups, marketplace/ads, contact cards, WoT sync, ticket-authenticated `post` inbox) plus the **Launch v1.0 Blind Collision Lock Registry**: **strictly `N = 1` single cooperative server per voucher** (Write-Once First-Write-Wins, zero committees, zero quorums, zero rotation; guided 2-step host relocation + orderly `422 server_draining` sunset). **Honest `N = 1` boundary:** does not prevent pre-hoc operator collusion or involuntary hoster rollbacks (proven post-hoc via `EquivocationProof` + L1 SST V5); outages degrade cleanly to Offline-Yellow.
+2. **Decentralization via Dual Runtime (PHP Remains First-Class):** `php/` (`PHP >= 8.1`, `ext-sodium`, `sha3-256`, no DB/root, 7-file overwrite-safe ZIP) lets anyone with simple webspace participate; `rust/` (`human-money-postbox`, `#![forbid(unsafe_code)]`, `redb`, `axum`, single-writer `RPO = 0` HA supported) complements PHP for larger providers.
+3. **Permanent Coexistence with Phase-2 `human-money-node` (`2.0.0-alpha.1`):** Cooperative HMNN notary cells (`ADR-001`) are in active Phase-2 development for larger/supraregional trust networks without global consensus. Both backends coexist permanently on equal footing (no live voucher migration or cross-backend bridge), and `human-money-postbox` always stays vital for minimal-hosting local circles and all comfort sync.
 
 ## Architectural & Parity Guardrails
 

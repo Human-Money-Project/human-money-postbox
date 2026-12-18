@@ -12,7 +12,7 @@ if [[ -z "$VERSION" ]]; then
   exit 1
 fi
 
-OUT_ZIP="${1:-${ROOT_DIR}/dist/humoco-sync-php-${VERSION}.zip}"
+OUT_ZIP="${1:-${ROOT_DIR}/dist/human-money-postbox-php-${VERSION}.zip}"
 mkdir -p "$(dirname "$OUT_ZIP")"
 OUT_ZIP="$(cd "$(dirname "$OUT_ZIP")" && pwd)/$(basename "$OUT_ZIP")"
 

@@ -1,6 +1,6 @@
-# HuMoCo Sync Protocol Specification (`humoco-sync` v1.2)
+# Human Money Postbox Protocol Specification (`human-money-postbox` v1.2)
 
-This document defines the canonical HTTP wire protocol shared identically by the lightweight PHP implementation (`php/sync.php`, `php/lock_handler.php`) and the high-performance Rust daemon (`rust/humoco-sync-server`). Clients (`human-money-core` / `human-money-app`) interact with both servers identically.
+This document defines the canonical HTTP wire protocol shared identically by the lightweight PHP implementation (`php/sync.php`, `php/lock_handler.php`) and the high-performance Rust daemon (`rust/human-money-postbox`). Clients (`human-money-core` / `human-money-app`) interact with both servers identically.
 
 ## 0. Runtime Prerequisites
 
@@ -125,7 +125,7 @@ Empty body SHA-256 hex digest: `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934c
 
 ### 2.3 Canonical `HEAD` Capability & Conditional `GET` Headers
 
-Both `php/sync.php` and `rust/humoco-sync-server` respond identically to `HEAD /sync.php` (`HEAD /sync`):
+Both `php/sync.php` and `rust/human-money-postbox` respond identically to `HEAD /sync.php` (`HEAD /sync`):
 
 - **Request Headers:** `X-Drop-Pubkey` (required, 64-hex); optional `X-Channel` and `X-Media-Id`. Invalid header syntax returns `400 Bad Request`.
 - **Response (`200 OK`, `Cache-Control: no-store`):**
@@ -133,7 +133,7 @@ Both `php/sync.php` and `rust/humoco-sync-server` respond identically to `HEAD /
   - `X-Drop-Channels` *(when member)*: comma-separated authorized channels.
   - `X-Channel-Max-Bytes`, `X-Channel-Ttl-Days` *(if `ttl_days > 0`)*, `X-Slot-Occupied` (`true|false`), and `ETag` (`"<sha256_hex>"`, when slot exists and is owned by `X-Drop-Pubkey`) *(when authorized/configured and `X-Channel` is provided)*.
   - `X-Media-Count`, `X-Media-Bytes`, plus `X-Media-Max-Count` and `X-Media-Max-Bytes` *(when authorized)*.
-- **Static Conditional Reads (`GET <read_url>/...`):** `humoco-sync-server` (Rust) emits `ETag: "<sha256_hex>"` and returns `304 Not Modified` when `If-None-Match` matches. On PHP shared hosting, `<read_url>/...` is served statically by the hoster's web server (Apache/Nginx), which typically emits opaque HTTP ETags (not SHA-256). Clients MUST always use the content SHA-256 (or `PUT`/`HEAD`/`412` responses from `sync.php`) for write preconditions (`If-Match`), and keep opaque `GET` ETags strictly for read caching (`If-None-Match`). Default PHP quotas align `card` and `wot` at `524288` bytes (512 KiB).
+- **Static Conditional Reads (`GET <read_url>/...`):** `human-money-postbox` (Rust) emits `ETag: "<sha256_hex>"` and returns `304 Not Modified` when `If-None-Match` matches. On PHP shared hosting, `<read_url>/...` is served statically by the hoster's web server (Apache/Nginx), which typically emits opaque HTTP ETags (not SHA-256). Clients MUST always use the content SHA-256 (or `PUT`/`HEAD`/`412` responses from `sync.php`) for write preconditions (`If-Match`), and keep opaque `GET` ETags strictly for read caching (`If-None-Match`). Default PHP quotas align `card` and `wot` at `524288` bytes (512 KiB).
 - **Atomic Companion Precondition (`X-If-Companion-Match`, strictly `backup` ↔ `backup_delta`):**
   - Permitted **only** on `PUT` requests for `X-Channel: backup` (companion `backup_delta`) and `X-Channel: backup_delta` (companion `backup`). Any `X-If-Companion-Match` header on any other channel (including `card`, `card_delta`, `wot`, `post`, `media`) or with invalid syntax returns `400 Bad Request`.
   - Value must be a single header equal (after whitespace trim) to unquoted/double-quoted `none` or a 64-hex SHA-256 ETag (`"<64-hex>"` or `<64-hex>`); empty values, wildcards (`*`), weak `W/` tags, unbalanced quotes, or comma-joined multi-values return `400 Bad Request`.

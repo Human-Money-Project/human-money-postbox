@@ -84,9 +84,9 @@ if [[ "$SAMPLES" -lt 3 ]]; then SAMPLES=3; fi
 if [[ "$CONCURRENCY" -lt 2 ]]; then CONCURRENCY=2; fi
 
 if [[ -z "$SERVER_BIN" ]]; then
-  SERVER_BIN="${ROOT_DIR}/rust/target/debug/humoco-sync-server"
+  SERVER_BIN="${ROOT_DIR}/rust/target/debug/human-money-postbox"
   if [[ ! -x "$SERVER_BIN" ]]; then
-    echo "Building local vector/crypto helper (humoco-sync-server)..." >&2
+    echo "Building local vector/crypto helper (human-money-postbox)..." >&2
     cargo build --offline --manifest-path "${ROOT_DIR}/rust/Cargo.toml" >&2
   fi
 fi
@@ -166,7 +166,7 @@ if [[ "$MODE" == "local-php" ]]; then
 <?php
 return [
     'admin_pubkey' => '${ADMIN_PK}',
-    'data_dir' => 'humoco_sync_data',
+    'data_dir' => 'postbox_data',
     'max_members' => 300,
     'max_total_storage_mb' => 64,
     'disable_rate_limit' => true,
@@ -191,7 +191,7 @@ elif [[ "$MODE" == "local-rust" ]]; then
 [server]
 bind = "127.0.0.1:${PORT}"
 public_base_url = "http://127.0.0.1:${PORT}"
-data_dir = "humoco_sync_data"
+data_dir = "postbox_data"
 db_path = "${TMP_ROOT}/rust-bench.redb"
 admin_pubkey = "${ADMIN_PK}"
 trusted_proxy_hops = 0

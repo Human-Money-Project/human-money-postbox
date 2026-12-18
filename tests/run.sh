@@ -238,7 +238,7 @@ run_blackbox_protocol_suite() {
   local test_hybrid="${11}"
 
   local endpoint="${base_url}${sync_path}"
-  local data_url="${base_url}/humoco_sync_data"
+  local data_url="${base_url}/postbox_data"
 
   echo "=== Group 1 ($label): Server Discovery (?info) & Landing ==="
   local info_json
@@ -270,7 +270,7 @@ run_blackbox_protocol_suite() {
   html_code="$(curl -s -o "$TMP_ROOT/landing.html" -w '%{http_code}' -H 'Accept: text/html' -H 'Host: evil.attacker.invalid' "$endpoint")"
   assert_eq "$html_code" "200" "GET /sync.php with Accept: text/html returns 200 browser mini-landing page"
   html_body="$(cat "$TMP_ROOT/landing.html")"
-  assert_contains "$html_body" "HuMoCo Sync Service" "Browser mini-landing page renders title"
+  assert_contains "$html_body" "Human Money Postbox" "Browser mini-landing page renders title"
   if [[ "$html_body" == *"evil.attacker.invalid"* ]]; then
     fail "Browser mini-landing page must NEVER reflect untrusted Host header"
   else
@@ -1561,7 +1561,7 @@ if label == "php":
     for suffix in (".post_acl.php", ".post.lock", ".post.bin"):
         st, _, _ = http_req(f"{data_url}/{friend_pk}{suffix}")
         assert st == 403, f"PHP static GET {suffix} must be 403, got {st}"
-    ht_path = os.path.join(tmp_root, "php_docroot", "humoco_sync_data", ".htaccess")
+    ht_path = os.path.join(tmp_root, "php_docroot", "postbox_data", ".htaccess")
     with open(ht_path, "r") as hf:
         ht = hf.read()
     assert "post_acl" in ht and "post\\.lock" in ht and "post\\.bin" in ht, ".htaccess must block mailbox files"
@@ -1670,7 +1670,7 @@ run_php_s06_security_regression_tests() {
 <?php
 return [
     'admin_pubkey' => '${s_admin_pk}',
-    'data_dir' => 'humoco_sync_data',
+    'data_dir' => 'postbox_data',
     'max_members' => 300,
     'max_total_storage_mb' => 64,
     'disable_rate_limit' => false,
@@ -1772,7 +1772,7 @@ EOF
 <?php
 return [
     'admin_pubkey' => '${s_admin_pk}',
-    'data_dir' => 'humoco_sync_data',
+    'data_dir' => 'postbox_data',
     'max_members' => 300,
     'max_total_storage_mb' => 1,
     'max_user_storage_mb' => 1,
@@ -1796,7 +1796,7 @@ EOF
     sleep 0.1
   done
   local c2_ep="http://127.0.0.1:${c2_port}/sync.php"
-  local c2_data="http://127.0.0.1:${c2_port}/humoco_sync_data"
+  local c2_data="http://127.0.0.1:${c2_port}/postbox_data"
 
   printf '{"pubkeys":["%s","%s"]}' "$s_mem_pk" "$s_mem2_pk" > "$s06_dir/c2_members.json"
   for ch in card backup media; do
@@ -1852,8 +1852,8 @@ EOF
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${c2_data}/${s_mem2_pk}.backup_delta.bin")" "200" "SYNC-S09-F1: 250KB backup_delta persisted after Priority-3 eviction"
 
   # 5) Anti-amnesia lock_key failure before slot commit
-  mkdir -p "$c2_dir/humoco_sync_data/locks/2031-Q2/0000"
-  rm -f "$c2_dir/humoco_sync_data/.lock_key.php"
+  mkdir -p "$c2_dir/postbox_data/locks/2031-Q2/0000"
+  rm -f "$c2_dir/postbox_data/.lock_key.php"
   printf 'should-not-commit' > "$s06_dir/c2_amnesia.bin"
   ts="$(date +%s)"; nonce="$(rand_nonce)"
   sig="$("$helper_bin" sign-test sign-member --sk "$s_mem_sk" --method PUT --channel card --ts "$ts" --nonce "$nonce" --body-file "$s06_dir/c2_amnesia.bin")"
@@ -1871,7 +1871,7 @@ EOF
 <?php
 return [
     'admin_pubkey' => '${s_admin_pk}',
-    'data_dir' => 'humoco_sync_data',
+    'data_dir' => 'postbox_data',
     'max_members' => 300,
     'max_total_storage_mb' => 64,
     'max_user_storage_mb' => 25,
@@ -1892,7 +1892,7 @@ EOF
     sleep 0.1
   done
   local c3_ep="http://127.0.0.1:${c3_port}/sync.php"
-  local c3_data="http://127.0.0.1:${c3_port}/humoco_sync_data"
+  local c3_data="http://127.0.0.1:${c3_port}/postbox_data"
 
   printf '{"pubkeys":["%s"]}' "$s_mem_pk" > "$s06_dir/c3_mem.json"
   for ch in card media; do
@@ -1931,7 +1931,7 @@ EOF
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $s_admin_pk" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" --data-binary "@$s06_dir/c3_nl_pk.json" "${c3_ep}?members&channel=card")" "400" "SYNC-S06-04: PUT ?members rejects pubkey with trailing newline"
 
   # 4) HEAD media TTL expiry parity
-  touch -d "3 days ago" "$c3_dir/humoco_sync_data/${c3_mid1}.media.bin"
+  touch -d "3 days ago" "$c3_dir/postbox_data/${c3_mid1}.media.bin"
   local head_exp_media
   head_exp_media="$(curl -sI -H "X-Drop-Pubkey: $s_mem_pk" -H "X-Channel: media" -H "X-Media-Id: $c3_mid1" "${c3_ep}" | tr -d '\r' | tr '[:upper:]' '[:lower:]')"
   assert_contains "$head_exp_media" "x-slot-occupied: false" "SYNC-S06-04: HEAD reports X-Slot-Occupied: false for TTL-expired media"
@@ -2041,7 +2041,7 @@ EOF
 <?php
 return [
     'admin_pubkey' => '${s_admin_pk}',
-    'data_dir' => 'humoco_sync_data',
+    'data_dir' => 'postbox_data',
     'max_members' => 300,
     'max_total_storage_mb' => 64,
     'max_user_storage_mb' => 25,
@@ -2063,7 +2063,7 @@ EOF
     sleep 0.1
   done
   local c4_ep="http://127.0.0.1:${c4_port}/sync.php"
-  local c4_data="http://127.0.0.1:${c4_port}/humoco_sync_data"
+  local c4_data="http://127.0.0.1:${c4_port}/postbox_data"
 
   printf '{"pubkeys":["%s","%s"]}' "$s_mem_pk" "$s_mem2_pk" > "$s06_dir/c4_mem2.json"
   ts="$(date +%s)"; nonce="$(rand_nonce)"
@@ -2164,7 +2164,7 @@ EOF
 <?php
 return [
     'admin_pubkey' => '${s_admin_pk}',
-    'data_dir' => 'humoco_sync_data',
+    'data_dir' => 'postbox_data',
     'max_members' => 300,
     'max_total_storage_mb' => 64,
     'disable_rate_limit' => false,
@@ -2210,7 +2210,7 @@ EOF
 <?php
 return [
     'admin_pubkey' => '${s_admin_pk}',
-    'data_dir' => 'humoco_sync_data',
+    'data_dir' => 'postbox_data',
     'max_members' => 300,
     'max_total_storage_mb' => 64,
     'disable_rate_limit' => true,
@@ -2234,9 +2234,9 @@ EOF
   assert_contains "$empty_ch_status" '"channel_counts":{}' "SYNC-S06-13 (FIND-01): GET ?status emits JSON object {} for empty channels"
 }
 
-echo "Building humoco-sync-server binary (offline)..."
+echo "Building human-money-postbox binary (offline)..."
 cargo build --offline --manifest-path "${ROOT_DIR}/rust/Cargo.toml"
-SERVER_BIN="${ROOT_DIR}/rust/target/debug/humoco-sync-server"
+SERVER_BIN="${ROOT_DIR}/rust/target/debug/human-money-postbox"
 if [[ ! -x "$SERVER_BIN" ]]; then
   echo "Missing built binary at $SERVER_BIN" >&2
   exit 1
@@ -2256,7 +2256,7 @@ if [[ "$TARGET" == "rust" || "$TARGET" == "both" ]]; then
 [server]
 bind = "127.0.0.1:${PORT}"
 public_base_url = "http://127.0.0.1:${PORT}"
-data_dir = "humoco_sync_data"
+data_dir = "postbox_data"
 db_path = "${TMP_ROOT}/rust-test.redb"
 admin_pubkey = "${ADMIN_PK}"
 soft_warning_percent = 80
@@ -2340,7 +2340,7 @@ if [[ "$TARGET" == "php" || "$TARGET" == "both" ]]; then
 <?php
 return [
     'admin_pubkey' => '${ADMIN_PK}',
-    'data_dir' => 'humoco_sync_data',
+    'data_dir' => 'postbox_data',
     'max_members' => 300,
     'max_total_storage_mb' => 64,
     'soft_warning_percent' => 80,

@@ -11,7 +11,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 [--bin /path/to/humoco-sync-server]"
+      echo "Usage: $0 [--bin /path/to/human-money-postbox]"
       exit 0
       ;;
     *)
@@ -33,7 +33,7 @@ if [[ "$PHP_OK" != "ok" ]]; then
 fi
 
 if [[ -z "$SERVER_BIN" ]]; then
-  SERVER_BIN="${ROOT_DIR}/rust/target/debug/humoco-sync-server"
+  SERVER_BIN="${ROOT_DIR}/rust/target/debug/human-money-postbox"
   if [[ ! -x "$SERVER_BIN" ]]; then
     cargo build --offline --manifest-path "${ROOT_DIR}/rust/Cargo.toml"
   fi
@@ -109,7 +109,7 @@ start_php_server() {
 <?php
 return [
     'admin_pubkey' => '${admin_pk}',
-    'data_dir' => 'humoco_sync_data',
+    'data_dir' => 'postbox_data',
     'max_members' => 300,
     'max_total_storage_mb' => 64,
     'disable_rate_limit' => true,
@@ -183,7 +183,7 @@ PORT1="$(pick_free_port)"
 DOC1="$TMP_DIR/doc1"
 start_php_server "$DOC1" "$ADMIN_PK" 50000 8 "$PORT1" "$TMP_DIR/php1.log"
 URL1="http://127.0.0.1:${PORT1}"
-DATA1="${URL1}/humoco_sync_data"
+DATA1="${URL1}/postbox_data"
 LOCK_PUB="$(curl -sf "${URL1}/sync.php?lock_selftest" | sed -n 's/.*"lock_pub":"\([0-9a-f]\{64\}\)".*/\1/p')"
 [[ ${#LOCK_PUB} -eq 64 ]] || fail "Invalid lock_pub from PHP ?lock_selftest"
 QTR=8125
@@ -246,14 +246,14 @@ assert_eq "$(issue_ticket "$URL1" "$ADMIN_SK" "$ADMIN_PK" "$ANCHOR_RB" "$QTR" "$
 "$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --admin-sk "$ADMIN_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/rb_ticket.json" --anchor-tag "rollback" --variant "seq:0" > "$TMP_DIR/rb_b0.json"
 assert_contains "$(curl -sf -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/rb_b0.json" "${URL1}/sync.php?lock")" '"write_seq":1' "Committed write_seq=1 before backup snapshot"
 
-cp -a "${DOC1}/humoco_sync_data" "${TMP_DIR}/rollback_snapshot"
+cp -a "${DOC1}/postbox_data" "${TMP_DIR}/rollback_snapshot"
 
 "$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --admin-sk "$ADMIN_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/rb_ticket.json" --anchor-tag "rollback" --variant "seq:1" > "$TMP_DIR/rb_b1.json"
 curl -sf -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/rb_b1.json" "${URL1}/sync.php?lock" > "$TMP_DIR/rb_head2.json"
 assert_contains "$(cat "$TMP_DIR/rb_head2.json")" '"write_seq":2' "Captured server-signed receipt at write_seq=2"
 
-rm -rf "${DOC1}/humoco_sync_data"
-cp -a "${TMP_DIR}/rollback_snapshot" "${DOC1}/humoco_sync_data"
+rm -rf "${DOC1}/postbox_data"
+cp -a "${TMP_DIR}/rollback_snapshot" "${DOC1}/postbox_data"
 
 "$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --admin-sk "$ADMIN_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/rb_ticket.json" --receipt-json "$TMP_DIR/rb_head2.json" --anchor-tag "rollback" --variant "seq:2" > "$TMP_DIR/rb_detect.json"
 RB_CODE="$(curl -s -o "$TMP_DIR/rb_detect_resp.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/rb_detect.json" "${URL1}/sync.php?lock")"
@@ -272,7 +272,7 @@ PORT2="$(pick_free_port)"
 DOC2="$TMP_DIR/doc2"
 start_php_server "$DOC2" "$ADMIN2_PK" 5 2 "$PORT2" "$TMP_DIR/php2.log"
 URL2="http://127.0.0.1:${PORT2}"
-DATA2="${URL2}/humoco_sync_data"
+DATA2="${URL2}/postbox_data"
 LP2="$(curl -sf "${URL2}/sync.php?lock_selftest" | sed -n 's/.*"lock_pub":"\([0-9a-f]\{64\}\)".*/\1/p')"
 
 # Authorize friend2 in 'lock' and 'card'
@@ -327,7 +327,7 @@ PORT3="$(pick_free_port)"
 DOC3="$TMP_DIR/doc3"
 start_php_server "$DOC3" "$ADMIN3_PK" 50000 4 "$PORT3" "$TMP_DIR/php3.log"
 URL3="http://127.0.0.1:${PORT3}"
-DATA3="${URL3}/humoco_sync_data"
+DATA3="${URL3}/postbox_data"
 LP3="$(curl -sf "${URL3}/sync.php?lock_selftest" | sed -n 's/.*"lock_pub":"\([0-9a-f]\{64\}\)".*/\1/p')"
 
 ANCHOR_C1="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP3" --admin-pub "$ADMIN3_PK" --admin-sk "$ADMIN3_SK" --quarter "$QTR" --anchor-tag "s07-c1" --variant anchor_id)"
@@ -374,7 +374,7 @@ NONCE_BOUNDARY="$(php -r '
   $okEq = lock_consume_nonce($p, "req:exact120", 120, 1795000120);
   $okAfter = lock_consume_nonce($p, "req:exact120", 120, 1795000121);
   echo ($ok1 ? "1" : "0") . ":" . ($okEq ? "1" : "0") . ":" . ($okAfter ? "1" : "0");
-' "${DOC3}/lock_handler.php" "${DOC3}/humoco_sync_data")"
+' "${DOC3}/lock_handler.php" "${DOC3}/postbox_data")"
 assert_eq "$NONCE_BOUNDARY" "1:0:1" "SYNC-S07-02: lock_consume_nonce rejects replay at exact exp == now"
 
 # Self-frozen bucket ticket returns canonical bucket_self_frozen (SYNC-S07-02)
@@ -385,7 +385,7 @@ curl -sf -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/sf
 "$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP3" --admin-pub "$ADMIN3_PK" --admin-sk "$ADMIN3_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/sf_ticket.json" --anchor-tag "s07-sf" --variant seq:1 > "$TMP_DIR/sf_b1.json"
 curl -sf -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/sf_b1.json" "${URL3}/sync.php?lock" > "$TMP_DIR/sf_rec1.json"
 # Force bucket tombstone rollback check by deleting bucket metadata & presenting rec1
-rm -rf "${DOC3}/humoco_sync_data/.locks_meta/buckets/"*.json
+rm -rf "${DOC3}/postbox_data/.locks_meta/buckets/"*.json
 "$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP3" --admin-pub "$ADMIN3_PK" --admin-sk "$ADMIN3_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/sf_ticket.json" --receipt-json "$TMP_DIR/sf_rec1.json" --anchor-tag "s07-sf" --variant seq:2 > "$TMP_DIR/sf_rb.json"
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/sf_rb.json" "${URL3}/sync.php?lock")" "409" "Triggered self_frozen on s07-sf"
 assert_eq "$(issue_ticket "$URL3" "$ADMIN3_SK" "$ADMIN3_PK" "$ANCHOR_SF" "$QTR" "$TMP_DIR/sf_ticket_after.json")" "409" "POST ?lock_ticket on self_frozen returns 409"
@@ -403,7 +403,7 @@ cat > "$H_DOC/config.php" <<EOF
 <?php
 return [
     'admin_pubkey' => '${H_ADMIN_PK}',
-    'data_dir' => 'humoco_sync_data',
+    'data_dir' => 'postbox_data',
     'max_members' => 300,
     'max_total_storage_mb' => 64,
     'disable_rate_limit' => true,
@@ -426,7 +426,7 @@ for _ in $(seq 1 40); do
   sleep 0.1
 done
 H_URL="http://127.0.0.1:${H_PORT}"
-H_DATA="${H_URL}/humoco_sync_data"
+H_DATA="${H_URL}/postbox_data"
 H_LP="$(curl -sf "${H_URL}/sync.php?lock_selftest" | sed -n 's/.*"lock_pub":"\([0-9a-f]\{64\}\)".*/\1/p')"
 
 # Create 1 bucket and verify static .lock If-None-Match (weak ETag & *) + POST 405
@@ -448,12 +448,12 @@ H_ANC2="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$H_LP" --admin-pu
 assert_eq "$(issue_ticket "$H_URL" "$H_ADMIN_SK" "$H_ADMIN_PK" "$H_ANC2" "$QTR" "$TMP_DIR/h_t2.json")" "507" "max_buckets=1 rejects 2nd bucket ?lock_ticket with 507"
 
 # CLI router hardening
-printf 'secret-tmp' > "${H_DOC}/humoco_sync_data/leak.tmp.1"
-printf 'secret-ld' > "${H_DOC}/humoco_sync_data/foo.lockdir"
-assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${H_URL}/humoco_sync_data/leak.tmp.1")" "403" "CLI router blocks *.tmp* artifact (403)"
-assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${H_URL}/humoco_sync_data/foo.lockdir")" "403" "CLI router blocks *.lockdir artifact (403)"
-assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${H_URL}/humoco_sync_data/%2elock_key.php")" "403" "CLI router blocks URL-encoded dotfile (403)"
-assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${H_URL}/humoco_sync_data/.locks_meta/nonces.json")" "403" "CLI router blocks .locks_meta internals (403)"
+printf 'secret-tmp' > "${H_DOC}/postbox_data/leak.tmp.1"
+printf 'secret-ld' > "${H_DOC}/postbox_data/foo.lockdir"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${H_URL}/postbox_data/leak.tmp.1")" "403" "CLI router blocks *.tmp* artifact (403)"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${H_URL}/postbox_data/foo.lockdir")" "403" "CLI router blocks *.lockdir artifact (403)"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${H_URL}/postbox_data/%2elock_key.php")" "403" "CLI router blocks URL-encoded dotfile (403)"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${H_URL}/postbox_data/.locks_meta/nonces.json")" "403" "CLI router blocks .locks_meta internals (403)"
 
 # Bounded bodies & strict JSON / schema parsing
 dd if=/dev/zero bs=1024 count=20 of="$TMP_DIR/s07_big_16k.bin" 2>/dev/null
@@ -468,7 +468,7 @@ ts="$(date +%s)"; nonce="$(rand_nonce)"
 sig="$("$SERVER_BIN" sign-test sign-admin --sk "$H_ADMIN_SK" --action PUT_LOCK_DELEGATE --ts "$ts" --nonce "$nonce" --body-file "$TMP_DIR/s07_del_scalar.json")"
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $H_ADMIN_PK" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" --data-binary "@$TMP_DIR/s07_del_scalar.json" "${H_URL}/sync.php?lock_delegate")" "400" "Scalar JSON on PUT ?lock_delegate returns 400"
 
-"$SERVER_BIN" sign-test sign-lock-delegate --sk "$H_ADMIN_SK" --lock-pub "$H_LP" --write-url "${H_URL}/sync.php" --read-url "${H_URL}/humoco_sync_data" --issued "$(date +%s)" > "$TMP_DIR/s07_del_upper.json"
+"$SERVER_BIN" sign-test sign-lock-delegate --sk "$H_ADMIN_SK" --lock-pub "$H_LP" --write-url "${H_URL}/sync.php" --read-url "${H_URL}/postbox_data" --issued "$(date +%s)" > "$TMP_DIR/s07_del_upper.json"
 php -r '$j = json_decode(file_get_contents($argv[1]), true); $j["admin_pub"] = strtoupper($j["admin_pub"]); file_put_contents($argv[1], json_encode($j));' "$TMP_DIR/s07_del_upper.json"
 ts="$(date +%s)"; nonce="$(rand_nonce)"
 sig="$("$SERVER_BIN" sign-test sign-admin --sk "$H_ADMIN_SK" --action PUT_LOCK_DELEGATE --ts "$ts" --nonce "$nonce" --body-file "$TMP_DIR/s07_del_upper.json")"
@@ -530,7 +530,7 @@ cat > "$R_DOC/config.php" <<EOF
 <?php
 return [
     'admin_pubkey' => '${R_ADMIN_PK}',
-    'data_dir' => 'humoco_sync_data',
+    'data_dir' => 'postbox_data',
     'max_members' => 300,
     'max_total_storage_mb' => 64,
     'disable_rate_limit' => true,
@@ -587,16 +587,16 @@ php -r '$c = file_get_contents($argv[1]); $c = str_replace("'\''enabled'\'' => t
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"probe":true,"client_nonce":"1111111111111111111111111111111111111111111111111111111111111111"}' "${R_URL}/sync.php?lock")" "404" "Stage 2b baseline: lock.enabled=false without revocation returns 404"
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"anchor_id":"1111111111111111111111111111111111111111111111111111111111111111","retain_until_quarter":8143}' "${R_URL}/sync.php?lock_ticket")" "404" "Stage 2b baseline: lock.enabled=false without revocation returns 404 on ?lock_ticket"
 
-rm -f "${R_DOC}/humoco_sync_data/.lock_key.php"
-cat > "${R_DOC}/humoco_sync_data/revocation.json" <<EOF
-{"drop_pub":"${R_ADMIN_PK}","write_url":"${R_URL}/sync.php","issued_at":1795000000,"effective_at":1795000000,"reason":"moved","replacement":{"write_url":"https://new-host.example/sync.php","read_url":"https://new-host.example/humoco_sync_data","drop_pub":"${R_ADMIN_PK}"},"signature":"$(printf 'aa%.0s' {1..64})"}
+rm -f "${R_DOC}/postbox_data/.lock_key.php"
+cat > "${R_DOC}/postbox_data/revocation.json" <<EOF
+{"drop_pub":"${R_ADMIN_PK}","write_url":"${R_URL}/sync.php","issued_at":1795000000,"effective_at":1795000000,"reason":"moved","replacement":{"write_url":"https://new-host.example/sync.php","read_url":"https://new-host.example/postbox_data","drop_pub":"${R_ADMIN_PK}"},"signature":"$(printf 'aa%.0s' {1..64})"}
 EOF
 R_GONE_LOCK="$(curl -s -o "$TMP_DIR/r_gone_lock.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"probe":true,"client_nonce":"1111111111111111111111111111111111111111111111111111111111111111"}' "${R_URL}/sync.php?lock")"
 R_GONE_TKT="$(curl -s -o "$TMP_DIR/r_gone_tkt.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"anchor_id":"1111111111111111111111111111111111111111111111111111111111111111","retain_until_quarter":8143}' "${R_URL}/sync.php?lock_ticket")"
 assert_eq "$R_GONE_LOCK" "410" "Stage 2b: retired server with lock.enabled=false returns 410 on ?lock"
 assert_eq "$R_GONE_TKT" "410" "Stage 2b: retired server with lock.enabled=false returns 410 on ?lock_ticket"
 assert_contains "$(cat "$TMP_DIR/r_gone_lock.json")" 'https://new-host.example/sync.php' "Stage 2b: 410 includes signed replacement signpost"
-[[ ! -f "${R_DOC}/humoco_sync_data/.lock_key.php" ]] || fail "Stage 2b: retired 410 check MUST NOT regenerate deleted .lock_key.php"
+[[ ! -f "${R_DOC}/postbox_data/.lock_key.php" ]] || fail "Stage 2b: retired 410 check MUST NOT regenerate deleted .lock_key.php"
 
 stop_php_server
 
@@ -611,7 +611,7 @@ cat > "$D_DOC/config.php" <<EOF
 <?php
 return [
     'admin_pubkey' => '${D_ADMIN_PK}',
-    'data_dir' => 'humoco_sync_data',
+    'data_dir' => 'postbox_data',
     'max_members' => 300,
     'max_total_storage_mb' => 64,
     'disable_rate_limit' => true,
@@ -656,7 +656,7 @@ assert_eq "$(issue_ticket "$D_URL" "$D_ADMIN_SK" "$D_ADMIN_PK" "$D_ANC" "$D_QTR"
 "$SERVER_BIN" sign-test make-lock-sample --lock-pub "$D_LP" --admin-pub "$D_ADMIN_PK" --admin-sk "$D_ADMIN_SK" --quarter "$D_QTR" --ticket-json "$TMP_DIR/d_tkt.json" --anchor-tag "d-existing" --variant seq:1 > "$TMP_DIR/d_seq1_new0.json"
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/d_seq0.json" "${D_URL}/sync.php?lock")" "200" "PHP accepted initial depth=0 before draining"
 
-mkdir -p "${D_DOC}/humoco_sync_data/locks/2099-Q4/orphan_non_bucket"
+mkdir -p "${D_DOC}/postbox_data/locks/2099-Q4/orphan_non_bucket"
 D_ST2_TS="$(date +%s)"; D_ST2_N="$(rand_nonce)"
 D_ST2_SIG="$("$SERVER_BIN" sign-test sign-admin --sk "$D_ADMIN_SK" --action STATUS --ts "$D_ST2_TS" --nonce "$D_ST2_N")"
 D_STATUS1="$(curl -sf -H "X-Drop-Pubkey: $D_ADMIN_PK" -H "X-Drop-Timestamp: $D_ST2_TS" -H "X-Drop-Nonce: $D_ST2_N" -H "X-Drop-Signature: $D_ST2_SIG" "${D_URL}/sync.php?status")"
@@ -704,7 +704,7 @@ assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -I -H "X-Drop-Pubkey: $D_MEM
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"probe":true,"client_nonce":"1111111111111111111111111111111111111111111111111111111111111111"}' "${D_URL}/sync.php?lock")" "410" "PHP returns 410 on ?lock once now >= effective_at"
 
 # Corrupted revocation.json fails closed with HTTP 500 instead of silently reopening locks
-printf '{corrupted-json' > "${D_DOC}/humoco_sync_data/revocation.json"
+printf '{corrupted-json' > "${D_DOC}/postbox_data/revocation.json"
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"probe":true,"client_nonce":"1111111111111111111111111111111111111111111111111111111111111111"}' "${D_URL}/sync.php?lock")" "500" "PHP corrupt revocation.json fails closed with HTTP 500"
 
 stop_php_server
@@ -721,7 +721,7 @@ cat > "$H2_DOC/config.php" <<EOF
 <?php
 return [
     'admin_pubkey' => '$H2_ADMIN_PK',
-    'data_dir' => 'humoco_sync_data',
+    'data_dir' => 'postbox_data',
     'max_members' => 300,
     'max_total_storage_mb' => 64,
     'disable_rate_limit' => true,
@@ -749,12 +749,12 @@ H2_LP="$(curl -sf "${H2_URL}/sync.php?lock_selftest" | sed -n 's/.*"lock_pub":"\
 H2_NOW="$(date +%s)"
 
 # 1. PUT ?lock_delegate future skew > 7200s rejected with 400 (and <= 7200s accepted with 200)
-"$SERVER_BIN" sign-test sign-lock-delegate --sk "$H2_ADMIN_SK" --lock-pub "$H2_LP" --write-url "${H2_URL}/sync.php" --read-url "${H2_URL}/humoco_sync_data" --issued "$((H2_NOW + 7180))" > "$TMP_DIR/h2_del_ok.json"
+"$SERVER_BIN" sign-test sign-lock-delegate --sk "$H2_ADMIN_SK" --lock-pub "$H2_LP" --write-url "${H2_URL}/sync.php" --read-url "${H2_URL}/postbox_data" --issued "$((H2_NOW + 7180))" > "$TMP_DIR/h2_del_ok.json"
 H2_DT0="$(date +%s)"; H2_DN0="$(rand_nonce)"
 H2_DS0="$("$SERVER_BIN" sign-test sign-admin --sk "$H2_ADMIN_SK" --action PUT_LOCK_DELEGATE --ts "$H2_DT0" --nonce "$H2_DN0" --body-file "$TMP_DIR/h2_del_ok.json")"
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $H2_ADMIN_PK" -H "X-Drop-Timestamp: $H2_DT0" -H "X-Drop-Nonce: $H2_DN0" -H "X-Drop-Signature: $H2_DS0" --data-binary "@$TMP_DIR/h2_del_ok.json" "${H2_URL}/sync.php?lock_delegate")" "200" "PHP PUT ?lock_delegate accepts issued_at within +7200s skew"
 
-"$SERVER_BIN" sign-test sign-lock-delegate --sk "$H2_ADMIN_SK" --lock-pub "$H2_LP" --write-url "${H2_URL}/sync.php" --read-url "${H2_URL}/humoco_sync_data" --issued "$((H2_NOW + 7220))" > "$TMP_DIR/h2_del_bad.json"
+"$SERVER_BIN" sign-test sign-lock-delegate --sk "$H2_ADMIN_SK" --lock-pub "$H2_LP" --write-url "${H2_URL}/sync.php" --read-url "${H2_URL}/postbox_data" --issued "$((H2_NOW + 7220))" > "$TMP_DIR/h2_del_bad.json"
 H2_DT1="$(date +%s)"; H2_DN1="$(rand_nonce)"
 H2_DS1="$("$SERVER_BIN" sign-test sign-admin --sk "$H2_ADMIN_SK" --action PUT_LOCK_DELEGATE --ts "$H2_DT1" --nonce "$H2_DN1" --body-file "$TMP_DIR/h2_del_bad.json")"
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $H2_ADMIN_PK" -H "X-Drop-Timestamp: $H2_DT1" -H "X-Drop-Nonce: $H2_DN1" -H "X-Drop-Signature: $H2_DS1" --data-binary "@$TMP_DIR/h2_del_bad.json" "${H2_URL}/sync.php?lock_delegate")" "400" "PHP PUT ?lock_delegate rejects issued_at > now + 7200 with 400"

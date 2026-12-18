@@ -1,4 +1,4 @@
-# Formal TLA+ Models for `humoco-sync` Single-Server (`N = 1`) Sync-Locks (`v1.0`)
+# Formal TLA+ Models for `human-money-postbox` Single-Server (`N = 1`) Sync-Locks (`v1.0`)
 
 This directory contains the `v1.0` TLA+ specifications verifying the safety and liveness invariants of strictly single-server (`N = 1`), pubkey-pinned Sync-Locks (no committees, no rotation):
 
