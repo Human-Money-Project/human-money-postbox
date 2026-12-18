@@ -187,7 +187,7 @@ Instead of polling foreign slots via `index.json`, callers deposit encrypted `Po
   - **Server-side Retention TTL:** `90` days (`7_776_000` s) per entry measured from server `received_at`; expired entries are pruned before quota checks, on `GET ?post_inbox`, and during maintenance.
   - **Inbox Total Limit:** max `32` entries **and** max `4 MiB` (`4_194_304` B) payload sum → `507` (`{"error":"inbox_full"}`).
   - **Per Personal Ticket Hash:** max `4` entries **and** max `512 KiB` (`524_288` B) → `507` (`{"error":"ticket_quota_exceeded"}`).
-  - **All `open_token` Hashes Combined:** max `8` entries **and** max `1 MiB` (`1_048_576` B) → `507` (`{"error":"ticket_quota_exceeded"}`), guaranteeing at least `24` slots / `3 MiB` reserved for known contacts and WoT peers.
+  - **All `open_token` Hashes Combined:** max `16` entries (with a per-IP unacked cap of `3` → `429 open_token_ip_quota_exceeded`) **and** max `1 MiB` (`1_048_576` B) → `507` (`{"error":"ticket_quota_exceeded"}`), guaranteeing at least `16` slots / `3 MiB` reserved for known contacts and WoT peers.
 - **Endpoints:**
   1. `PUT ?post_acl` (signed `PUT` / `post_acl`, max 256 KiB): strict JSON `{"salt_b64":"<22-char base64url>","ticket_hashes_hex":["<32-hex>",...],"open_token_hashes_hex":["<32-hex>",...]}` → `200 {"status":"ok","ticket_hashes":N,"open_token_hashes":M}`.
   2. `GET ?post_salt&slot=<hex64>` (public, IP rate-limited): `200 {"salt_b64":"...","max_entry_bytes":524288}` (`Cache-Control: no-store`) or `404` if missing/unpermitted.
@@ -278,7 +278,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
      }
    }
    ```
-   `inode_warning` becomes `true` when `used_inodes * 100 >= max_inodes * 80`. When `used_inodes >= max_inodes`, `POST ?lock_ticket` rejects new anchor buckets with `507 Insufficient Storage` while writes inside already-created active buckets continue until filesystem capacity.
+   `inode_warning` becomes `true` when `used_inodes * 100 >= max_inodes * 80`. When `used_inodes >= max_inodes`, `POST ?lock_ticket` and new slot creation in `POST ?lock` fail closed with `507 Insufficient Storage` (keeping idempotent retries unaffected).
 
 ### 6.2 Selftest (`GET|POST /sync.php?lock_selftest`) & External Probe
 

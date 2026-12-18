@@ -23,7 +23,7 @@ Stop writes (`systemctl stop` or maintenance freeze) **before** taking or copyin
 
 ## 2. Never Run Two Active Writers Simultaneously
 
-- **One Writer Only:** Never run two active servers (Active-Active) or asynchronous failover replicas sharing the same `lock_pub` / `.lock_key.php` / `db.redb`.
+- **One Writer Only:** Never run two active servers (Active-Active) or asynchronous failover replicas sharing the same `lock_pub` / `.lock_key.php` / `postbox.redb`.
 - **High Availability (`RPO = 0`):** Multi-node HA behind one `lock_pub` is only safe with **strictly one active writer + synchronous replication (`RPO = 0`) and fencing/STONITH** before returning HTTP `200`.
 - **Static Reads Can Scale Freely:** Immutable `.lock` files (`Cache-Control: immutable`) can safely be cached or mirrored by CDNs and read-only replicas.
 - **Need Multi-Operator Fault Tolerance?** Short outages of an `N = 1` server simply fall back to **Offline-Yellow** in the app (vouchers remain spendable). True multi-operator / stranger-safe fault-tolerant cells belong to **Phase 2 (`human-money-node` / HMNN v2)**.
@@ -37,10 +37,10 @@ Because `AnchorManifest` pins only your cryptographic keys (`admin_pub`, `lock_p
 ### Step 1 — Freeze the Old Server (Safe Rollback Window)
 1. In **Human Money App → Settings → Own Sync Service**, click **Start Move / Freeze Old Server** (this signs an immediate write-freeze `PUT ?revoke` on the old server; you do **not** need the new server online yet).
 2. While Step 2 has not been triggered, you can safely abort and unfreeze the old server at any time.
-3. Keep `post.ttl_days` in mind (**default 21 days** on PHP, configurable higher in `config.example.php` / `config.toml` if your members stay offline longer between server moves).
+3. Keep `post.ttl_days` in mind (**default 90 days**, configurable higher in `config.example.php` / `config.toml` if your members stay offline longer between server moves).
 
 ### Copy Data Safely
-4. **Stop the server** (`systemctl stop humoco-postbox` on Rust, or keep the old PHP server frozen) **before** copying `<data_dir>` / `db.redb` (including `revocation.json` / `revocation` state, `.lock_key.php` or `SERVER_META["lock_key"]`, `locks/`, and pending `post` inbox messages) to the new host.
+4. **Stop the server** (`systemctl stop human-money-postbox` on Rust, or keep the old PHP server frozen) **before** copying `<data_dir>` / `postbox.redb` (including `revocation.json` / `revocation` state, `.lock_key.php` or `SERVER_META["lock_key"]`, `locks/`, and pending `post` inbox messages) to the new host.
    *(If migrating PHP → Rust, import/migrate `<data_dir>` cleanly and preserve `admin_pubkey` + `lock_key`.)*
 5. Configure the new server with the **new** `public_base_url`, same `data_dir` name, and `lock.enabled = true`. Because the copied state carries the active `revocation`, the new server boots **safely paused (`410`)** and cannot accept conflicting writes prematurely.
 
@@ -52,8 +52,8 @@ Because `AnchorManifest` pins only your cryptographic keys (`admin_pub`, `lock_p
    - Clears the pause on the new server (`PUT ?revoke` with `clear: true` — **Point of No Return**), and
    - Updates the signed `replacement` signpost on the old server URL via `PUT ?revoke`.
 7. **Decommission the Old Server Cleanly:**
-   - Set `lock.enabled = false` (`'enabled' => false` in `config.php` / `enabled = false` in `config.toml`) on the **old** server and **delete the old private lock key** (`.lock_key.php` / `SERVER_META["lock_key"]`).
-   - Keep the old server online for **several weeks** (at least longer than `post.ttl_days` and typical member offline gaps): `POST ?lock` and `POST ?lock_ticket` on the retired old server still return `410 Gone` with the signed `SyncRevocationNotice` signpost so returning members automatically follow the move (`v1 -> v2 -> v3`) and pick up their copied inbox messages even after 20+ days offline.
+   - Set `lock.enabled = false` (`'enabled' => false` in `config.php` / `enabled = false` in `config.toml`) on the **old** server. On PHP shared hosting, also delete `<data_dir>/.lock_key.php`; on Rust, leave the existing `postbox.redb` intact (startup intentionally enforces the Anti-Amnesia `lock_key` guard whenever lock buckets remain in `postbox.redb`).
+   - Keep the old server online for **several weeks** (at least longer than `post.ttl_days` and typical member offline gaps): `POST ?lock` and `POST ?lock_ticket` on the retired old server still return `410 Gone` with the signed `SyncRevocationNotice` signpost so returning members automatically follow the move (`v1 -> v2 -> v3`) and pick up their copied inbox messages even after 20+ days offline, while existing static `.lock` files remain readable (`200`).
 
 ---
 

@@ -1,9 +1,83 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use redb::ReadableTable;
 
 use super::*;
 use crate::config::Config;
+
+/// Aggregates `(used_bytes, slot_count, media_count)` per owner across slots, media, `POST_ACL`,
+/// and `POST_INBOXES` for consistent quota & Admin accounting across all views.
+pub(super) fn collect_storage_usage_by_owner<
+    R1: ReadableTable<&'static str, &'static [u8]>,
+    R2: ReadableTable<&'static str, &'static [u8]>,
+    R3: ReadableTable<&'static str, &'static [u8]>,
+    R4: ReadableTable<&'static str, &'static [u8]>,
+>(
+    slot_meta: &R1,
+    media_meta: &R2,
+    post_acl: &R3,
+    post_inboxes: &R4,
+    only_owners: Option<&BTreeSet<String>>,
+) -> Result<BTreeMap<String, (u64, usize, usize)>, DbError> {
+    let mut usage: BTreeMap<String, (u64, usize, usize)> = BTreeMap::new();
+    let wanted = |pk: &str| only_owners.is_none_or(|set| set.contains(pk));
+
+    for entry in slot_meta.iter()? {
+        let (_, v) = entry?;
+        let m: SlotMetaRecord = serde_json::from_slice(v.value())?;
+        if wanted(&m.owner_pubkey) {
+            let u = usage.entry(m.owner_pubkey).or_default();
+            u.0 = u.0.saturating_add(m.size as u64);
+            u.1 += 1;
+        }
+    }
+    for entry in media_meta.iter()? {
+        let (_, v) = entry?;
+        let m: MediaMetaRecord = serde_json::from_slice(v.value())?;
+        if wanted(&m.owner_pubkey) {
+            let u = usage.entry(m.owner_pubkey).or_default();
+            u.0 = u.0.saturating_add(m.size as u64);
+            u.2 += 1;
+        }
+    }
+    for entry in post_acl.iter()? {
+        let (k, v) = entry?;
+        let pk = k.value();
+        if wanted(pk) {
+            let u = usage.entry(pk.to_string()).or_default();
+            u.0 = u.0.saturating_add(v.value().len() as u64);
+        }
+    }
+    for entry in post_inboxes.iter()? {
+        let (k, v) = entry?;
+        let pk = k.value();
+        if wanted(pk) {
+            let u = usage.entry(pk.to_string()).or_default();
+            u.0 = u.0.saturating_add(v.value().len() as u64);
+            u.1 += 1;
+        }
+    }
+
+    Ok(usage)
+}
+
+pub(super) fn collect_owner_storage_usage<
+    R1: ReadableTable<&'static str, &'static [u8]>,
+    R2: ReadableTable<&'static str, &'static [u8]>,
+    R3: ReadableTable<&'static str, &'static [u8]>,
+    R4: ReadableTable<&'static str, &'static [u8]>,
+>(
+    slot_meta: &R1,
+    media_meta: &R2,
+    post_acl: &R3,
+    post_inboxes: &R4,
+    pubkey: &str,
+) -> Result<(u64, usize, usize), DbError> {
+    let only: BTreeSet<String> = [pubkey.to_string()].into_iter().collect();
+    let map =
+        collect_storage_usage_by_owner(slot_meta, media_meta, post_acl, post_inboxes, Some(&only))?;
+    Ok(map.get(pubkey).copied().unwrap_or((0, 0, 0)))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ensure_quota_with_media_eviction<

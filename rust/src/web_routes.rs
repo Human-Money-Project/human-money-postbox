@@ -61,6 +61,18 @@ pub fn web_router(cfg: &Config) -> Router<AppState> {
     router
 }
 
+pub(crate) fn rate_limited_html_response(cfg: &Config) -> Response {
+    html_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        layout_html(
+            "Rate Limit Exceeded",
+            &cfg.mode.service_name,
+            &cfg.mode.operator_contact,
+            r#"<div class="alert err">Too many requests. Please try again shortly.</div>"#,
+        ),
+    )
+}
+
 pub(crate) fn html_response(status: StatusCode, body: String) -> Response {
     html_response_with_csp(
         status,
@@ -600,9 +612,6 @@ async fn register_email_submit(
         &headers,
         state.config.server.trusted_proxy_hops,
     );
-    if !state.rate_limiter.allow_ip(ip) {
-        return Redirect::to(&format!("{}?err=Rate+limit+exceeded", reg_base)).into_response();
-    }
     let Some(pubkey) = normalize_pubkey_hex(&form.pubkey) else {
         return Redirect::to(&format!("{}?err=Invalid+public+sync+key", reg_base)).into_response();
     };
@@ -712,12 +721,7 @@ struct TokenForm {
     token: String,
 }
 
-async fn register_confirm(
-    State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-) -> Response {
+async fn register_confirm(State(state): State<AppState>, Query(q): Query<TokenQuery>) -> Response {
     let reg_base = register_path_with_prefix(&state.config);
     let root_path = if state.config.base_path_prefix().is_empty() {
         "/".to_string()
@@ -730,22 +734,6 @@ async fn register_confirm(
     if !state.config.gate_enabled("email") {
         return Redirect::to(&format!("{}?err=Email+registration+disabled", reg_base))
             .into_response();
-    }
-    let ip = extract_client_ip(
-        peer.map(|ConnectInfo(s)| s),
-        &headers,
-        state.config.server.trusted_proxy_hops,
-    );
-    if !state.rate_limiter.allow_ip(ip) {
-        return html_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            layout_html(
-                "Rate Limit Exceeded",
-                &state.config.mode.service_name,
-                &state.config.mode.operator_contact,
-                r#"<div class="alert err">Too many requests. Please try again shortly.</div>"#,
-            ),
-        );
     }
     let now = unix_now();
     let claims = match verify_stateless_token(state.db.pepper(), &q.token, "confirm_register", now)
@@ -796,8 +784,6 @@ async fn register_confirm(
 
 async fn register_confirm_post(
     State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
-    headers: HeaderMap,
     Form(form): Form<TokenForm>,
 ) -> Response {
     if let Some(resp) = reject_if_revoked_registration(&state, false) {
@@ -815,22 +801,6 @@ async fn register_confirm_post(
     if !state.config.gate_enabled("email") {
         return Redirect::to(&format!("{}?err=Email+registration+disabled", reg_base))
             .into_response();
-    }
-    let ip = extract_client_ip(
-        peer.map(|ConnectInfo(s)| s),
-        &headers,
-        state.config.server.trusted_proxy_hops,
-    );
-    if !state.rate_limiter.allow_ip(ip) {
-        return html_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            layout_html(
-                "Rate Limit Exceeded",
-                &state.config.mode.service_name,
-                &state.config.mode.operator_contact,
-                r#"<div class="alert err">Too many requests. Please try again shortly.</div>"#,
-            ),
-        );
     }
     let now = unix_now();
     let claims =
@@ -882,8 +852,6 @@ struct RedeemForm {
 
 async fn register_redeem_submit(
     State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
-    headers: HeaderMap,
     Form(form): Form<RedeemForm>,
 ) -> Response {
     if let Some(resp) = reject_if_revoked_registration(&state, false) {
@@ -892,14 +860,6 @@ async fn register_redeem_submit(
     let reg_base = register_path_with_prefix(&state.config);
     if !state.config.gate_enabled("code") {
         return Redirect::to(&format!("{}?err=Code+redemption+disabled", reg_base)).into_response();
-    }
-    let ip = extract_client_ip(
-        peer.map(|ConnectInfo(s)| s),
-        &headers,
-        state.config.server.trusted_proxy_hops,
-    );
-    if !state.rate_limiter.allow_ip(ip) {
-        return Redirect::to(&format!("{}?err=Rate+limit+exceeded", reg_base)).into_response();
     }
     let Some(pubkey) = normalize_pubkey_hex(&form.pubkey) else {
         return Redirect::to(&format!("{}?err=Invalid+public+sync+key", reg_base)).into_response();
@@ -963,9 +923,6 @@ async fn register_pow_challenge_json(
         &headers,
         state.config.server.trusted_proxy_hops,
     );
-    if !state.rate_limiter.allow_ip(ip) {
-        return json_error(StatusCode::TOO_MANY_REQUESTS, "IP rate limit exceeded");
-    }
     let Json(payload) = match payload_res {
         Ok(v) => v,
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON body"),
@@ -1019,9 +976,6 @@ async fn register_pow_submit_json(
         &headers,
         state.config.server.trusted_proxy_hops,
     );
-    if !state.rate_limiter.allow_ip(ip) {
-        return json_error(StatusCode::TOO_MANY_REQUESTS, "IP rate limit exceeded");
-    }
     let Json(payload) = match payload_res {
         Ok(v) => v,
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON body"),
@@ -1132,9 +1086,6 @@ async fn register_pow_submit(
         &headers,
         state.config.server.trusted_proxy_hops,
     );
-    if !state.rate_limiter.allow_ip(ip) {
-        return Redirect::to(&format!("{}?err=Rate+limit+exceeded", reg_base)).into_response();
-    }
     let Some(pubkey) = normalize_pubkey_hex(&form.pubkey) else {
         return Redirect::to(&format!("{}?err=Invalid+public+sync+key", reg_base)).into_response();
     };
@@ -1211,9 +1162,6 @@ async fn register_open_submit(
         &headers,
         state.config.server.trusted_proxy_hops,
     );
-    if !state.rate_limiter.allow_ip(ip) {
-        return Redirect::to(&format!("{}?err=Rate+limit+exceeded", reg_base)).into_response();
-    }
     let Some(pubkey) = normalize_pubkey_hex(&form.pubkey) else {
         return Redirect::to(&format!("{}?err=Invalid+public+sync+key", reg_base)).into_response();
     };
@@ -1259,19 +1207,9 @@ struct DeleteRequestForm {
 
 async fn register_delete_request(
     State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
-    headers: HeaderMap,
     Form(form): Form<DeleteRequestForm>,
 ) -> Response {
     let reg_base = register_path_with_prefix(&state.config);
-    let ip = extract_client_ip(
-        peer.map(|ConnectInfo(s)| s),
-        &headers,
-        state.config.server.trusted_proxy_hops,
-    );
-    if !state.rate_limiter.allow_ip(ip) {
-        return Redirect::to(&format!("{}?err=Rate+limit+exceeded", reg_base)).into_response();
-    }
     let Some(pubkey) = normalize_pubkey_hex(&form.pubkey) else {
         return Redirect::to(&format!("{}?err=Invalid+public+sync+key", reg_base)).into_response();
     };
@@ -1331,27 +1269,9 @@ async fn register_delete_request(
 
 async fn register_delete_confirm(
     State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
-    headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
     let reg_base = register_path_with_prefix(&state.config);
-    let ip = extract_client_ip(
-        peer.map(|ConnectInfo(s)| s),
-        &headers,
-        state.config.server.trusted_proxy_hops,
-    );
-    if !state.rate_limiter.allow_ip(ip) {
-        return html_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            layout_html(
-                "Rate Limit Exceeded",
-                &state.config.mode.service_name,
-                &state.config.mode.operator_contact,
-                r#"<div class="alert err">Too many requests. Please try again shortly.</div>"#,
-            ),
-        );
-    }
     let now = unix_now();
     let claims = match verify_stateless_token(state.db.pepper(), &q.token, "delete_account", now) {
         Ok(c) => c,
@@ -1422,27 +1342,9 @@ async fn register_delete_confirm(
 
 async fn register_delete_confirm_post(
     State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
-    headers: HeaderMap,
     Form(form): Form<TokenForm>,
 ) -> Response {
     let reg_base = register_path_with_prefix(&state.config);
-    let ip = extract_client_ip(
-        peer.map(|ConnectInfo(s)| s),
-        &headers,
-        state.config.server.trusted_proxy_hops,
-    );
-    if !state.rate_limiter.allow_ip(ip) {
-        return html_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            layout_html(
-                "Rate Limit Exceeded",
-                &state.config.mode.service_name,
-                &state.config.mode.operator_contact,
-                r#"<div class="alert err">Too many requests. Please try again shortly.</div>"#,
-            ),
-        );
-    }
     let now = unix_now();
     let claims = match verify_stateless_token(state.db.pepper(), &form.token, "delete_account", now)
     {

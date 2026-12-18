@@ -2690,6 +2690,78 @@ async fn test_parity_zero_media_caps_and_zero_rotation_timestamps() {
             .is_some(),
         "max_channel_mb=0 rejection must NOT evict existing media"
     );
+
+    // 3. media.max_user_bytes = 0 -> 507 on BOTH DB and HTTP PUT /sync.php without evicting
+    let mut cfg_zero_user_bytes = (*srv_seed.state.config).clone();
+    if let Some(prof) = cfg_zero_user_bytes.profiles.get_mut("friends") {
+        if let Some(mq) = prof.channels.get_mut("media") {
+            mq.max_user_bytes = Some(0);
+        }
+    }
+    let put_zero_user_db = srv_seed.state.db.put_media(
+        &cfg_zero_user_bytes,
+        &user_pk,
+        &blocked_media_id,
+        b"small-media",
+        &ConditionalPrecondition::None,
+        now as u64,
+    );
+    match put_zero_user_db {
+        Err(DbError::Http { status, .. }) => assert_eq!(
+            status, 507,
+            "max_user_bytes=0 must reject DB put_media with 507 Insufficient Storage (PHP parity)"
+        ),
+        other => panic!("Expected 507 DbError::Http for max_user_bytes=0, got {other:?}"),
+    }
+    assert!(
+        srv_seed
+            .state
+            .db
+            .get_media_blob(&cfg_zero_user_bytes, &existing_media_id, now as u64)
+            .unwrap()
+            .is_some(),
+        "max_user_bytes=0 rejection must NOT evict existing media"
+    );
+
+    let mut cfg_http_zero = base_hybrid_config(&admin_pk);
+    cfg_http_zero.media.max_user_bytes = 0;
+    if let Some(prof) = cfg_http_zero.profiles.get_mut("friends") {
+        if let Some(mq) = prof.channels.get_mut("media") {
+            mq.max_user_bytes = Some(0);
+        }
+    }
+    let srv_zero_user = TestServer::start(cfg_http_zero).await;
+    srv_zero_user
+        .state
+        .db
+        .put_admin_members(
+            &srv_zero_user.state.config,
+            "card",
+            std::slice::from_ref(&user_pk),
+            now as u64,
+        )
+        .unwrap();
+    let http_hdrs = sign_member_headers(
+        &user_sk,
+        "PUT",
+        "media",
+        &blocked_media_id,
+        now,
+        b"small-media",
+    );
+    let mut http_req = srv_zero_user
+        .client
+        .put(format!("{}/sync.php", srv_zero_user.base_url))
+        .body(b"small-media".to_vec());
+    for (k, v) in http_hdrs {
+        http_req = http_req.header(k, v);
+    }
+    let http_resp = http_req.send().await.unwrap();
+    assert_eq!(
+        http_resp.status().as_u16(),
+        507,
+        "HTTP PUT media with max_user_bytes=0 must return 507 Insufficient Storage (not 413)"
+    );
     let _ = admin_sk;
 }
 

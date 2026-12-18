@@ -147,9 +147,6 @@ async fn handle_sync_endpoint(
 
     let peer_addr = peer.map(|ConnectInfo(s)| s);
     let client_ip = extract_client_ip(peer_addr, &headers, state.config.server.trusted_proxy_hops);
-    if !state.rate_limiter.allow_ip(client_ip) {
-        return json_error(StatusCode::TOO_MANY_REQUESTS, "IP rate limit exceeded");
-    }
 
     let query_params = parse_query_map(&uri);
 
@@ -757,14 +754,12 @@ async fn handle_put_slot(state: &AppState, headers: &HeaderMap, body: Body) -> R
         Err(e) => return db_err_to_response(e),
     };
     let channel_max_bytes = if channel == "media" {
-        let media_q = access.profile.channels.get("media");
-        let max_blob = media_q
+        access
+            .profile
+            .channels
+            .get("media")
             .map(|q| q.max_bytes)
-            .unwrap_or(state.config.media.max_bytes);
-        let max_user = media_q
-            .and_then(|q| q.max_user_bytes)
-            .unwrap_or(state.config.media.max_user_bytes);
-        max_blob.min(usize::try_from(max_user).unwrap_or(usize::MAX))
+            .unwrap_or(state.config.media.max_bytes)
     } else {
         let Some(ch_quota) = access.profile.channels.get(&channel) else {
             return json_error(StatusCode::FORBIDDEN, "Channel disabled in profile");
@@ -1252,7 +1247,6 @@ async fn handle_post_lock(state: &AppState, body: Body) -> Response {
 
 async fn handle_static_lock(
     State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     method: Method,
     Path((quarter, bucket, filename)): Path<(String, String, String)>,
     headers: HeaderMap,
@@ -1260,12 +1254,7 @@ async fn handle_static_lock(
     if method != Method::GET && method != Method::HEAD {
         return static_method_not_allowed();
     }
-    let peer_addr = peer.map(|ConnectInfo(s)| s);
-    let client_ip = extract_client_ip(peer_addr, &headers, state.config.server.trusted_proxy_hops);
-    if !state.rate_limiter.allow_ip(client_ip) {
-        return json_error(StatusCode::TOO_MANY_REQUESTS, "IP rate limit exceeded");
-    }
-    if !state.config.lock.enabled || !quarter.is_ascii() {
+    if !quarter.is_ascii() {
         return StatusCode::NOT_FOUND.into_response();
     }
     let Some(file_hex) = filename.strip_suffix(".lock") else {
@@ -1294,18 +1283,12 @@ async fn handle_static_lock(
 
 async fn handle_static_data(
     State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     method: Method,
     Path(filename): Path<String>,
     headers: HeaderMap,
 ) -> Response {
     if method != Method::GET && method != Method::HEAD {
         return static_method_not_allowed();
-    }
-    let peer_addr = peer.map(|ConnectInfo(s)| s);
-    let client_ip = extract_client_ip(peer_addr, &headers, state.config.server.trusted_proxy_hops);
-    if !state.rate_limiter.allow_ip(client_ip) {
-        return json_error(StatusCode::TOO_MANY_REQUESTS, "IP rate limit exceeded");
     }
 
     if filename.is_empty()
@@ -1671,6 +1654,10 @@ async fn handle_put_post_acl(state: &AppState, headers: &HeaderMap, body: Body) 
 }
 
 async fn handle_get_post_salt(state: &AppState, raw_slot: &str) -> Response {
+    let now = unix_now();
+    if let Some(resp) = check_effectively_revoked_response(state, now, false) {
+        return resp;
+    }
     let Some(slot_pk) = normalize_pubkey_hex(raw_slot) else {
         return json_error(StatusCode::BAD_REQUEST, "Missing or invalid slot parameter");
     };
@@ -1680,7 +1667,7 @@ async fn handle_get_post_salt(state: &AppState, raw_slot: &str) -> Response {
             "Slot parameter must be lowercase hex",
         );
     }
-    match state.db.get_post_salt(&state.config, &slot_pk, unix_now()) {
+    match state.db.get_post_salt(&state.config, &slot_pk, now) {
         Ok(Some(salt_resp)) => {
             let mut resp = (StatusCode::OK, Json(salt_resp)).into_response();
             resp.headers_mut()

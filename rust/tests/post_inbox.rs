@@ -970,6 +970,23 @@ async fn post_inbox_revocation_parity_blocks_writes_allows_drain_and_ack() {
     let dep_json: serde_json::Value = dep_revoked.json().await.unwrap();
     assert_eq!(dep_json["revocation"]["drop_pub"], admin_pk);
 
+    let salt_revoked = srv
+        .client
+        .get(format!(
+            "{}/sync.php?post_salt&slot={}",
+            srv.base_url, owner_pk
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        salt_revoked.status().as_u16(),
+        410,
+        "GET ?post_salt must return 410 Gone during active revocation"
+    );
+    let salt_json: serde_json::Value = salt_revoked.json().await.unwrap();
+    assert_eq!(salt_json["revocation"]["drop_pub"], admin_pk);
+
     // Reads & acknowledgements MUST still succeed during active revocation
     let pull = get_post_inbox(&srv, &owner_sk, None).await;
     assert_eq!(pull.status().as_u16(), 200);
@@ -1169,4 +1186,135 @@ async fn admin_members_summary_counts_post_acl_and_inbox_usage() {
     let after_ack = srv.state.db.list_admin_members_summary().unwrap();
     assert_eq!(after_ack[0].slot_count, 0);
     assert_eq!(after_ack[0].used_bytes, acl_only_bytes);
+}
+
+#[tokio::test]
+async fn admin_user_summaries_include_post_acl_and_inbox_usage() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let (user_sk, user_pk) = gen_keypair();
+    let srv = TestServer::start(base_hybrid_config(&admin_pk)).await;
+    let now = unix_now();
+
+    srv.state
+        .db
+        .register_or_upgrade_user(&srv.state.config, &user_pk, "free", None, None, "open", now)
+        .unwrap();
+
+    let salt = [0x92u8; 16];
+    let ticket = derive_test_ticket(32, &salt);
+    assert_eq!(
+        put_post_acl(&srv, &user_sk, &salt, &[hash16_hex(&ticket)], &[])
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let after_acl = srv
+        .state
+        .db
+        .get_admin_user_summary(&srv.state.config, &user_pk, now)
+        .unwrap()
+        .unwrap();
+    let acl_only_bytes = after_acl.used_bytes;
+    assert!(
+        acl_only_bytes > 0,
+        "get_admin_user_summary must count POST_ACL bytes"
+    );
+    assert_eq!(after_acl.slot_count, 0);
+
+    let (entry, _, _) = build_post_box_entry(121, 4096);
+    assert_eq!(
+        deposit_with_ticket(&srv, &user_pk, Some(&hex::encode(ticket)), &entry)
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let listed = srv
+        .state
+        .db
+        .list_admin_users(&srv.state.config, now)
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].pubkey, user_pk);
+    assert_eq!(
+        listed[0].slot_count, 1,
+        "list_admin_users must count active POST_INBOXES"
+    );
+    assert!(
+        listed[0].used_bytes > acl_only_bytes + entry.len() as u64,
+        "list_admin_users must include POST_ACL + POST_INBOXES bytes"
+    );
+
+    let single = srv
+        .state
+        .db
+        .get_admin_user_summary(&srv.state.config, &user_pk, now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(single.slot_count, listed[0].slot_count);
+    assert_eq!(single.used_bytes, listed[0].used_bytes);
+}
+
+#[tokio::test]
+async fn post_inbox_honors_configured_ttl_days() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (owner_sk, owner_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.profiles
+        .get_mut("friends")
+        .unwrap()
+        .channels
+        .get_mut("post")
+        .unwrap()
+        .ttl_days = 1;
+    let srv = TestServer::start(cfg).await;
+    authorize_post_members(&srv, &admin_sk, &[&owner_pk]).await;
+
+    let salt = [0x93u8; 16];
+    let ticket = derive_test_ticket(33, &salt);
+    assert_eq!(
+        put_post_acl(&srv, &owner_sk, &salt, &[hash16_hex(&ticket)], &[])
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let (entry, tag, _) = build_post_box_entry(122, 4096);
+    let ticket_hex = hex::encode(ticket);
+    let t0 = unix_now();
+    let client_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    srv.state
+        .db
+        .deposit_post_entry(
+            &srv.state.config,
+            &owner_pk,
+            Some(&ticket_hex),
+            client_ip,
+            &entry,
+            t0,
+        )
+        .unwrap();
+
+    // At +12h (< 1 day), message must still be returned.
+    let (hmpost_live, _) = srv
+        .state
+        .db
+        .get_post_inbox(&srv.state.config, &owner_pk, t0 + 12 * 3600)
+        .unwrap();
+    assert_eq!(parse_hmpost02_tags(&hmpost_live), vec![tag]);
+
+    // At +2 days (>= 1 day configured ttl_days, well below 90d), message must be expired.
+    let (hmpost_expired, _) = srv
+        .state
+        .db
+        .get_post_inbox(&srv.state.config, &owner_pk, t0 + 2 * 86_400)
+        .unwrap();
+    assert!(
+        parse_hmpost02_tags(&hmpost_expired).is_empty(),
+        "get_post_inbox must honor configured post.ttl_days=1 instead of hardcoded 90 days"
+    );
 }

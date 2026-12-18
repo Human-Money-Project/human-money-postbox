@@ -2232,6 +2232,54 @@ EOF
   kill "$empty_ch_pid" 2>/dev/null || true
   wait "$empty_ch_pid" 2>/dev/null || true
   assert_contains "$empty_ch_status" '"channel_counts":{}' "SYNC-S06-13 (FIND-01): GET ?status emits JSON object {} for empty channels"
+
+  # SYNC-S06-14: PHP honors configured public_base_url over spoofed Host header, and returns 410 on ?post_salt when revoked
+  local pbu_dir="$s06_dir/pbu"
+  mkdir -p "$pbu_dir"
+  cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$pbu_dir/"
+  cat > "$pbu_dir/config.php" <<EOF
+<?php
+return [
+    'admin_pubkey' => '${s_admin_pk}',
+    'data_dir' => 'postbox_data',
+    'public_base_url' => 'https://postbox.example.org/sub',
+    'max_members' => 300,
+    'max_total_storage_mb' => 64,
+    'disable_rate_limit' => true,
+    'channels' => ['card' => ['max_bytes' => 524288, 'ttl_days' => 30], 'post' => ['max_bytes' => 524288, 'ttl_days' => 90]],
+    'lock' => ['enabled' => false],
+];
+EOF
+  local pbu_port
+  pbu_port="$(pick_free_port 18995)"
+  PHP_CLI_SERVER_WORKERS=1 php -d opcache.enable=0 -S "127.0.0.1:${pbu_port}" -t "$pbu_dir" "$pbu_dir/sync.php" > "$s06_dir/pbu.log" 2>&1 &
+  local pbu_pid=$!
+  for _ in $(seq 1 40); do
+    if curl -sf "http://127.0.0.1:${pbu_port}/sync.php?info" >/dev/null 2>&1; then break; fi
+    sleep 0.1
+  done
+  local pbu_info
+  pbu_info="$(curl -sf -H "Host: evil.example" "http://127.0.0.1:${pbu_port}/sync.php?info")"
+  assert_contains "$pbu_info" '"read_url":"https://postbox.example.org/sub/postbox_data"' "SYNC-S06-14: PHP GET ?info uses configured public_base_url instead of Host header"
+
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  "$helper_bin" sign-test sign-revoke-notice \
+    --sk "$s_admin_sk" \
+    --write-url "https://postbox.example.org/sub/sync.php" \
+    --issued "$ts" \
+    --effective "$ts" \
+    --reason "canonical-move" \
+    --rep-write "https://new-postbox.example.org/sync.php" \
+    --rep-read "https://new-postbox.example.org/postbox_data" \
+    --rep-pub "$s_admin_pk" > "$s06_dir/pbu_revoke.json"
+  local rev_sig
+  rev_sig="$("$helper_bin" sign-test sign-admin --sk "$s_admin_sk" --action PUT_REVOKE --ts "$ts" --nonce "$nonce" --body-file "$s06_dir/pbu_revoke.json")"
+  local pbu_rev_code
+  pbu_rev_code="$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "Host: 127.0.0.1:${pbu_port}" -H "X-Drop-Pubkey: $s_admin_pk" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $rev_sig" --data-binary "@$s06_dir/pbu_revoke.json" "http://127.0.0.1:${pbu_port}/sync.php?revoke")"
+  assert_eq "$pbu_rev_code" "200" "SYNC-S06-14: PUT ?revoke accepts public_base_url-bound notice behind reverse proxy"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${pbu_port}/sync.php?post_salt&slot=${s_admin_pk}")" "410" "SYNC-S06-14: PHP GET ?post_salt returns 410 when server is revoked"
+  kill "$pbu_pid" 2>/dev/null || true
+  wait "$pbu_pid" 2>/dev/null || true
 }
 
 echo "Building human-money-postbox binary (offline)..."

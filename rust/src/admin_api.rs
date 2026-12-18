@@ -67,12 +67,6 @@ async fn authorize_admin_api(
         headers,
         state.config.server.trusted_proxy_hops,
     );
-    if !state.rate_limiter.allow_ip(ip) {
-        return Some(json_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "IP rate limit exceeded",
-        ));
-    }
     if !state.rate_limiter.allow_admin_auth_ip(ip) {
         return Some(json_error(
             StatusCode::TOO_MANY_REQUESTS,

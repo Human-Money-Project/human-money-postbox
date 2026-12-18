@@ -183,12 +183,23 @@ fn match_ticket_in_acl(acl: &StoredPostAcl, raw_ticket: &[u8]) -> Option<(u8, [u
     }
 }
 
+pub(crate) fn resolve_post_ttl_secs(profile: &crate::config::ProfileConfig) -> u64 {
+    let days = profile
+        .channels
+        .get("post")
+        .map(|q| q.ttl_days)
+        .unwrap_or(90);
+    let effective_days = if days == 0 { 90 } else { days };
+    (effective_days as u64).saturating_mul(86_400)
+}
+
 pub(crate) fn prune_expired_post_entries(
     entries: &mut Vec<StoredPostInboxEntry>,
     now_secs: u64,
+    ttl_secs: u64,
 ) -> bool {
     let before = entries.len();
-    entries.retain(|e| now_secs.saturating_sub(e.received_at) < POST_INBOX_TTL_SECS);
+    entries.retain(|e| now_secs.saturating_sub(e.received_at) < ttl_secs);
     entries.len() != before
 }
 
@@ -469,11 +480,12 @@ impl SyncDb {
 
             let tag16 = validate_post_entry_wire(raw_entry)?;
 
+            let post_ttl_secs = resolve_post_ttl_secs(&access.profile);
             let mut inbox: StoredPostInbox = match post_inboxes.get(slot_pubkey)? {
                 Some(g) => decode_stored_post_inbox(g.value())?,
                 None => StoredPostInbox::default(),
             };
-            let pruned = prune_expired_post_entries(&mut inbox.entries, now_secs);
+            let pruned = prune_expired_post_entries(&mut inbox.entries, now_secs, post_ttl_secs);
 
             if inbox.entries.iter().any(|e| e.tag16 == tag16) {
                 if pruned {
@@ -636,10 +648,11 @@ impl SyncDb {
             Some(g) => decode_stored_post_inbox(g.value())?,
             None => StoredPostInbox::default(),
         };
+        let post_ttl_secs = resolve_post_ttl_secs(&access.profile);
         let valid_entries: Vec<&StoredPostInboxEntry> = inbox
             .entries
             .iter()
-            .filter(|e| now_secs.saturating_sub(e.received_at) < POST_INBOX_TTL_SECS)
+            .filter(|e| now_secs.saturating_sub(e.received_at) < post_ttl_secs)
             .collect();
         let hmpost02 = encode_hmpost02_inbox(&valid_entries)?;
         let etag = sha256_hex(&hmpost02);
@@ -688,9 +701,11 @@ impl SyncDb {
                 .get(pubkey)?
                 .map(|g| decode_stored_post_inbox(g.value()))
                 .transpose()?;
+            let post_ttl_secs = resolve_post_ttl_secs(&access.profile);
             let mut acked_count = 0usize;
             if let Some(mut inbox) = existing_inbox {
-                let pruned = prune_expired_post_entries(&mut inbox.entries, now_secs);
+                let pruned =
+                    prune_expired_post_entries(&mut inbox.entries, now_secs, post_ttl_secs);
                 let before = inbox.entries.len();
                 inbox.entries.retain(|e| !ack_set.contains(&e.tag16));
                 acked_count = before - inbox.entries.len();

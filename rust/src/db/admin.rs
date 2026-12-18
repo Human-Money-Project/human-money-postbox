@@ -570,42 +570,14 @@ impl SyncDb {
             return Ok(Vec::new());
         }
 
-        let mut usage: BTreeMap<String, (u64, usize, usize)> = BTreeMap::new();
-        for entry in slot_meta.iter()? {
-            let (_, v) = entry?;
-            let m: SlotMetaRecord = serde_json::from_slice(v.value())?;
-            if member_channels.contains_key(&m.owner_pubkey) {
-                let u = usage.entry(m.owner_pubkey).or_default();
-                u.0 = u.0.saturating_add(m.size as u64);
-                u.1 += 1;
-            }
-        }
-        for entry in media_meta.iter()? {
-            let (_, v) = entry?;
-            let m: MediaMetaRecord = serde_json::from_slice(v.value())?;
-            if member_channels.contains_key(&m.owner_pubkey) {
-                let u = usage.entry(m.owner_pubkey).or_default();
-                u.0 = u.0.saturating_add(m.size as u64);
-                u.2 += 1;
-            }
-        }
-        for entry in post_acl.iter()? {
-            let (k, v) = entry?;
-            let pk = k.value();
-            if member_channels.contains_key(pk) {
-                let u = usage.entry(pk.to_string()).or_default();
-                u.0 = u.0.saturating_add(v.value().len() as u64);
-            }
-        }
-        for entry in post_inboxes.iter()? {
-            let (k, v) = entry?;
-            let pk = k.value();
-            if member_channels.contains_key(pk) {
-                let u = usage.entry(pk.to_string()).or_default();
-                u.0 = u.0.saturating_add(v.value().len() as u64);
-                u.1 += 1;
-            }
-        }
+        let owners: BTreeSet<String> = member_channels.keys().cloned().collect();
+        let usage = quota::collect_storage_usage_by_owner(
+            &slot_meta,
+            &media_meta,
+            &post_acl,
+            &post_inboxes,
+            Some(&owners),
+        )?;
 
         let mut out = Vec::with_capacity(member_channels.len());
         for (pk, channels) in member_channels {

@@ -687,8 +687,8 @@ function lock_handle_ticket(array $cfg, array $keys, string $configFile, string 
         if ($ts === null || preg_match('/\A[0-9a-f]{64}\z/', $pk) !== 1 || preg_match('/\A[0-9a-f]{32}\z/', $nonce) !== 1 || preg_match('/\A[0-9a-f]{128}\z/', $sig) !== 1) lock_fail(400, 'Missing or invalid auth headers');
         if (!lock_in_time_window($ts, $now, 60)) lock_fail(401, 'Timestamp outside allowed window');
         if (!lock_verify_sig(hex2bin($pk), hex2bin($sig), "HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n{$ts}\n{$nonce}\n" . hash('sha256', $rawBody))) lock_fail(401, 'Invalid request signature');
-        if (!lock_consume_nonce($p, "req:{$nonce}", 120, $now)) lock_fail(409, 'Nonce already used');
         if (!($adminPubHex !== '' && hash_equals($adminPubHex, $pk)) && !in_array($pk, lock_read_members($configFile), true)) lock_fail(403, 'Account is not authorized for lock tickets');
+        if (!lock_consume_nonce($p, "req:{$nonce}", 120, $now)) lock_fail(409, 'Nonce already used');
     } else {
         if (!$cfg['allow_pow_tickets']) lock_fail(401, 'Authentication required for lock_ticket');
         $pts = $req['pow_timestamp'] ?? null; $pn = $req['pow_nonce'] ?? null;
@@ -963,25 +963,28 @@ function lock_run_gc(string $dataDir, int $now): array {
     $p = lock_paths($dataDir); $purgedB = 0; $purgedInodes = 0;
     // Seed used_buckets.txt before unlinking any expired buckets so cold upgrades don't undercount.
     lock_bucket_count_get($p);
-    foreach (glob($p['meta'] . '/buckets/*.json') ?: [] as $bf) {
-        $b = lock_read_json($bf); if ($b === null) continue;
-        $q = (int)($b['retain_until_quarter'] ?? 0); $thr = lock_purge_after_secs($q);
-        if ($thr === null || $now < $thr) continue;
-        $bHex = basename($bf, '.json'); $qStr = lock_format_quarter($q);
-        lock_with_lock($p['meta'] . "/buckets/{$bHex}.lockdir", static function () use ($bf, $p, $qStr, $bHex, $now, $thr, &$purgedB, &$purgedInodes): void {
-            $b2 = lock_read_json($bf); if ($b2 === null || $now < $thr) return;
-            $dir = $p['locks'] . "/{$qStr}/{$bHex}"; $removed = count($b2['slots'] ?? []);
-            if (is_dir($dir)) {
-                foreach (scandir($dir) ?: [] as $fn) { if ($fn !== '.' && $fn !== '..') @unlink("{$dir}/{$fn}"); }
-                @rmdir($dir);
-            }
-            @unlink($bf);
-            $purgedB++; $purgedInodes += $removed;
-        });
-        @rmdir($p['locks'] . "/{$qStr}");
+    try {
+        foreach (glob($p['meta'] . '/buckets/*.json') ?: [] as $bf) {
+            $b = lock_read_json($bf); if ($b === null) continue;
+            $q = (int)($b['retain_until_quarter'] ?? 0); $thr = lock_purge_after_secs($q);
+            if ($thr === null || $now < $thr) continue;
+            $bHex = basename($bf, '.json'); $qStr = lock_format_quarter($q);
+            lock_with_lock($p['meta'] . "/buckets/{$bHex}.lockdir", static function () use ($bf, $p, $qStr, $bHex, $now, $thr, &$purgedB, &$purgedInodes): void {
+                $b2 = lock_read_json($bf); if ($b2 === null || $now < $thr) return;
+                $dir = $p['locks'] . "/{$qStr}/{$bHex}"; $removed = count($b2['slots'] ?? []);
+                if (is_dir($dir)) {
+                    foreach (scandir($dir) ?: [] as $fn) { if ($fn !== '.' && $fn !== '..') @unlink("{$dir}/{$fn}"); }
+                    @rmdir($dir);
+                }
+                @unlink($bf);
+                $purgedB++; $purgedInodes += $removed;
+            });
+            @rmdir($p['locks'] . "/{$qStr}");
+        }
+    } finally {
+        if ($purgedB > 0) lock_bucket_count_add($p, -$purgedB);
+        if ($purgedInodes > 0) lock_used_inodes_add($p, -$purgedInodes);
     }
-    if ($purgedB > 0) lock_bucket_count_add($p, -$purgedB);
-    if ($purgedInodes > 0) lock_used_inodes_add($p, -$purgedInodes);
     return [$purgedB, $purgedInodes];
 }
 
@@ -1024,7 +1027,6 @@ function lock_maybe_handle_cli_router(string $dataDir, string $dataDirSetting, s
     $baseData = trim(str_replace('\\', '/', $dataDirSetting), '/');
     if ($baseData !== '' && preg_match('#^/' . preg_quote($baseData, '#') . '/locks/(\d{4}-Q[1-4])/([0-9a-f]{64})/([0-9a-f]{64})\.lock$#', $path, $lx)) {
         if ($m !== 'GET' && $m !== 'HEAD') { http_response_code(405); header('Allow: GET, HEAD'); exit; }
-        if (!$lockEnabled) { http_response_code(404); exit; }
         lock_serve_static($dataDir . "/locks/{$lx[1]}/{$lx[2]}/{$lx[3]}.lock", 'application/octet-stream', 'public, max-age=31536000, immutable');
     }
     if ($baseData !== '' && preg_match('#^/' . preg_quote($baseData, '#') . '/([^/]+)$#', $path, $dx)) {

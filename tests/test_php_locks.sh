@@ -582,6 +582,15 @@ assert_contains "$(cat "$TMP_DIR/r_fresp.json")" 'does not match manifest server
 R_LCODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/r_legacy.json" "${R_URL}/sync.php?lock")"
 assert_eq "$R_LCODE" "400" "N=1: legacy threshold/servers manifest rejected with 400"
 
+# Commit a valid 701B lock entry before disabling lock.enabled=false so we verify static reads stay 200
+R_VAL_ANC="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$R_LP" --admin-pub "$R_ADMIN_PK" --admin-sk "$R_ADMIN_SK" --quarter "$QTR" --anchor-tag "r-valid-static" --variant anchor_id)"
+assert_eq "$(issue_ticket "$R_URL" "$R_ADMIN_SK" "$R_ADMIN_PK" "$R_VAL_ANC" "$QTR" "$TMP_DIR/r_vt.json")" "200" "Issued ticket for valid static read test"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$R_LP" --admin-pub "$R_ADMIN_PK" --admin-sk "$R_ADMIN_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/r_vt.json" --anchor-tag "r-valid-static" --variant seq:0 > "$TMP_DIR/r_valid.json"
+assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/r_valid.json" "${R_URL}/sync.php?lock")" "200" "Committed static .lock entry before retirement"
+R_VAL_QTR_STR="$(ls -1 "${R_DOC}/postbox_data/locks" | head -n1)"
+R_VAL_BKT="$(ls -1 "${R_DOC}/postbox_data/locks/${R_VAL_QTR_STR}" | head -n1)"
+R_VAL_FILE_NAME="$(ls -1 "${R_DOC}/postbox_data/locks/${R_VAL_QTR_STR}/${R_VAL_BKT}" | grep '\.lock$' | head -n1)"
+
 # Stage 2b: Set lock.enabled=false -> 404 without revocation; with revocation.json & deleted .lock_key.php -> 410 without recreating key
 php -r '$c = file_get_contents($argv[1]); $c = str_replace("'\''enabled'\'' => true", "'\''enabled'\'' => false", $c); file_put_contents($argv[1], $c);' "$R_DOC/config.php"
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"probe":true,"client_nonce":"1111111111111111111111111111111111111111111111111111111111111111"}' "${R_URL}/sync.php?lock")" "404" "Stage 2b baseline: lock.enabled=false without revocation returns 404"
@@ -597,6 +606,9 @@ assert_eq "$R_GONE_LOCK" "410" "Stage 2b: retired server with lock.enabled=false
 assert_eq "$R_GONE_TKT" "410" "Stage 2b: retired server with lock.enabled=false returns 410 on ?lock_ticket"
 assert_contains "$(cat "$TMP_DIR/r_gone_lock.json")" 'https://new-host.example/sync.php' "Stage 2b: 410 includes signed replacement signpost"
 [[ ! -f "${R_DOC}/postbox_data/.lock_key.php" ]] || fail "Stage 2b: retired 410 check MUST NOT regenerate deleted .lock_key.php"
+R_STATIC_CODE="$(curl -s -o "$TMP_DIR/r_static.lock" -w '%{http_code}' "${R_URL}/postbox_data/locks/${R_VAL_QTR_STR}/${R_VAL_BKT}/${R_VAL_FILE_NAME}")"
+assert_eq "$R_STATIC_CODE" "200" "Stage 2b: existing static .lock stays readable (200) when lock.enabled=false"
+assert_eq "$(wc -c < "$TMP_DIR/r_static.lock" | tr -d ' ')" "701" "Stage 2b: static .lock remains 701 bytes"
 
 stop_php_server
 

@@ -564,6 +564,18 @@ function respond_if_revoked(array $state, $now, $lockFp, array $commonHeaders, $
 }
 
 function resolve_own_sync_urls(array $config, $dataDirSetting) {
+    $trustedBase = sync_is_trusted_canonical_url($config['public_base_url'] ?? null);
+    if ($trustedBase !== null) {
+        $cleanBase = preg_replace('#/sync(?:\.php)?\z#i', '', rtrim($trustedBase, '/'));
+        $cleanBase = rtrim((string)$cleanBase, '/');
+        $writeUrl = $cleanBase . '/sync.php';
+        if (isset($config['read_url']) && is_string($config['read_url']) && $config['read_url'] !== '') {
+            $readUrl = $config['read_url'];
+        } else {
+            $readUrl = $cleanBase . '/' . ltrim((string)$dataDirSetting, '/');
+        }
+        return [$writeUrl, $readUrl];
+    }
     $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
         || (isset($_SERVER['SERVER_PORT']) && (int)$_SERVER['SERVER_PORT'] === 443)
         || (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower($_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https');
@@ -1055,11 +1067,17 @@ function sync_encode_post_db(array $entries): string {
     return $out;
 }
 
-function sync_prune_post_entries(array &$entries, int $now): bool {
+function sync_post_ttl_secs(array $channels): int {
+    $days = isset($channels['post']['ttl_days']) ? (int)$channels['post']['ttl_days'] : 90;
+    $effectiveDays = $days > 0 ? $days : 90;
+    return $effectiveDays * 86400;
+}
+
+function sync_prune_post_entries(array &$entries, int $now, int $ttlSecs = HUMOCO_POST_INBOX_TTL_SECS): bool {
     $kept = [];
     $pruned = false;
     foreach ($entries as $e) {
-        if ($now >= $e['received_at'] && ($now - $e['received_at']) >= HUMOCO_POST_INBOX_TTL_SECS) {
+        if ($now >= $e['received_at'] && ($now - $e['received_at']) >= $ttlSecs) {
             $pruned = true;
             continue;
         }
@@ -1109,7 +1127,8 @@ function lazy_prune_slots($dataDir, array $channels, array &$state, $now) {
             $id = $parsed['id'];
             $ch = $parsed['channel'];
             if ($ch === 'post') {
-                sync_with_post_lock($dataDir, $id, static function () use ($file, &$state, $now) {
+                $postTtlSecs = sync_post_ttl_secs($channels);
+                sync_with_post_lock($dataDir, $id, static function () use ($file, &$state, $now, $postTtlSecs) {
                     $raw = @file_get_contents($file);
                     if ($raw === false) {
                         return;
@@ -1118,7 +1137,7 @@ function lazy_prune_slots($dataDir, array $channels, array &$state, $now) {
                     if ($entries === null) {
                         return;
                     }
-                    if (!sync_prune_post_entries($entries, (int)$now)) {
+                    if (!sync_prune_post_entries($entries, (int)$now, $postTtlSecs)) {
                         return;
                     }
                     $oldSz = strlen($raw);
@@ -1974,7 +1993,7 @@ if ($method === 'PUT' && isset($_GET['revoke']) && count($_GET) === 1) {
 
     $noticeCanonical = build_revocation_canonical_message($cleanNotice);
     if (!verify_ed25519_detached($noticeSig, $noticeCanonical, $state['admin_pubkey'])) {
-        sync_save_and_respond(403, $lockFp, $stateFile, $state, 'Forbidden: Invalid notice signature', $commonHeaders);
+        sync_save_and_respond(400, $lockFp, $stateFile, $state, 'Bad Request: Invalid notice signature', $commonHeaders);
     }
 
     $revJson = json_encode($cleanNotice, JSON_UNESCAPED_SLASHES);
@@ -2864,6 +2883,14 @@ if ($method === 'PUT' && isset($_GET['post_acl']) && count($_GET) === 1) {
         }
     }
     if ($deltaAcl > 0) {
+        lazy_prune_slots($dataDir, $channels, $state, $now);
+        $totalAllMediaBytes = 0;
+        if (isset($state['media_blobs']) && is_array($state['media_blobs'])) {
+            foreach ($state['media_blobs'] as $mId => $mInfo) {
+                $mFile = $dataDir . DIRECTORY_SEPARATOR . $mId . '.media.bin';
+                $totalAllMediaBytes += file_exists($mFile) ? (filesize($mFile) ?: 0) : (int)($mInfo['size'] ?? 0);
+            }
+        }
         if (($state['used_bytes'] - $totalAllMediaBytes) + $deltaAcl > $maxTotalBytes) {
             sync_respond_json_error(507, $lockFp, $stateFile, $state, 'Global sync quota exceeded', $commonHeaders);
         }
@@ -2893,6 +2920,7 @@ if ($method === 'PUT' && isset($_GET['post_acl']) && count($_GET) === 1) {
 // MAILBOX ROUTE B: GET sync.php?post_salt&slot=<hex64> (Public Salt Fetch)
 // =========================================================================
 if ($method === 'GET' && isset($_GET['post_salt'], $_GET['slot']) && count($_GET) === 2) {
+    respond_if_revoked($state, $now, $lockFp, $commonHeaders);
     if (!$disableRateLimit) {
         if (ip_is_locked($bucket, $now)) {
             sync_respond(429, $lockFp, 'Too Many Requests', array_merge($commonHeaders, ['Retry-After' => '900']));
@@ -3014,9 +3042,13 @@ if ($method === 'POST' && isset($_GET['post_deposit'], $_GET['slot']) && count($
         sync_respond_json_error(400, $lockFp, null, null, 'PostBoxEntry ct_len or length mismatch', $commonHeaders);
     }
     $tag16 = substr($rawEntry, 56, 16);
+    $postTtlSecs = sync_post_ttl_secs($channels);
+    if ($state['used_bytes'] + strlen($rawEntry) + 64 > $maxTotalBytes) {
+        lazy_prune_slots($dataDir, $channels, $state, $now);
+    }
 
     $depositResult = sync_with_post_lock($dataDir, $rawSlot, static function () use (
-        $dataDir, $rawSlot, $rawEntry, $sourceKind, $hash16Bin, $tag16, $now, &$state, $maxTotalBytes
+        $dataDir, $rawSlot, $rawEntry, $sourceKind, $hash16Bin, $tag16, $now, &$state, $maxTotalBytes, $postTtlSecs
     ) {
         $inboxFile = $dataDir . DIRECTORY_SEPARATOR . $rawSlot . '.post.bin';
         $oldFileBytes = is_file($inboxFile) ? (filesize($inboxFile) ?: 0) : 0;
@@ -3032,7 +3064,7 @@ if ($method === 'POST' && isset($_GET['post_deposit'], $_GET['slot']) && count($
             }
             $entries = $decoded;
         }
-        $pruned = sync_prune_post_entries($entries, (int)$now);
+        $pruned = sync_prune_post_entries($entries, (int)$now, $postTtlSecs);
 
         foreach ($entries as $e) {
             if ($e['tag16'] === $tag16) {
@@ -3184,9 +3216,10 @@ if ($method === 'GET' && isset($_GET['post_inbox']) && count($_GET) === 1) {
         }
         $entries = $decoded;
     }
+    $postTtlSecs = sync_post_ttl_secs($channels);
     $valid = [];
     foreach ($entries as $e) {
-        if ($now < $e['received_at'] || ($now - $e['received_at']) < HUMOCO_POST_INBOX_TTL_SECS) {
+        if ($now < $e['received_at'] || ($now - $e['received_at']) < $postTtlSecs) {
             $valid[] = $e['raw_entry'];
         }
     }
@@ -3274,7 +3307,8 @@ if ($method === 'POST' && isset($_GET['post_ack']) && count($_GET) === 1) {
         $ackSet[hex2bin(strtolower($tr))] = true;
     }
 
-    $ackResult = sync_with_post_lock($dataDir, $pubkey, static function () use ($dataDir, $pubkey, $ackSet, $now, &$state) {
+    $postTtlSecs = sync_post_ttl_secs($channels);
+    $ackResult = sync_with_post_lock($dataDir, $pubkey, static function () use ($dataDir, $pubkey, $ackSet, $now, &$state, $postTtlSecs) {
         $inboxFile = $dataDir . DIRECTORY_SEPARATOR . $pubkey . '.post.bin';
         if (!is_file($inboxFile)) {
             return ['status' => 200, 'acked' => 0];
@@ -3288,7 +3322,7 @@ if ($method === 'POST' && isset($_GET['post_ack']) && count($_GET) === 1) {
             return ['status' => 500, 'error' => 'Corrupt post inbox file'];
         }
         $oldBytes = strlen($rawDb);
-        $pruned = sync_prune_post_entries($entries, (int)$now);
+        $pruned = sync_prune_post_entries($entries, (int)$now, $postTtlSecs);
         $before = count($entries);
         $kept = [];
         foreach ($entries as $e) {

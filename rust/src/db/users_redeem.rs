@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use redb::ReadableTable;
@@ -518,7 +516,10 @@ impl SyncDb {
                     return Err(DbError::http(409, "Deletion link already used"));
                 }
             }
-            if let Some(g) = reg_table.get(pubkey)? {
+            {
+                let Some(g) = reg_table.get(pubkey)? else {
+                    return Err(DbError::http(404, "Account not found"));
+                };
                 let rec: RegisteredUserRecord = serde_json::from_slice(g.value())?;
                 if rec.email_hmac.as_deref() != Some(expected_email_hmac) {
                     return Err(DbError::http(
@@ -860,22 +861,16 @@ impl SyncDb {
         let reg_table = read_txn.open_table(REGISTERED_USERS)?;
         let slot_meta = read_txn.open_table(SLOT_META)?;
         let media_meta = read_txn.open_table(MEDIA_META)?;
+        let post_acl = read_txn.open_table(POST_ACL)?;
+        let post_inboxes = read_txn.open_table(POST_INBOXES)?;
 
-        let mut usage: BTreeMap<String, (u64, usize, usize)> = BTreeMap::new();
-        for entry in slot_meta.iter()? {
-            let (_, v) = entry?;
-            let m: SlotMetaRecord = serde_json::from_slice(v.value())?;
-            let u = usage.entry(m.owner_pubkey).or_default();
-            u.0 = u.0.saturating_add(m.size as u64);
-            u.1 += 1;
-        }
-        for entry in media_meta.iter()? {
-            let (_, v) = entry?;
-            let m: MediaMetaRecord = serde_json::from_slice(v.value())?;
-            let u = usage.entry(m.owner_pubkey).or_default();
-            u.0 = u.0.saturating_add(m.size as u64);
-            u.2 += 1;
-        }
+        let usage = quota::collect_storage_usage_by_owner(
+            &slot_meta,
+            &media_meta,
+            &post_acl,
+            &post_inboxes,
+            None,
+        )?;
 
         let mut out = Vec::new();
         for entry in reg_table.iter()? {
@@ -907,32 +902,17 @@ impl SyncDb {
 
         let slot_meta = read_txn.open_table(SLOT_META)?;
         let media_meta = read_txn.open_table(MEDIA_META)?;
-        let mut used_bytes = 0u64;
-        let mut slot_count = 0usize;
-        let mut media_count = 0usize;
-        for entry in slot_meta.iter()? {
-            let (_, v) = entry?;
-            let m: SlotMetaRecord = serde_json::from_slice(v.value())?;
-            if m.owner_pubkey == pubkey {
-                used_bytes = used_bytes.saturating_add(m.size as u64);
-                slot_count += 1;
-            }
-        }
-        for entry in media_meta.iter()? {
-            let (_, v) = entry?;
-            let m: MediaMetaRecord = serde_json::from_slice(v.value())?;
-            if m.owner_pubkey == pubkey {
-                used_bytes = used_bytes.saturating_add(m.size as u64);
-                media_count += 1;
-            }
-        }
-        let summary = self.build_admin_user_summary_in_txn(
-            &admin_table,
-            cfg,
-            rec,
-            (used_bytes, slot_count, media_count),
-            now_secs,
+        let post_acl = read_txn.open_table(POST_ACL)?;
+        let post_inboxes = read_txn.open_table(POST_INBOXES)?;
+        let usage = quota::collect_owner_storage_usage(
+            &slot_meta,
+            &media_meta,
+            &post_acl,
+            &post_inboxes,
+            pubkey,
         )?;
+        let summary =
+            self.build_admin_user_summary_in_txn(&admin_table, cfg, rec, usage, now_secs)?;
         Ok(Some(summary))
     }
 

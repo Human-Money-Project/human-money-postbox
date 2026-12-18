@@ -6,6 +6,7 @@ VERSION="latest"
 LOCAL_BINARY=""
 LOCAL_SHA256=""
 SERVICE_SRC=""
+ADMIN_PUBKEY=""
 ROOT_PREFIX=""
 NON_INTERACTIVE=0
 UPDATE_ONLY=0
@@ -20,6 +21,7 @@ Usage: install.sh [OPTIONS]
   --binary <path>       Install from local human-money-postbox binary
   --sha256 <path>       Optional SHA256SUMS file for --binary verification
   --service-file <path> Optional path to human-money-postbox.service
+  --admin-pubkey <hex>  Optional 64-hex admin pubkey (enables hybrid mode; default: public mode)
   --root <dir>          Install under custom root directory (for isolated tests)
   --non-interactive     Skip interactive domain / admin password / Caddy prompts
   --update              Update binary only (never touches config.toml or DB)
@@ -35,6 +37,7 @@ while [[ $# -gt 0 ]]; do
     --binary) LOCAL_BINARY="${2:?Missing value for --binary}"; shift 2 ;;
     --sha256) LOCAL_SHA256="${2:?Missing value for --sha256}"; shift 2 ;;
     --service-file) SERVICE_SRC="${2:?Missing value for --service-file}"; shift 2 ;;
+    --admin-pubkey) ADMIN_PUBKEY="${2:?Missing value for --admin-pubkey}"; shift 2 ;;
     --root) ROOT_PREFIX="${2:?Missing value for --root}"; SKIP_SYSTEMD=1; shift 2 ;;
     --non-interactive) NON_INTERACTIVE=1; shift ;;
     --update) UPDATE_ONLY=1; shift ;;
@@ -88,6 +91,21 @@ set_toml_string_key() {
 get_toml_string_key() {
   local file="$1" key="$2"
   sed -n "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" "$file" | head -n 1
+}
+
+set_toml_raw_key() {
+  local file="$1" key="$2" val="$3" tmp
+  tmp="$(mktemp)"
+  HUMOCO_KEY="$key" HUMOCO_VAL="$val" awk '
+    BEGIN { key = ENVIRON["HUMOCO_KEY"]; val = ENVIRON["HUMOCO_VAL"]; done = 0 }
+    $0 ~ "^[[:space:]]*" key "[[:space:]]*=" && !done {
+      print key " = " val
+      done = 1
+      next
+    }
+    { print }
+  ' "$file" > "$tmp"
+  mv "$tmp" "$file"
 }
 
 verify_sha256_or_die() {
@@ -170,8 +188,24 @@ elif [[ -f "./config.toml" ]]; then
   cp "./config.toml" "$CONF_FILE"
   echo "Copied ./config.toml -> ${CONF_FILE}"
 else
-  "$BIN_DEST" generate-config --mode hybrid > "$CONF_FILE"
-  echo "Generated default config at ${CONF_FILE}"
+  if [[ -z "$ADMIN_PUBKEY" && "$NON_INTERACTIVE" -eq 0 ]]; then
+    read -r -p "Optional 64-hex admin pubkey for friends/hybrid mode (leave empty for public-only mode): " INPUT_ADMIN_PK || true
+    INPUT_ADMIN_PK="${INPUT_ADMIN_PK//[[:space:]]/}"
+    if [[ -n "$INPUT_ADMIN_PK" ]]; then
+      ADMIN_PUBKEY="$INPUT_ADMIN_PK"
+    fi
+  fi
+  if [[ -n "$ADMIN_PUBKEY" ]]; then
+    if [[ ! "$ADMIN_PUBKEY" =~ ^[0-9a-fA-F]{64}$ ]]; then
+      echo "ERROR: --admin-pubkey must be 64 hexadecimal characters" >&2
+      exit 1
+    fi
+    "$BIN_DEST" generate-config --mode hybrid --admin-pubkey "${ADMIN_PUBKEY,,}" > "$CONF_FILE"
+    echo "Generated hybrid config at ${CONF_FILE}"
+  else
+    "$BIN_DEST" generate-config --mode public > "$CONF_FILE"
+    echo "Generated public-mode config at ${CONF_FILE}"
+  fi
 fi
 
 if [[ "$NON_INTERACTIVE" -eq 0 ]]; then
@@ -225,8 +259,29 @@ WorkingDirectory=/var/lib/human-money-postbox
 ExecStart=/usr/local/bin/human-money-postbox serve --config /etc/human-money-postbox/config.toml
 Restart=on-failure
 RestartSec=3
+
+# Hardening
 UMask=0077
 NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/human-money-postbox
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+LockPersonality=true
+CapabilityBoundingSet=
+MemoryDenyWriteExecute=true
 
 [Install]
 WantedBy=multi-user.target
@@ -285,6 +340,8 @@ elif is_public_domain "$DOMAIN"; then
   fi
 
   if [[ "$DO_CADDY" -eq 1 && "$SKIP_SYSTEMD" -eq 0 ]]; then
+    set_toml_raw_key "$CONF_FILE" "trusted_proxy_hops" "1"
+    systemctl restart human-money-postbox || true
     apt-get update
     apt-get install -y --no-install-recommends debian-keyring debian-archive-keyring apt-transport-https curl gpg
     curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg

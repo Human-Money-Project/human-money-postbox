@@ -915,6 +915,31 @@ fn test_s08_deployment_hardening_invariants() {
             "systemd unit missing hardening directive: {required}"
         );
     }
+
+    let install_sh = include_str!("../../scripts/install.sh");
+    assert!(
+        !install_sh.contains("\"$BIN_DEST\" generate-config --mode hybrid > \"$CONF_FILE\""),
+        "install.sh must not blindly generate unbootable hybrid config without admin_pubkey"
+    );
+    assert!(
+        install_sh.contains("--mode public"),
+        "install.sh must default to --mode public when no admin_pubkey is supplied"
+    );
+    assert!(
+        install_sh.contains("trusted_proxy_hops"),
+        "install.sh must set trusted_proxy_hops when configuring Caddy"
+    );
+    for required in [
+        "ProtectSystem=strict",
+        "PrivateDevices=true",
+        "RestrictNamespaces=true",
+        "MemoryDenyWriteExecute=true",
+    ] {
+        assert!(
+            install_sh.contains(required),
+            "install.sh fallback systemd unit missing hardening directive: {required}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1921,4 +1946,52 @@ async fn test_s09_f4_admin_login_rate_limit_and_bearer_fallback() {
     assert_eq!(rl_resp.status().as_u16(), 429);
     let rl_html = rl_resp.text().await.unwrap();
     assert!(rl_html.contains("Too many requests"));
+}
+
+#[tokio::test]
+async fn test_landing_and_register_pages_enforce_ip_rate_limit() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.security.ip_requests_per_minute = 2;
+    let srv = TestServer::start(cfg).await;
+
+    let first_landing = srv
+        .client
+        .get(format!("{}/", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first_landing.status().as_u16(), 200);
+
+    let second_register = srv
+        .client
+        .get(format!("{}/register", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second_register.status().as_u16(), 200);
+
+    let third_register = srv
+        .client
+        .get(format!("{}/register", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        third_register.status().as_u16(),
+        429,
+        "GET /register must enforce IP rate limiting"
+    );
+
+    let fourth_landing = srv
+        .client
+        .get(format!("{}/", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        fourth_landing.status().as_u16(),
+        429,
+        "GET / landing page must enforce IP rate limiting"
+    );
 }

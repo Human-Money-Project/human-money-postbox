@@ -58,11 +58,11 @@ struct AdminPageQuery {
     e: String,
 }
 
-fn admin_base_path(cfg: &Config) -> String {
+pub(crate) fn admin_base_path(cfg: &Config) -> String {
     format!("{}/admin", cfg.base_path_prefix())
 }
 
-fn admin_redirect(location: &str) -> Response {
+pub(crate) fn admin_redirect(location: &str) -> Response {
     let mut resp = Redirect::to(location).into_response_with_no_store();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -169,26 +169,10 @@ fn map_login_error_code(code: &str) -> Option<&'static str> {
 
 async fn admin_dashboard(
     State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Query(q): Query<AdminPageQuery>,
 ) -> Response {
-    let ip = extract_client_ip(
-        peer.map(|ConnectInfo(s)| s),
-        &headers,
-        state.config.server.trusted_proxy_hops,
-    );
     let nonce = random_hex(16);
-    if !state.rate_limiter.allow_ip(ip) {
-        let html = layout_html_with_width(
-            "Rate Limit Exceeded",
-            &state.config.mode.service_name,
-            &state.config.mode.operator_contact,
-            r#"<div class="alert err">Too many requests. Please try again shortly.</div>"#,
-            860,
-        );
-        return admin_html_response(StatusCode::TOO_MANY_REQUESTS, html, &nonce);
-    }
 
     if state.config.security.admin_token_hash.trim().is_empty() {
         let html = layout_html_with_width(
@@ -1472,7 +1456,7 @@ async fn admin_login_submit(
         state.config.server.trusted_proxy_hops,
     );
     let base = admin_base_path(&state.config);
-    if !state.rate_limiter.allow_ip(ip) || !state.rate_limiter.allow_admin_auth_ip(ip) {
+    if !state.rate_limiter.allow_admin_auth_ip(ip) {
         return admin_redirect(&format!("{}?e=rate", base));
     }
     let ok = state
@@ -1515,19 +1499,10 @@ struct CsrfOnlyForm {
 
 async fn admin_logout_submit(
     State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Form(form): Form<CsrfOnlyForm>,
 ) -> Response {
-    let ip = extract_client_ip(
-        peer.map(|ConnectInfo(s)| s),
-        &headers,
-        state.config.server.trusted_proxy_hops,
-    );
     let base = admin_base_path(&state.config);
-    if !state.rate_limiter.allow_ip(ip) {
-        return admin_redirect(&format!("{}?e=rate", base));
-    }
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
@@ -1567,19 +1542,10 @@ struct AdminProfileForm {
 
 async fn admin_user_profile_submit(
     State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Form(form): Form<AdminProfileForm>,
 ) -> Response {
-    let ip = extract_client_ip(
-        peer.map(|ConnectInfo(s)| s),
-        &headers,
-        state.config.server.trusted_proxy_hops,
-    );
     let base = admin_base_path(&state.config);
-    if !state.rate_limiter.allow_ip(ip) {
-        return admin_redirect(&format!("{}?e=rate", base));
-    }
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
@@ -1664,19 +1630,10 @@ struct AdminStatusForm {
 
 async fn admin_user_status_submit(
     State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Form(form): Form<AdminStatusForm>,
 ) -> Response {
-    let ip = extract_client_ip(
-        peer.map(|ConnectInfo(s)| s),
-        &headers,
-        state.config.server.trusted_proxy_hops,
-    );
     let base = admin_base_path(&state.config);
-    if !state.rate_limiter.allow_ip(ip) {
-        return admin_redirect(&format!("{}?e=rate", base));
-    }
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
@@ -1737,19 +1694,10 @@ struct AdminDeleteUserForm {
 
 async fn admin_user_delete_submit(
     State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Form(form): Form<AdminDeleteUserForm>,
 ) -> Response {
-    let ip = extract_client_ip(
-        peer.map(|ConnectInfo(s)| s),
-        &headers,
-        state.config.server.trusted_proxy_hops,
-    );
     let base = admin_base_path(&state.config);
-    if !state.rate_limiter.allow_ip(ip) {
-        return admin_redirect(&format!("{}?e=rate", base));
-    }
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
@@ -1811,19 +1759,10 @@ struct AdminLabelForm {
 
 async fn admin_user_label_submit(
     State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Form(form): Form<AdminLabelForm>,
 ) -> Response {
-    let ip = extract_client_ip(
-        peer.map(|ConnectInfo(s)| s),
-        &headers,
-        state.config.server.trusted_proxy_hops,
-    );
     let base = admin_base_path(&state.config);
-    if !state.rate_limiter.allow_ip(ip) {
-        return admin_redirect(&format!("{}?e=rate", base));
-    }
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
@@ -1874,19 +1813,10 @@ struct ReencryptItem {
 
 async fn admin_users_reencrypt_submit(
     State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Form(form): Form<AdminReencryptForm>,
 ) -> Response {
-    let ip = extract_client_ip(
-        peer.map(|ConnectInfo(s)| s),
-        &headers,
-        state.config.server.trusted_proxy_hops,
-    );
     let base = admin_base_path(&state.config);
-    if !state.rate_limiter.allow_ip(ip) {
-        return admin_redirect(&format!("{}?e=rate", base));
-    }
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
@@ -1958,19 +1888,10 @@ struct AdminCreateCodeForm {
 
 async fn admin_create_code_submit(
     State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Form(form): Form<AdminCreateCodeForm>,
 ) -> Response {
-    let ip = extract_client_ip(
-        peer.map(|ConnectInfo(s)| s),
-        &headers,
-        state.config.server.trusted_proxy_hops,
-    );
     let base = admin_base_path(&state.config);
-    if !state.rate_limiter.allow_ip(ip) {
-        return admin_redirect(&format!("{}?e=rate", base));
-    }
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
@@ -2069,19 +1990,10 @@ struct AdminDeleteCodeForm {
 
 async fn admin_delete_code_submit(
     State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Form(form): Form<AdminDeleteCodeForm>,
 ) -> Response {
-    let ip = extract_client_ip(
-        peer.map(|ConnectInfo(s)| s),
-        &headers,
-        state.config.server.trusted_proxy_hops,
-    );
     let base = admin_base_path(&state.config);
-    if !state.rate_limiter.allow_ip(ip) {
-        return admin_redirect(&format!("{}?e=rate", base));
-    }
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
@@ -2120,19 +2032,10 @@ async fn admin_delete_code_submit(
 
 async fn admin_lock_selftest_submit(
     State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Form(form): Form<CsrfOnlyForm>,
 ) -> Response {
-    let ip = extract_client_ip(
-        peer.map(|ConnectInfo(s)| s),
-        &headers,
-        state.config.server.trusted_proxy_hops,
-    );
     let base = admin_base_path(&state.config);
-    if !state.rate_limiter.allow_ip(ip) {
-        return admin_redirect(&format!("{}?e=rate", base));
-    }
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
@@ -2186,19 +2089,10 @@ async fn admin_lock_selftest_submit(
 
 async fn admin_lock_gc_submit(
     State(state): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Form(form): Form<CsrfOnlyForm>,
 ) -> Response {
-    let ip = extract_client_ip(
-        peer.map(|ConnectInfo(s)| s),
-        &headers,
-        state.config.server.trusted_proxy_hops,
-    );
     let base = admin_base_path(&state.config);
-    if !state.rate_limiter.allow_ip(ip) {
-        return admin_redirect(&format!("{}?e=rate", base));
-    }
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };

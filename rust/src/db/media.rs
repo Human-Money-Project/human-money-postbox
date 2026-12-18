@@ -53,11 +53,8 @@ impl SyncDb {
                 .and_then(|q| q.max_user_bytes)
                 .unwrap_or(cfg.media.max_user_bytes);
 
-            if data.len() > max_blob_bytes || (data.len() as u64) > max_user_bytes {
-                return Err(DbError::http(
-                    413,
-                    "Media blob exceeds per-blob or user limit",
-                ));
+            if data.len() > max_blob_bytes {
+                return Err(DbError::http(413, "Media blob exceeds per-blob limit"));
             }
 
             let existing: Option<MediaMetaRecord> = match media_meta.get(media_id)? {
@@ -77,7 +74,7 @@ impl SyncDb {
 
             precondition.evaluate(live_existing.map(|em| em.etag.as_str()))?;
 
-            if max_user_count == 0 {
+            if max_user_count == 0 || max_user_bytes == 0 || (data.len() as u64) > max_user_bytes {
                 return Err(DbError::http(507, "Media user quota exceeded"));
             }
             let max_channel_bytes = cfg.media_channel_max_bytes();

@@ -2721,6 +2721,189 @@ async fn test_revoked_post_lock_routes_return_410_even_when_lock_disabled() {
     }
 }
 
+#[tokio::test]
+async fn test_static_lock_remains_readable_when_lock_disabled() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let shared_dir = tempfile::TempDir::new().unwrap();
+    let shared_db_path = shared_dir.path().join("shared_retired.redb");
+    let client = reqwest::Client::new();
+
+    let mut cfg_on = base_hybrid_config(&admin_pk);
+    cfg_on.server.db_path = shared_db_path.clone();
+    cfg_on.lock.enabled = true;
+    cfg_on.normalize();
+    let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    cfg_on.server.bind = addr1.to_string();
+    cfg_on.server.public_base_url = format!("http://{}", addr1);
+    let state1 = human_money_postbox::state::AppState::from_config(cfg_on).unwrap();
+    let lock_pub = state1.db.lock_pubkey_bytes().unwrap();
+    let app1 = human_money_postbox::build_router(state1);
+    let (tx1, rx1) = tokio::sync::oneshot::channel::<()>();
+    let h1 = tokio::spawn(async move {
+        axum::serve(
+            listener1,
+            app1.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = rx1.await;
+        })
+        .await
+        .expect("enabled server cleanly exits");
+    });
+
+    let base1 = format!("http://{}", addr1);
+    let creator_mig_sk = SigningKey::from_bytes(&[91u8; 32]);
+    let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
+    let manifest = build_single_server_manifest(
+        &admin_sk,
+        lock_pub,
+        creator_mig_sk.verifying_key().to_bytes(),
+        quarter,
+    );
+    let anchor_id = manifest.anchor_id().unwrap();
+    let bucket = humoco_proto::derive_bucket(&anchor_id, &lock_pub);
+
+    let ts1 = unix_now() as i64;
+    let nonce1 = random_hex(16);
+    let mbody = serde_json::json!({ "pubkeys": [&admin_pk] }).to_string();
+    let mmsg = human_money_postbox::crypto::format_admin_put_members_message(
+        "lock",
+        ts1,
+        &nonce1,
+        &sha256_hex(mbody.as_bytes()),
+    );
+    let msig = hex::encode(admin_sk.sign(mmsg.as_bytes()).to_bytes());
+    assert_eq!(
+        client
+            .put(format!("{base1}/sync.php?members&channel=lock"))
+            .header("X-Drop-Pubkey", &admin_pk)
+            .header("X-Drop-Timestamp", ts1.to_string())
+            .header("X-Drop-Nonce", &nonce1)
+            .header("X-Drop-Signature", &msig)
+            .body(mbody)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let tkt_nonce = random_hex(16);
+    let tkt_body = serde_json::json!({
+        "anchor_id": hex::encode(anchor_id),
+        "retain_until_quarter": quarter,
+        "bound_root_slot": serde_json::Value::Null,
+    })
+    .to_string();
+    let tkt_msg = human_money_postbox::crypto::parse_member_message(
+        "POST",
+        "lock_ticket",
+        ts1,
+        &tkt_nonce,
+        &sha256_hex(tkt_body.as_bytes()),
+    );
+    let tkt_sig = hex::encode(admin_sk.sign(tkt_msg.as_bytes()).to_bytes());
+    let tkt_resp: serde_json::Value = client
+        .post(format!("{base1}/sync.php?lock_ticket"))
+        .header("X-Drop-Pubkey", &admin_pk)
+        .header("X-Drop-Timestamp", ts1.to_string())
+        .header("X-Drop-Nonce", &tkt_nonce)
+        .header("X-Drop-Signature", &tkt_sig)
+        .body(tkt_body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ticket: humoco_proto::GenesisTicket =
+        serde_json::from_value(tkt_resp["ticket"].clone()).unwrap();
+
+    let g_sk = SigningKey::from_bytes(&[92u8; 32]);
+    let r_sk = SigningKey::from_bytes(&[93u8; 32]);
+    let e0 = sign_lock_entry_helper(
+        anchor_id,
+        [0x71; 32],
+        [0u8; 32],
+        0,
+        0,
+        [0x81; 32],
+        &g_sk,
+        humoco_proto::hash_pubkey_sha3(&r_sk.verifying_key().to_bytes()),
+        None,
+        Some(&creator_mig_sk),
+        0,
+    );
+    let batch_req = serde_json::json!({
+        "anchor_id": hex::encode(anchor_id),
+        "bucket": hex::encode(bucket),
+        "recipient_nonce": hex::encode([0xCD; 32]),
+        "entries": [e0.to_wire_hex().unwrap()],
+        "manifest": manifest,
+        "genesis_ticket": ticket,
+        "known_head_receipt": serde_json::Value::Null,
+    });
+    assert_eq!(
+        client
+            .post(format!("{base1}/sync.php?lock"))
+            .json(&batch_req)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    tx1.send(()).expect("shutdown signal 1");
+    h1.await.expect("join server 1");
+
+    let mut cfg_off = base_hybrid_config(&admin_pk);
+    cfg_off.server.db_path = shared_db_path;
+    cfg_off.lock.enabled = false;
+    cfg_off.normalize();
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    cfg_off.server.bind = addr2.to_string();
+    cfg_off.server.public_base_url = format!("http://{}", addr2);
+    let state2 = human_money_postbox::state::AppState::from_config(cfg_off).unwrap();
+    let app2 = human_money_postbox::build_router(state2);
+    let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+    let h2 = tokio::spawn(async move {
+        axum::serve(
+            listener2,
+            app2.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = rx2.await;
+        })
+        .await
+        .expect("disabled server cleanly exits");
+    });
+
+    let q_str = humoco_proto::format_quarter(quarter).unwrap();
+    let file_s = hex::encode(humoco_proto::derive_slot_file_id(&e0.slot, &lock_pub));
+    let static_resp = client
+        .get(format!(
+            "http://{addr2}/postbox_data/locks/{q_str}/{}/{file_s}.lock",
+            hex::encode(bucket)
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        static_resp.status().as_u16(),
+        200,
+        "Existing static .lock blobs must stay readable (200) even when lock.enabled = false"
+    );
+    assert_eq!(static_resp.bytes().await.unwrap().len(), 701);
+
+    tx2.send(()).expect("shutdown signal 2");
+    h2.await.expect("join server 2");
+}
+
 fn install_revocation_for_test(
     srv: &TestServer,
     admin_sk: &SigningKey,

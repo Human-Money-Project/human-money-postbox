@@ -153,8 +153,23 @@ impl SyncDb {
             let mut post_updates: Vec<(String, Option<Vec<u8>>)> = Vec::new();
             for entry in post_inboxes.iter()? {
                 let (k, v) = entry?;
+                let owner_pk = k.value();
+                let post_ttl_secs = match Self::resolve_member_access_in_txn(
+                    &admin_table,
+                    &reg_table,
+                    cfg,
+                    owner_pk,
+                    now_secs,
+                )? {
+                    Some(access) => super::post_inbox::resolve_post_ttl_secs(&access.profile),
+                    None => super::post_inbox::POST_INBOX_TTL_SECS,
+                };
                 let mut inbox = super::post_inbox::decode_stored_post_inbox(v.value())?;
-                if super::post_inbox::prune_expired_post_entries(&mut inbox.entries, now_secs) {
+                if super::post_inbox::prune_expired_post_entries(
+                    &mut inbox.entries,
+                    now_secs,
+                    post_ttl_secs,
+                ) {
                     if inbox.entries.is_empty() {
                         post_updates.push((k.value().to_string(), None));
                     } else {

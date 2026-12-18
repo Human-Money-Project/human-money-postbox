@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Multi-stage build for human-money-postbox (BuildKit context `humoco-proto` -> ../../humoco-proto)
+# Multi-stage build for human-money-postbox (BuildKit context `humoco-proto` -> ../humoco-proto)
 FROM rust:1.94-bookworm AS builder
 
 WORKDIR /workspace/human-money-postbox/rust

@@ -18,19 +18,21 @@ permissions:
 jobs:
   build-binaries:
     name: Build Static Linux Binaries (${{ matrix.target }})
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
             arch: x86_64
-            linker: x86_64-linux-musl-gcc
+            runner: ubuntu-24.04
+            linker: musl-gcc
             pkg: musl-tools
           - target: aarch64-unknown-linux-musl
             arch: aarch64
-            linker: aarch64-linux-musl-gcc
-            pkg: gcc-aarch64-linux-musl
+            runner: ubuntu-24.04-arm
+            linker: musl-gcc
+            pkg: musl-tools
     steps:
       - name: Checkout human-money-postbox
         uses: actions/checkout@v4
@@ -69,6 +71,8 @@ jobs:
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.linker }}
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.linker }}
+          CC_aarch64_unknown_linux_musl: ${{ matrix.linker }}
+          CC_x86_64_unknown_linux_musl: ${{ matrix.linker }}
         run: |
           cargo build --release --locked --target ${{ matrix.target }}
           mkdir -p ../../artifacts
