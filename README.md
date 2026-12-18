@@ -1,6 +1,12 @@
+<div align="center">
+
+<img src="https://raw.githubusercontent.com/Human-Money-Project/.github/main/profile/assets/logo-256.png" alt="Human Money (HuMoCo) Logo" width="84" />
+
 # `human-money-postbox` — Human Money Postbox & Lock Server (Rust & PHP)
 
 **Version:** `0.4.1` · **Protocol:** `protocol_version = 1` · **License:** Apache-2.0
+
+</div>
 
 Run a zero-knowledge community mailbox, encrypted backup store, and preventive double-spend lock in **5 minutes** on ordinary PHP shared web hosting or a small Linux VPS — keeping community infrastructure decentralized without giving servers access to plaintext vouchers, contacts, or balances.
 
