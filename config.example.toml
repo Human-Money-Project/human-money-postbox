@@ -110,7 +110,7 @@ max_bytes = 262144
 ttl_days = 90
 
 [profiles.free.channels.post]
-max_bytes = 262144
+max_bytes = 524288
 # Inbox message retention (90 days per PLAN-07)
 ttl_days = 90
 
@@ -147,7 +147,7 @@ max_bytes = 524288
 ttl_days = 0
 
 [profiles.friends.channels.post]
-max_bytes = 262144
+max_bytes = 524288
 ttl_days = 90
 
 [profiles.friends.channels.media]

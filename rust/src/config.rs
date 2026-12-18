@@ -450,7 +450,7 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                 (
                     "post".to_string(),
                     ChannelQuotaConfig {
-                        max_bytes: 262_144,
+                        max_bytes: 524_288,
                         ttl_days: 90,
                         max_user_count: None,
                         max_user_bytes: None,
@@ -525,7 +525,7 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                 (
                     "post".to_string(),
                     ChannelQuotaConfig {
-                        max_bytes: 262_144,
+                        max_bytes: 524_288,
                         ttl_days: 90,
                         max_user_count: None,
                         max_user_bytes: None,
@@ -667,6 +667,28 @@ impl Config {
         }
         self.email.transport = self.email.transport.trim().to_ascii_lowercase();
         self.email.smtp_tls_mode = self.email.smtp_tls_mode.trim().to_ascii_lowercase();
+        for prof in self.profiles.values_mut() {
+            if let Some(card) = prof.channels.get("card").cloned() {
+                prof.channels
+                    .entry("card_delta".to_string())
+                    .or_insert(ChannelQuotaConfig {
+                        max_bytes: 131_072.min(card.max_bytes),
+                        ttl_days: card.ttl_days,
+                        max_user_count: None,
+                        max_user_bytes: None,
+                    });
+            }
+            if let Some(backup) = prof.channels.get("backup").cloned() {
+                prof.channels
+                    .entry("backup_delta".to_string())
+                    .or_insert(ChannelQuotaConfig {
+                        max_bytes: 524_288.min(backup.max_bytes),
+                        ttl_days: backup.ttl_days,
+                        max_user_count: None,
+                        max_user_bytes: None,
+                    });
+            }
+        }
         if let Some(mb) = self.mode.max_admin_user_storage_mb {
             if let Some(prof) = self.profiles.get_mut(&self.mode.admin_app_profile) {
                 prof.max_total_bytes = mb.saturating_mul(1024 * 1024);
@@ -1261,11 +1283,20 @@ mod tests {
         let free = profiles.get("free").expect("free profile must exist");
         assert_eq!(
             free.channels.get("post").expect("post channel").max_bytes,
-            262_144
+            524_288
         );
         assert_eq!(
             free.channels.get("wot").expect("wot channel").max_bytes,
             131_072
+        );
+        let friends = profiles.get("friends").expect("friends profile must exist");
+        assert_eq!(
+            friends
+                .channels
+                .get("post")
+                .expect("friends post channel")
+                .max_bytes,
+            524_288
         );
 
         let example_raw = include_str!("../../config.example.toml");
@@ -1277,7 +1308,100 @@ mod tests {
                 .get("post")
                 .expect("example post channel")
                 .max_bytes,
-            262_144
+            524_288
         );
+        let ex_friends = ex.profiles.get("friends").expect("example friends profile");
+        assert_eq!(
+            ex_friends
+                .channels
+                .get("post")
+                .expect("example friends post channel")
+                .max_bytes,
+            524_288
+        );
+    }
+
+    #[test]
+    fn normalize_synthesizes_missing_delta_channels_from_parent() {
+        let toml_raw = r#"
+[server]
+admin_pubkey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[mode]
+admin_app_profile = "friends"
+default_public_profile = "free"
+
+[profiles.free]
+display_name = "Custom Free"
+max_total_bytes = 2000000
+is_free_pool = true
+
+[profiles.free.channels.card]
+max_bytes = 65536
+ttl_days = 45
+
+[profiles.free.channels.backup]
+max_bytes = 262144
+ttl_days = 90
+
+[profiles.friends]
+display_name = "Custom Friends"
+max_total_bytes = 20000000
+is_free_pool = false
+
+[profiles.friends.channels.card]
+max_bytes = 1048576
+ttl_days = 0
+
+[profiles.friends.channels.backup]
+max_bytes = 4194304
+ttl_days = 180
+
+[profiles.pro]
+display_name = "Custom Pro"
+max_total_bytes = 100000000
+is_free_pool = false
+
+[profiles.pro.channels.card]
+max_bytes = 2097152
+ttl_days = 365
+
+[profiles.pro.channels.card_delta]
+max_bytes = 99999
+ttl_days = 120
+
+[profiles.pro.channels.backup]
+max_bytes = 16777216
+ttl_days = 365
+
+[profiles.pro.channels.backup_delta]
+max_bytes = 777777
+ttl_days = 240
+"#;
+        let mut cfg: Config = toml::from_str(toml_raw).expect("parse custom TOML");
+        cfg.normalize();
+        cfg.validate().expect("normalized custom TOML validates");
+
+        let friends = cfg.profiles.get("friends").unwrap();
+        let friends_cd = friends.channels.get("card_delta").unwrap();
+        assert_eq!(friends_cd.max_bytes, 131_072);
+        assert_eq!(friends_cd.ttl_days, 0);
+        let friends_bd = friends.channels.get("backup_delta").unwrap();
+        assert_eq!(friends_bd.max_bytes, 524_288);
+        assert_eq!(friends_bd.ttl_days, 180);
+
+        let free = cfg.profiles.get("free").unwrap();
+        let free_cd = free.channels.get("card_delta").unwrap();
+        assert_eq!(free_cd.max_bytes, 65_536);
+        assert_eq!(free_cd.ttl_days, 45);
+        let free_bd = free.channels.get("backup_delta").unwrap();
+        assert_eq!(free_bd.max_bytes, 262_144);
+        assert_eq!(free_bd.ttl_days, 90);
+
+        let pro = cfg.profiles.get("pro").unwrap();
+        assert_eq!(pro.channels.get("card_delta").unwrap().max_bytes, 99_999);
+        assert_eq!(pro.channels.get("card_delta").unwrap().ttl_days, 120);
+        assert_eq!(pro.channels.get("backup_delta").unwrap().max_bytes, 777_777);
+        assert_eq!(pro.channels.get("backup_delta").unwrap().ttl_days, 240);
     }
 }

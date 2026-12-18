@@ -1849,13 +1849,23 @@ if ($method === 'PUT' && isset($_GET['revoke']) && count($_GET) === 1) {
         sync_save_and_respond(400, $lockFp, $stateFile, $state, 'Bad Request: Invalid revocation payload', $commonHeaders);
     }
 
+    $noticeData = $bodyData;
+    if (is_array($bodyData) && array_key_exists('notice', $bodyData)) {
+        $innerNotice = $bodyData['notice'];
+        if ($innerNotice !== null && (!is_array($innerNotice) || ($innerNotice !== [] && array_is_list($innerNotice)))) {
+            sync_save_and_respond(400, $lockFp, $stateFile, $state, 'Bad Request: Invalid revocation notice wrapper', $commonHeaders);
+        }
+        $noticeData = $innerNotice;
+    }
+
     $revocationFile = $dataDir . DIRECTORY_SEPARATOR . 'revocation.json';
 
     // Clear revocation when payload is null or effective_at is null/0 or clear=true or revoked=false
     $shouldClear = ($bodyData === null)
-        || (isset($bodyData['clear']) && $bodyData['clear'] === true)
-        || (array_key_exists('revoked', $bodyData) && $bodyData['revoked'] === false)
-        || (!isset($bodyData['effective_at']) || $bodyData['effective_at'] === null || $bodyData['effective_at'] === 0);
+        || (is_array($bodyData) && isset($bodyData['clear']) && $bodyData['clear'] === true)
+        || (is_array($bodyData) && array_key_exists('revoked', $bodyData) && $bodyData['revoked'] === false)
+        || ($noticeData === null)
+        || (!is_array($noticeData) || !array_key_exists('effective_at', $noticeData) || $noticeData['effective_at'] === null || $noticeData['effective_at'] === 0);
     if ($shouldClear) {
         $state['revocation'] = null;
         if (file_exists($revocationFile)) {
@@ -1866,21 +1876,21 @@ if ($method === 'PUT' && isset($_GET['revoke']) && count($_GET) === 1) {
         ]));
     }
 
-    if (!is_array($bodyData) || !isset($bodyData['issued_at']) || !is_int($bodyData['issued_at']) || $bodyData['issued_at'] <= 0) {
+    if (!is_array($noticeData) || !isset($noticeData['issued_at']) || !is_int($noticeData['issued_at']) || $noticeData['issued_at'] <= 0) {
         sync_save_and_respond(400, $lockFp, $stateFile, $state, 'Bad Request: Invalid issued_at', $commonHeaders);
     }
-    $issuedAt = $bodyData['issued_at'];
+    $issuedAt = $noticeData['issued_at'];
 
     if (isset($state['revocation']['issued_at']) && $issuedAt <= (int)$state['revocation']['issued_at']) {
         sync_save_and_respond(409, $lockFp, $stateFile, $state, 'Conflict: Stale issued_at', $commonHeaders);
     }
 
-    if (!isset($bodyData['effective_at']) || !is_int($bodyData['effective_at']) || $bodyData['effective_at'] <= 0) {
+    if (!isset($noticeData['effective_at']) || !is_int($noticeData['effective_at']) || $noticeData['effective_at'] <= 0) {
         sync_save_and_respond(400, $lockFp, $stateFile, $state, 'Bad Request: Invalid effective_at', $commonHeaders);
     }
-    $effectiveAt = $bodyData['effective_at'];
+    $effectiveAt = $noticeData['effective_at'];
 
-    $rawNoticeDropPub = $bodyData['drop_pub'] ?? null;
+    $rawNoticeDropPub = $noticeData['drop_pub'] ?? null;
     if (!is_string($rawNoticeDropPub) || preg_match('/\A[0-9a-fA-F]{64}\z/', $rawNoticeDropPub) !== 1) {
         sync_save_and_respond(400, $lockFp, $stateFile, $state, 'Bad Request: Notice drop_pub mismatch', $commonHeaders);
     }
@@ -1889,7 +1899,7 @@ if ($method === 'PUT' && isset($_GET['revoke']) && count($_GET) === 1) {
         sync_save_and_respond(400, $lockFp, $stateFile, $state, 'Bad Request: Notice drop_pub mismatch', $commonHeaders);
     }
 
-    $noticeWriteUrl = $bodyData['write_url'] ?? null;
+    $noticeWriteUrl = $noticeData['write_url'] ?? null;
     if (!is_sync_url_valid($noticeWriteUrl)) {
         sync_save_and_respond(400, $lockFp, $stateFile, $state, 'Bad Request: Invalid notice write_url', $commonHeaders);
     }
@@ -1908,23 +1918,23 @@ if ($method === 'PUT' && isset($_GET['revoke']) && count($_GET) === 1) {
     }
 
     $reason = null;
-    if (isset($bodyData['reason']) && $bodyData['reason'] !== null) {
-        if (!is_string($bodyData['reason']) || strlen($bodyData['reason']) > 200 || contains_control_chars($bodyData['reason'])) {
+    if (isset($noticeData['reason']) && $noticeData['reason'] !== null) {
+        if (!is_string($noticeData['reason']) || strlen($noticeData['reason']) > 200 || contains_control_chars($noticeData['reason'])) {
             sync_save_and_respond(400, $lockFp, $stateFile, $state, 'Bad Request: Invalid reason', $commonHeaders);
         }
-        if ($bodyData['reason'] !== '') {
-            $reason = $bodyData['reason'];
+        if ($noticeData['reason'] !== '') {
+            $reason = $noticeData['reason'];
         }
     }
 
     $replacement = null;
-    if (isset($bodyData['replacement']) && $bodyData['replacement'] !== null) {
-        if (!is_array($bodyData['replacement'])) {
+    if (isset($noticeData['replacement']) && $noticeData['replacement'] !== null) {
+        if (!is_array($noticeData['replacement'])) {
             sync_save_and_respond(400, $lockFp, $stateFile, $state, 'Bad Request: Invalid replacement', $commonHeaders);
         }
-        $repWrite = $bodyData['replacement']['write_url'] ?? null;
-        $repRead = $bodyData['replacement']['read_url'] ?? null;
-        $rawRepPub = $bodyData['replacement']['drop_pub'] ?? null;
+        $repWrite = $noticeData['replacement']['write_url'] ?? null;
+        $repRead = $noticeData['replacement']['read_url'] ?? null;
+        $rawRepPub = $noticeData['replacement']['drop_pub'] ?? null;
         if (!is_sync_url_valid($repWrite)
             || !is_sync_url_valid($repRead)
             || !is_string($rawRepPub)
@@ -1946,7 +1956,7 @@ if ($method === 'PUT' && isset($_GET['revoke']) && count($_GET) === 1) {
         ];
     }
 
-    $rawNoticeSig = $bodyData['signature'] ?? null;
+    $rawNoticeSig = $noticeData['signature'] ?? null;
     if (!is_string($rawNoticeSig) || preg_match('/\A[0-9a-fA-F]{128}\z/', $rawNoticeSig) !== 1) {
         sync_save_and_respond(400, $lockFp, $stateFile, $state, 'Bad Request: Invalid notice signature format', $commonHeaders);
     }

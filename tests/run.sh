@@ -982,6 +982,33 @@ run_blackbox_protocol_suite() {
     --data-binary "@$TMP_ROOT/revoke.json" \
     "${endpoint}?revoke")" "409" "PUT ?revoke rejects non-increasing issued_at with 409"
 
+  # Wrapped {"notice": ...} object must publish cleanly on BOTH Rust & PHP (never clear revocation)
+  "$helper_bin" sign-test sign-revoke-notice --sk "$admin_sk" --write-url "$endpoint" --issued "$((ts + 1))" --effective "$ts" --reason "Server moving" > "$TMP_ROOT/revoke_inner.json"
+  printf '{"notice":%s}' "$(cat "$TMP_ROOT/revoke_inner.json")" > "$TMP_ROOT/revoke_wrapped.json"
+  nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-admin --sk "$admin_sk" --action PUT_REVOKE --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/revoke_wrapped.json")"
+  assert_eq "$(curl -s -o "$TMP_ROOT/revoke_wrapped_resp.json" -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $admin_pk" \
+    -H "X-Drop-Timestamp: $ts" \
+    -H "X-Drop-Nonce: $nonce" \
+    -H "X-Drop-Signature: $sig" \
+    --data-binary "@$TMP_ROOT/revoke_wrapped.json" \
+    "${endpoint}?revoke")" "200" "PUT ?revoke publishes wrapped notice object (200)"
+  assert_contains "$(cat "$TMP_ROOT/revoke_wrapped_resp.json")" '"revoked":true' "PUT ?revoke wrapped notice returns revoked:true"
+  assert_contains "$(cat "$TMP_ROOT/revoke_wrapped_resp.json")" '"revocation":{' "PUT ?revoke wrapped notice returns revocation object"
+
+  # Malformed {"notice": "bad"} wrapper must return 400 (never clear revocation)
+  printf '{"notice":"bad"}' > "$TMP_ROOT/revoke_bad_wrapper.json"
+  nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-admin --sk "$admin_sk" --action PUT_REVOKE --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/revoke_bad_wrapper.json")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $admin_pk" \
+    -H "X-Drop-Timestamp: $ts" \
+    -H "X-Drop-Nonce: $nonce" \
+    -H "X-Drop-Signature: $sig" \
+    --data-binary "@$TMP_ROOT/revoke_bad_wrapper.json" \
+    "${endpoint}?revoke")" "400" "PUT ?revoke rejects malformed notice wrapper with 400"
+
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -I -H "X-Drop-Pubkey: $friend_pk" "$endpoint")" "410" "Revoked server returns 410 Gone on HEAD"
   assert_contains "$(curl -sf "${data_url}/revocation.json")" "Server moving" "revocation.json published"
 

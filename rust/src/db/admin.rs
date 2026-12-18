@@ -549,6 +549,8 @@ impl SyncDb {
         let reg_table = read_txn.open_table(REGISTERED_USERS)?;
         let slot_meta = read_txn.open_table(SLOT_META)?;
         let media_meta = read_txn.open_table(MEDIA_META)?;
+        let post_acl = read_txn.open_table(POST_ACL)?;
+        let post_inboxes = read_txn.open_table(POST_INBOXES)?;
 
         let mut member_channels: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for entry in admin_table.iter()? {
@@ -585,6 +587,23 @@ impl SyncDb {
                 let u = usage.entry(m.owner_pubkey).or_default();
                 u.0 = u.0.saturating_add(m.size as u64);
                 u.2 += 1;
+            }
+        }
+        for entry in post_acl.iter()? {
+            let (k, v) = entry?;
+            let pk = k.value();
+            if member_channels.contains_key(pk) {
+                let u = usage.entry(pk.to_string()).or_default();
+                u.0 = u.0.saturating_add(v.value().len() as u64);
+            }
+        }
+        for entry in post_inboxes.iter()? {
+            let (k, v) = entry?;
+            let pk = k.value();
+            if member_channels.contains_key(pk) {
+                let u = usage.entry(pk.to_string()).or_default();
+                u.0 = u.0.saturating_add(v.value().len() as u64);
+                u.1 += 1;
             }
         }
 

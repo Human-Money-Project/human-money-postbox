@@ -1117,3 +1117,56 @@ async fn post_deposit_prunes_expired_entries_before_global_quota() {
         vec![fresh_tag]
     );
 }
+
+#[tokio::test]
+async fn admin_members_summary_counts_post_acl_and_inbox_usage() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (owner_sk, owner_pk) = gen_keypair();
+    let srv = TestServer::start(base_hybrid_config(&admin_pk)).await;
+    authorize_post_members(&srv, &admin_sk, &[&owner_pk]).await;
+
+    let before = srv.state.db.list_admin_members_summary().unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].pubkey, owner_pk);
+    assert_eq!(before[0].used_bytes, 0);
+    assert_eq!(before[0].slot_count, 0);
+
+    let salt = [0x91u8; 16];
+    let ticket = derive_test_ticket(31, &salt);
+    assert_eq!(
+        put_post_acl(&srv, &owner_sk, &salt, &[hash16_hex(&ticket)], &[])
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+    let after_acl = srv.state.db.list_admin_members_summary().unwrap();
+    let acl_only_bytes = after_acl[0].used_bytes;
+    assert!(acl_only_bytes > 0);
+    assert_eq!(after_acl[0].slot_count, 0);
+
+    let (entry, tag, _) = build_post_box_entry(120, 4096);
+    assert_eq!(
+        deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(ticket)), &entry)
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let after_deposit = srv.state.db.list_admin_members_summary().unwrap();
+    assert_eq!(after_deposit[0].slot_count, 1);
+    assert!(after_deposit[0].used_bytes > acl_only_bytes + entry.len() as u64);
+
+    assert_eq!(
+        ack_tags(&srv, &owner_sk, &[hex::encode(tag)])
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let after_ack = srv.state.db.list_admin_members_summary().unwrap();
+    assert_eq!(after_ack[0].slot_count, 0);
+    assert_eq!(after_ack[0].used_bytes, acl_only_bytes);
+}
