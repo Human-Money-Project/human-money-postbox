@@ -83,10 +83,14 @@ impl Drop for SubnetReservationGuard<'_> {
 pub struct RateLimiter {
     ip_per_min: u32,
     pubkey_per_min: u32,
+    seal_ip_per_min: u32,
+    seal_pubkey_per_min: u32,
     max_ipv4_24_per_day: u32,
     max_ipv6_48_per_day: u32,
     ip_buckets: Mutex<HashMap<IpAddr, Bucket>>,
     pubkey_buckets: Mutex<HashMap<String, Bucket>>,
+    seal_ip_buckets: Mutex<HashMap<IpAddr, Bucket>>,
+    seal_pubkey_buckets: Mutex<HashMap<String, Bucket>>,
     subnet_registrations: Mutex<HashMap<String, SubnetCounter>>,
     admin_sessions: Mutex<HashMap<String, AdminSession>>,
     admin_auth_failures: Mutex<HashMap<IpAddr, AuthFailureWindow>>,
@@ -99,13 +103,35 @@ impl RateLimiter {
         max_ipv4_24_per_day: u32,
         max_ipv6_48_per_day: u32,
     ) -> Self {
+        Self::new_with_seal_limits(
+            ip_per_min,
+            pubkey_per_min,
+            ip_per_min.saturating_mul(3),
+            pubkey_per_min.saturating_mul(3),
+            max_ipv4_24_per_day,
+            max_ipv6_48_per_day,
+        )
+    }
+
+    pub fn new_with_seal_limits(
+        ip_per_min: u32,
+        pubkey_per_min: u32,
+        seal_ip_per_min: u32,
+        seal_pubkey_per_min: u32,
+        max_ipv4_24_per_day: u32,
+        max_ipv6_48_per_day: u32,
+    ) -> Self {
         Self {
             ip_per_min: ip_per_min.max(1),
             pubkey_per_min: pubkey_per_min.max(1),
+            seal_ip_per_min: seal_ip_per_min.max(1),
+            seal_pubkey_per_min: seal_pubkey_per_min.max(1),
             max_ipv4_24_per_day,
             max_ipv6_48_per_day,
             ip_buckets: Mutex::new(HashMap::new()),
             pubkey_buckets: Mutex::new(HashMap::new()),
+            seal_ip_buckets: Mutex::new(HashMap::new()),
+            seal_pubkey_buckets: Mutex::new(HashMap::new()),
             subnet_registrations: Mutex::new(HashMap::new()),
             admin_sessions: Mutex::new(HashMap::new()),
             admin_auth_failures: Mutex::new(HashMap::new()),
@@ -123,6 +149,20 @@ impl RateLimiter {
             pubkey,
             || pubkey.to_string(),
             self.pubkey_per_min,
+        )
+    }
+
+    pub fn allow_seal_ip(&self, ip: IpAddr) -> bool {
+        let norm = rate_limit_ip_key(ip);
+        Self::consume_key(&self.seal_ip_buckets, &norm, || norm, self.seal_ip_per_min)
+    }
+
+    pub fn allow_seal_pubkey(&self, pubkey: &str) -> bool {
+        Self::consume_key(
+            &self.seal_pubkey_buckets,
+            pubkey,
+            || pubkey.to_string(),
+            self.seal_pubkey_per_min,
         )
     }
 

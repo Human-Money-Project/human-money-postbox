@@ -790,7 +790,12 @@ async fn handle_put_slot(state: &AppState, headers: &HeaderMap, body: Body) -> R
     if !verify_ed25519_hex(&pubkey, &sig, canonical.as_bytes()) {
         return json_error(StatusCode::UNAUTHORIZED, "Invalid signature");
     }
-    if !state.rate_limiter.allow_pubkey(&pubkey) {
+    let pk_allowed = if channel == "seal" {
+        state.rate_limiter.allow_seal_pubkey(&pubkey)
+    } else {
+        state.rate_limiter.allow_pubkey(&pubkey)
+    };
+    if !pk_allowed {
         return json_error(StatusCode::TOO_MANY_REQUESTS, "Pubkey rate limit exceeded");
     }
 
@@ -900,7 +905,12 @@ async fn handle_delete_slot(state: &AppState, headers: &HeaderMap, body: Body) -
     if !verify_ed25519_hex(&pubkey, &sig, canonical.as_bytes()) {
         return json_error(StatusCode::UNAUTHORIZED, "Invalid signature");
     }
-    if !state.rate_limiter.allow_pubkey(&pubkey) {
+    let pk_allowed = if channel == "seal" {
+        state.rate_limiter.allow_seal_pubkey(&pubkey)
+    } else {
+        state.rate_limiter.allow_pubkey(&pubkey)
+    };
+    if !pk_allowed {
         return json_error(StatusCode::TOO_MANY_REQUESTS, "Pubkey rate limit exceeded");
     }
 
@@ -1373,7 +1383,7 @@ async fn handle_static_data(
 
     if !matches!(
         channel,
-        "card" | "card_delta" | "wot" | "backup" | "backup_delta"
+        "card" | "card_delta" | "wot" | "backup" | "backup_delta" | "seal"
     ) {
         return StatusCode::NOT_FOUND.into_response();
     }

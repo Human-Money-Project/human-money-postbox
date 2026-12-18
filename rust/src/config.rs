@@ -9,15 +9,18 @@ use thiserror::Error;
 use url::Url;
 use zeroize::Zeroize;
 
-pub const ALLOWED_CHANNELS: [&str; 7] = [
+pub const ALLOWED_CHANNELS: [&str; 8] = [
     "card",
     "card_delta",
     "wot",
     "backup",
     "backup_delta",
+    "seal",
     "post",
     "media",
 ];
+pub const DEFAULT_SEAL_MAX_BYTES: usize = 16_384;
+pub const DEFAULT_SEAL_TTL_DAYS: u32 = 365;
 pub const ADMIN_MEMBER_CHANNELS: [&str; 6] = ["card", "wot", "backup", "post", "media", "lock"];
 pub const ALLOWED_GATES: [&str; 4] = ["email", "code", "pow", "open"];
 const RESERVED_DATA_DIRS: [&str; 4] = ["anchors", "sync", "admin", "api"];
@@ -274,6 +277,8 @@ pub struct SecurityConfig {
     pub max_registrations_per_ipv6_48_per_day: u32,
     pub ip_requests_per_minute: u32,
     pub pubkey_requests_per_minute: u32,
+    pub seal_ip_requests_per_minute: u32,
+    pub seal_pubkey_requests_per_minute: u32,
 }
 
 impl fmt::Debug for SecurityConfig {
@@ -298,6 +303,14 @@ impl fmt::Debug for SecurityConfig {
                 "pubkey_requests_per_minute",
                 &self.pubkey_requests_per_minute,
             )
+            .field(
+                "seal_ip_requests_per_minute",
+                &self.seal_ip_requests_per_minute,
+            )
+            .field(
+                "seal_pubkey_requests_per_minute",
+                &self.seal_pubkey_requests_per_minute,
+            )
             .finish()
     }
 }
@@ -312,6 +325,8 @@ impl Default for SecurityConfig {
             max_registrations_per_ipv6_48_per_day: 10,
             ip_requests_per_minute: 120,
             pubkey_requests_per_minute: 60,
+            seal_ip_requests_per_minute: 360,
+            seal_pubkey_requests_per_minute: 180,
         }
     }
 }
@@ -448,6 +463,15 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                     },
                 ),
                 (
+                    "seal".to_string(),
+                    ChannelQuotaConfig {
+                        max_bytes: DEFAULT_SEAL_MAX_BYTES,
+                        ttl_days: DEFAULT_SEAL_TTL_DAYS,
+                        max_user_count: None,
+                        max_user_bytes: None,
+                    },
+                ),
+                (
                     "post".to_string(),
                     ChannelQuotaConfig {
                         max_bytes: 524_288,
@@ -523,6 +547,15 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                     },
                 ),
                 (
+                    "seal".to_string(),
+                    ChannelQuotaConfig {
+                        max_bytes: DEFAULT_SEAL_MAX_BYTES,
+                        ttl_days: DEFAULT_SEAL_TTL_DAYS,
+                        max_user_count: None,
+                        max_user_bytes: None,
+                    },
+                ),
+                (
                     "post".to_string(),
                     ChannelQuotaConfig {
                         max_bytes: 524_288,
@@ -593,6 +626,15 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                     ChannelQuotaConfig {
                         max_bytes: 2_097_152,
                         ttl_days: 365,
+                        max_user_count: None,
+                        max_user_bytes: None,
+                    },
+                ),
+                (
+                    "seal".to_string(),
+                    ChannelQuotaConfig {
+                        max_bytes: DEFAULT_SEAL_MAX_BYTES,
+                        ttl_days: DEFAULT_SEAL_TTL_DAYS,
                         max_user_count: None,
                         max_user_bytes: None,
                     },
@@ -684,6 +726,16 @@ impl Config {
                     .or_insert(ChannelQuotaConfig {
                         max_bytes: 524_288.min(backup.max_bytes),
                         ttl_days: backup.ttl_days,
+                        max_user_count: None,
+                        max_user_bytes: None,
+                    });
+            }
+            if !prof.channels.is_empty() {
+                prof.channels
+                    .entry("seal".to_string())
+                    .or_insert(ChannelQuotaConfig {
+                        max_bytes: DEFAULT_SEAL_MAX_BYTES,
+                        ttl_days: DEFAULT_SEAL_TTL_DAYS,
                         max_user_count: None,
                         max_user_bytes: None,
                     });
@@ -854,6 +906,16 @@ impl Config {
         if self.security.pubkey_requests_per_minute == 0 {
             return Err(ConfigError::Validation(
                 "security.pubkey_requests_per_minute must be >= 1".to_string(),
+            ));
+        }
+        if self.security.seal_ip_requests_per_minute == 0 {
+            return Err(ConfigError::Validation(
+                "security.seal_ip_requests_per_minute must be >= 1".to_string(),
+            ));
+        }
+        if self.security.seal_pubkey_requests_per_minute == 0 {
+            return Err(ConfigError::Validation(
+                "security.seal_pubkey_requests_per_minute must be >= 1".to_string(),
             ));
         }
 

@@ -99,44 +99,48 @@ pub(super) fn ensure_quota_with_media_eviction<
     access: &EffectiveAccess,
     delta_bytes: u64,
     skip_media_id: Option<&str>,
+    skip_user_cap: bool,
     now_secs: u64,
 ) -> Result<usize, DbError> {
     let mut evicted = 0usize;
 
     // 1. Account total bytes budget (`profile.max_total_bytes` — owner-uploaded slots + media + post_acl)
-    loop {
-        let mut acct_used = 0u64;
-        for entry in slot_meta.iter()? {
-            let (_, v) = entry?;
-            let m: SlotMetaRecord = serde_json::from_slice(v.value())?;
-            if m.owner_pubkey == pubkey {
-                acct_used = acct_used.saturating_add(m.size as u64);
-            }
-        }
-        if let Some(acl_g) = post_acl.get(pubkey)? {
-            acct_used = acct_used.saturating_add(acl_g.value().len() as u64);
-        }
-        let mut acct_media = Vec::new();
-        for entry in media_meta.iter()? {
-            let (_, v) = entry?;
-            let m: MediaMetaRecord = serde_json::from_slice(v.value())?;
-            if m.owner_pubkey == pubkey {
-                acct_used = acct_used.saturating_add(m.size as u64);
-                if Some(m.media_id.as_str()) != skip_media_id {
-                    acct_media.push(m);
+    //    Skipped for lightweight `seal` channel (Option B) so full backups never block safety signals.
+    if !skip_user_cap {
+        loop {
+            let mut acct_used = 0u64;
+            for entry in slot_meta.iter()? {
+                let (_, v) = entry?;
+                let m: SlotMetaRecord = serde_json::from_slice(v.value())?;
+                if m.owner_pubkey == pubkey && m.channel != "seal" {
+                    acct_used = acct_used.saturating_add(m.size as u64);
                 }
             }
-        }
-        if acct_used.saturating_add(delta_bytes) <= access.profile.max_total_bytes {
-            break;
-        }
-        acct_media.sort_by_key(|m| (m.last_access_at, m.created_at, m.media_id.clone()));
-        if let Some(victim) = acct_media.first() {
-            media_meta.remove(victim.media_id.as_str())?;
-            media_data.remove(victim.media_id.as_str())?;
-            evicted += 1;
-        } else {
-            return Err(DbError::http(507, "Account total quota exceeded"));
+            if let Some(acl_g) = post_acl.get(pubkey)? {
+                acct_used = acct_used.saturating_add(acl_g.value().len() as u64);
+            }
+            let mut acct_media = Vec::new();
+            for entry in media_meta.iter()? {
+                let (_, v) = entry?;
+                let m: MediaMetaRecord = serde_json::from_slice(v.value())?;
+                if m.owner_pubkey == pubkey {
+                    acct_used = acct_used.saturating_add(m.size as u64);
+                    if Some(m.media_id.as_str()) != skip_media_id {
+                        acct_media.push(m);
+                    }
+                }
+            }
+            if acct_used.saturating_add(delta_bytes) <= access.profile.max_total_bytes {
+                break;
+            }
+            acct_media.sort_by_key(|m| (m.last_access_at, m.created_at, m.media_id.clone()));
+            if let Some(victim) = acct_media.first() {
+                media_meta.remove(victim.media_id.as_str())?;
+                media_data.remove(victim.media_id.as_str())?;
+                evicted += 1;
+            } else {
+                return Err(DbError::http(507, "Account total quota exceeded"));
+            }
         }
     }
 

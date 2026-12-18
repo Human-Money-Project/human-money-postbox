@@ -172,6 +172,7 @@ impl SyncDb {
                     &access,
                     (data.len() - old_size) as u64,
                     Some(media_id),
+                    false,
                     now_secs,
                 )?;
             }

@@ -238,6 +238,10 @@ impl SyncDb {
                 if prof.channels.contains_key("backup_delta") && allowed.contains("backup") {
                     allowed.insert("backup_delta".to_string());
                 }
+                // Option B: every member authorized on >= 1 regular channel inherits `seal`.
+                if prof.channels.contains_key("seal") {
+                    allowed.insert("seal".to_string());
+                }
                 Ok(Some(EffectiveAccess {
                     profile_name: prof_name,
                     profile: prof,
@@ -255,6 +259,9 @@ impl SyncDb {
                 let mut allowed: BTreeSet<String> = eff_prof.channels.keys().cloned().collect();
                 if cfg.lock.enabled {
                     allowed.insert("lock".to_string());
+                }
+                if eff_prof.channels.contains_key("seal") {
+                    allowed.insert("seal".to_string());
                 }
                 Ok(Some(EffectiveAccess {
                     profile_name: eff_name.to_string(),
@@ -289,6 +296,9 @@ impl SyncDb {
                 }
                 if cfg.lock.enabled {
                     allowed.insert("lock".to_string());
+                }
+                if chosen_prof.channels.contains_key("seal") {
+                    allowed.insert("seal".to_string());
                 }
                 Ok(Some(EffectiveAccess {
                     profile_name: chosen_name,

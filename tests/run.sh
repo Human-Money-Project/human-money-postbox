@@ -830,6 +830,52 @@ run_blackbox_protocol_suite() {
     -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: backup" \
     -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
     "$endpoint")" "200" "Clean up backup slot after companion parity check"
+
+  # Option B `seal` channel parity (16 KiB fixed, auto-inherited, If-Match CAS, excluded from index.json)
+  local seal_mem_body="{\"pubkeys\":[\"$friend_pk\"]}"
+  printf '%s' "$seal_mem_body" > "$TMP_ROOT/seal_mem.json"
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-admin --sk "$admin_sk" --action PUT_MEMBERS --channel seal --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/seal_mem.json")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $admin_pk" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
+    --data-binary "@$TMP_ROOT/seal_mem.json" "${endpoint}?members&channel=seal")" "400" "PUT ?members&channel=seal rejected (400)"
+
+  head_out="$(curl -sI -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: seal" "$endpoint" | tr '[:upper:]' '[:lower:]')"
+  assert_contains "$head_out" "x-drop-authorized: true" "HEAD seal auto-authorized for member (Option B)"
+  assert_contains "$head_out" "x-channel-max-bytes: 16384" "HEAD seal advertises 16 KiB max_bytes"
+
+  dd if=/dev/zero bs=16384 count=1 2>/dev/null | tr '\0' 'S' > "$TMP_ROOT/seal_16k.bin"
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel seal --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/seal_16k.bin")"
+  assert_eq "$(curl -s -o "$TMP_ROOT/seal_put.json" -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: seal" -H "If-Match: none" \
+    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
+    --data-binary "@$TMP_ROOT/seal_16k.bin" "$endpoint")" "200" "PUT 16 KiB seal with If-Match: none succeeds"
+  assert_contains "$(cat "$TMP_ROOT/seal_put.json")" '"slot_ack"' "PUT seal returns signed slot_ack"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${friend_pk}.seal.bin")" "200" "GET static seal slot returns 200"
+
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel seal --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/seal_16k.bin")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: seal" -H "If-Match: none" \
+    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
+    --data-binary "@$TMP_ROOT/seal_16k.bin" "$endpoint")" "412" "PUT seal with stale If-Match: none returns 412"
+
+  local idx_after_seal
+  idx_after_seal="$(curl -sf "${data_url}/index.json")"
+  local seal_in_idx="no"
+  if echo "$idx_after_seal" | grep -q '"channel":"seal"'; then
+    seal_in_idx="yes"
+  fi
+  assert_eq "$seal_in_idx" "no" "seal excluded from index.json"
+
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method DELETE --channel seal --ts "$ts" --nonce "$nonce")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE \
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: seal" \
+    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
+    "$endpoint")" "200" "DELETE seal succeeds"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${friend_pk}.seal.bin")" "404" "Deleted seal returns 404"
   ts="$(date +%s)"; nonce="$(rand_nonce)"
   sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel card --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/card2.bin")"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \

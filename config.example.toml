@@ -65,6 +65,8 @@ max_registrations_per_ipv4_24_per_day = 10
 max_registrations_per_ipv6_48_per_day = 10
 ip_requests_per_minute = 120
 pubkey_requests_per_minute = 60
+seal_ip_requests_per_minute = 360
+seal_pubkey_requests_per_minute = 180
 
 [email]
 # Set to false to disable email delivery and the "email" registration gate
@@ -108,6 +110,10 @@ ttl_days = 90
 [profiles.free.channels.backup_delta]
 max_bytes = 262144
 ttl_days = 90
+
+[profiles.free.channels.seal]
+max_bytes = 16384
+ttl_days = 365
 
 [profiles.free.channels.post]
 max_bytes = 524288

@@ -147,6 +147,7 @@ impl SyncDb {
 
             if data.len() > reclaimed_total {
                 let delta_u = (data.len() - reclaimed_total) as u64;
+                let skip_user_cap = channel == "seal";
                 evicted_media = ensure_quota_with_media_eviction(
                     cfg,
                     &admin_table,
@@ -160,6 +161,7 @@ impl SyncDb {
                     &access,
                     delta_u,
                     None,
+                    skip_user_cap,
                     now_secs,
                 )?;
             }

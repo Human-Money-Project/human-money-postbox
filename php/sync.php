@@ -94,6 +94,12 @@ if (isset($channels['backup']) && is_array($channels['backup']) && !isset($chann
         'ttl_days'  => isset($channels['backup']['ttl_days']) ? (int)$channels['backup']['ttl_days'] : 180,
     ];
 }
+if (!empty($channels) && !isset($channels['seal'])) {
+    $channels['seal'] = [
+        'max_bytes' => 16384,
+        'ttl_days'  => 365,
+    ];
+}
 $maxTotalStorageMb = isset($config['max_total_storage_mb']) ? (int)$config['max_total_storage_mb'] : 2048;
 $maxTotalBytes = isset($config['max_total_bytes']) ? (int)$config['max_total_bytes'] : ($maxTotalStorageMb * 1024 * 1024);
 $softWarningPct = isset($config['soft_warning_percent']) ? max(1, min(100, (int)$config['soft_warning_percent'])) : 80;
@@ -723,6 +729,10 @@ if (!isset($state['member_buckets']) || !is_array($state['member_buckets'])) {
     $state['member_buckets'] = [];
     $stateNeedsSave = true;
 }
+if (!isset($state['seal_member_buckets']) || !is_array($state['seal_member_buckets'])) {
+    $state['seal_member_buckets'] = [];
+    $stateNeedsSave = true;
+}
 if (!isset($state['media_blobs']) || !is_array($state['media_blobs'])) {
     $state['media_blobs'] = [];
     $stateNeedsSave = true;
@@ -782,6 +792,11 @@ foreach ($state['member_buckets'] as $pk => $b) {
         unset($state['member_buckets'][$pk]);
     }
 }
+foreach ($state['seal_member_buckets'] as $pk => $b) {
+    if (isset($b[0]) && $b[0] < $now - 3600) {
+        unset($state['seal_member_buckets'][$pk]);
+    }
+}
 
 function save_state($stateFile, array $state): bool {
     $encoded = json_encode($state, JSON_UNESCAPED_SLASHES);
@@ -798,20 +813,24 @@ function sync_save_and_respond($statusCode, $lockFp, $stateFile, array $state, $
     sync_respond($statusCode, $lockFp, $message, $headers);
 }
 
-function sync_check_member_ratelimit($disableRateLimit, $lockFp, $stateFile, array &$state, $pubkey, $now, array $commonHeaders): void {
+function sync_check_member_ratelimit($disableRateLimit, $lockFp, $stateFile, array &$state, $pubkey, $now, array $commonHeaders, bool $isSealChannel = false): void {
     if (!empty($disableRateLimit)) {
         return;
     }
-    if (!isset($state['member_buckets'][$pubkey])) {
-        $state['member_buckets'][$pubkey] = [$now, 15.0];
+    $bucketKey = $isSealChannel ? 'seal_member_buckets' : 'member_buckets';
+    $cap = $isSealChannel ? 45.0 : 15.0;
+    $refillPerSec = $isSealChannel ? 3.0 : 0.25;
+    $retryAfter = $isSealChannel ? '1' : '4';
+    if (!isset($state[$bucketKey][$pubkey])) {
+        $state[$bucketKey][$pubkey] = [$now, $cap];
     }
-    $mb = &$state['member_buckets'][$pubkey];
+    $mb = &$state[$bucketKey][$pubkey];
     $elapsedMb = max(0, $now - $mb[0]);
-    $mb[1] = min(15.0, $mb[1] + $elapsedMb * 0.25);
+    $mb[1] = min($cap, $mb[1] + $elapsedMb * $refillPerSec);
     $mb[0] = $now;
     if ($mb[1] < 1.0) {
         save_state($stateFile, $state);
-        sync_respond(429, $lockFp, 'Too Many Requests', array_merge($commonHeaders, ['Retry-After' => '4']));
+        sync_respond(429, $lockFp, 'Too Many Requests', array_merge($commonHeaders, ['Retry-After' => $retryAfter]));
     }
     $mb[1] -= 1.0;
 }
@@ -1264,7 +1283,7 @@ function ensure_user_quota_with_media_eviction($dataDir, array &$state, $pubkey,
                 continue;
             }
             $parsed = parse_slot_filename($base);
-            if ($parsed !== null && $parsed['id'] === $pubkey && $parsed['channel'] !== 'media' && $parsed['channel'] !== 'post') {
+            if ($parsed !== null && $parsed['id'] === $pubkey && $parsed['channel'] !== 'media' && $parsed['channel'] !== 'post' && $parsed['channel'] !== 'seal') {
                 $sz = filesize($uf);
                 if ($sz !== false) {
                     $userNonMedia += $sz;
@@ -1418,6 +1437,15 @@ $commonHeaders = [];
 
 // Load members for a channel
 function load_channel_members($configFile, $channel) {
+    if ($channel === 'seal') {
+        $union = [];
+        foreach (HUMOCO_SYNC_ADMIN_MEMBER_CHANNELS as $baseCh) {
+            foreach (load_channel_members($configFile, $baseCh) as $pk) {
+                $union[$pk] = true;
+            }
+        }
+        return array_keys($union);
+    }
     if ($channel === 'card_delta') {
         $channel = 'card';
     } elseif ($channel === 'backup_delta') {
@@ -1818,6 +1846,23 @@ if ($method === 'PUT' && isset($_GET['members']) && empty(array_diff(array_keys(
         rebuild_index($dataDir, $channels);
     }
 
+    // Option B: prune `<pk>.seal.bin` ONLY when `<pk>` has zero remaining memberships across all channels.
+    $effectiveSealSet = array_flip(load_channel_members($configFile, 'seal'));
+    $existingSealSlots = glob($dataDir . DIRECTORY_SEPARATOR . '*.seal.bin');
+    if ($existingSealSlots !== false) {
+        foreach ($existingSealSlots as $sFile) {
+            $bName = basename($sFile);
+            $parsed = parse_slot_filename($bName);
+            if ($parsed !== null && $parsed['channel'] === 'seal' && !isset($effectiveSealSet[$parsed['id']])) {
+                $sz = filesize($sFile);
+                @unlink($sFile);
+                if ($sz !== false) {
+                    $state['used_bytes'] = max(0, $state['used_bytes'] - $sz);
+                }
+            }
+        }
+    }
+
     sync_save_and_respond(200, $lockFp, $stateFile, $state, json_encode([
         'status'  => 'ok',
         'channel' => $channel,
@@ -2199,7 +2244,7 @@ if ($method === 'PUT' && empty($_GET)) {
     }
 
     // Authenticated request: does NOT increment IP failCount! Enforce per-member token bucket
-    sync_check_member_ratelimit($disableRateLimit, $lockFp, $stateFile, $state, $pubkey, $now, $commonHeaders);
+    sync_check_member_ratelimit($disableRateLimit, $lockFp, $stateFile, $state, $pubkey, $now, $commonHeaders, $channel === 'seal');
 
     if (isset($state['nonces'][$nonce])) {
         sync_save_and_respond(409, $lockFp, $stateFile, $state, 'Conflict: Replay detected', $commonHeaders);
@@ -2467,8 +2512,10 @@ if ($method === 'PUT' && empty($_GET)) {
 
     $slotBaseName = build_slot_filename($pubkey, $channel);
     $skipCompanionBase = $companionDeleteOnCommit ? $companionBaseName : null;
-    if (!ensure_user_quota_with_media_eviction($dataDir, $state, $pubkey, $newSize, $maxUserBytesLimit, $slotBaseName, null, $skipCompanionBase)) {
-        sync_save_and_respond(507, $lockFp, $stateFile, $state, 'Insufficient Storage: Account total quota exceeded', $commonHeaders);
+    if ($channel !== 'seal') {
+        if (!ensure_user_quota_with_media_eviction($dataDir, $state, $pubkey, $newSize, $maxUserBytesLimit, $slotBaseName, null, $skipCompanionBase)) {
+            sync_save_and_respond(507, $lockFp, $stateFile, $state, 'Insufficient Storage: Account total quota exceeded', $commonHeaders);
+        }
     }
     if ($state['used_bytes'] + $delta > $maxTotalBytes) {
         if (!evict_oldest_media_for_space($dataDir, $state, $delta, $maxTotalBytes)) {
@@ -2753,7 +2800,7 @@ if ($method === 'DELETE' && empty($_GET)) {
         sync_consume_ip_token_and_respond(403, $lockFp, 'Forbidden', $commonHeaders);
     }
 
-    sync_check_member_ratelimit($disableRateLimit, $lockFp, $stateFile, $state, $pubkey, $now, $commonHeaders);
+    sync_check_member_ratelimit($disableRateLimit, $lockFp, $stateFile, $state, $pubkey, $now, $commonHeaders, $channel === 'seal');
 
     if (isset($state['nonces'][$nonce])) {
         sync_save_and_respond(409, $lockFp, $stateFile, $state, 'Conflict: Replay detected', $commonHeaders);

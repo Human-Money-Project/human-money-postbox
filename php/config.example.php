@@ -18,6 +18,7 @@ return [
         'wot'          => ['max_bytes' => 524288,  'ttl_days' => 30],
         'backup'       => ['max_bytes' => 5242880, 'ttl_days' => 180],
         'backup_delta' => ['max_bytes' => 524288,  'ttl_days' => 180],
+        'seal'         => ['max_bytes' => 16384,   'ttl_days' => 365],
         'post'         => ['max_bytes' => 524288,  'ttl_days' => 90], // increase e.g. to 120+ if members stay offline longer between server moves
         'media'        => [
             'max_bytes'      => 524288,  // max 512 KB per encrypted image blob

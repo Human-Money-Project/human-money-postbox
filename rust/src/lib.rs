@@ -39,7 +39,19 @@ async fn ip_rate_limit_middleware(
         req.headers(),
         state.config.server.trusted_proxy_hops,
     );
-    if state.rate_limiter.allow_ip(ip) {
+    let is_seal_req = matches!(req.uri().path(), "/sync" | "/sync.php")
+        && req.uri().query().is_none()
+        && req
+            .headers()
+            .get("x-channel")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ch| ch.trim() == "seal");
+    let ip_allowed = if is_seal_req {
+        state.rate_limiter.allow_seal_ip(ip)
+    } else {
+        state.rate_limiter.allow_ip(ip)
+    };
+    if ip_allowed {
         return next.run(req).await;
     }
 

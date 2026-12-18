@@ -289,6 +289,26 @@ impl SyncDb {
                         }
                     }
                 }
+                // Option B: prune `seal` slot ONLY when removed admin_app pubkey has ZERO
+                // remaining memberships across all regular channels (and is not registered).
+                for rm_pk in &removed_set {
+                    if reg_table.get(rm_pk.as_str())?.is_some() {
+                        continue;
+                    }
+                    let still_has_seal = Self::resolve_member_access_in_txn(
+                        &admin_table,
+                        &reg_table,
+                        cfg,
+                        rm_pk,
+                        now_secs,
+                    )?
+                    .is_some_and(|a| a.allowed_channels.contains("seal"));
+                    if !still_has_seal {
+                        let seal_skey = super::maintenance::slot_key("seal", rm_pk);
+                        slot_meta.remove(seal_skey.as_str())?;
+                        slot_data.remove(seal_skey.as_str())?;
+                    }
+                }
             }
 
             // Prune orphaned media when `card` or `media` membership changes (matching PHP sync.php)

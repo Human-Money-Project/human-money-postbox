@@ -3518,3 +3518,307 @@ async fn test_companion_match_reclaims_delta_quota_without_media_eviction() {
     let j_grow: serde_json::Value = r_grow.json().await.unwrap();
     assert_eq!(j_grow["evicted_media"], serde_json::json!(1));
 }
+
+async fn put_members_raw(
+    srv: &TestServer,
+    admin_sk: &SigningKey,
+    admin_pk: &str,
+    channel: &str,
+    pubkeys: &[&str],
+    now: i64,
+) -> reqwest::Response {
+    let body_members = serde_json::to_vec(&serde_json::json!({ "pubkeys": pubkeys })).unwrap();
+    let nonce = random_hex(16);
+    let msg = format_admin_put_members_message(channel, now, &nonce, &sha256_hex(&body_members));
+    let sig = hex::encode(admin_sk.sign(msg.as_bytes()).to_bytes());
+    srv.client
+        .put(format!(
+            "{}/sync.php?members&channel={}",
+            srv.base_url, channel
+        ))
+        .header("X-Drop-Pubkey", admin_pk)
+        .header("X-Drop-Timestamp", now.to_string())
+        .header("X-Drop-Nonce", &nonce)
+        .header("X-Drop-Signature", &sig)
+        .body(body_members)
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn put_members_ok(
+    srv: &TestServer,
+    admin_sk: &SigningKey,
+    admin_pk: &str,
+    channel: &str,
+    pubkeys: &[&str],
+    now: i64,
+) {
+    let r = put_members_raw(srv, admin_sk, admin_pk, channel, pubkeys, now).await;
+    assert_eq!(r.status().as_u16(), 200, "PUT members {channel} failed");
+}
+
+#[tokio::test]
+async fn test_seal_option_b_rejects_put_members_and_grants_non_backup_member() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (card_only_sk, card_only_pk) = gen_keypair();
+    let (stranger_sk, stranger_pk) = gen_keypair();
+    let srv = TestServer::start(base_hybrid_config(&admin_pk)).await;
+    let now = unix_now() as i64;
+
+    // 1. PUT ?members&channel=seal MUST be rejected with 400
+    let r_members =
+        put_members_raw(&srv, &admin_sk, &admin_pk, "seal", &[&card_only_pk], now).await;
+    assert_eq!(r_members.status().as_u16(), 400);
+
+    // 2. Grant ONLY `card` (no `backup`) to member -> Option B automatically grants `seal`
+    put_members_ok(&srv, &admin_sk, &admin_pk, "card", &[&card_only_pk], now).await;
+
+    let r_head_ok = srv
+        .client
+        .head(format!("{}/sync.php", srv.base_url))
+        .header("X-Drop-Pubkey", &card_only_pk)
+        .header("X-Channel", "seal")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_head_ok.status().as_u16(), 200);
+    assert_eq!(
+        r_head_ok.headers().get("x-drop-authorized").unwrap(),
+        "true"
+    );
+    assert_eq!(
+        r_head_ok.headers().get("x-channel-max-bytes").unwrap(),
+        "16384"
+    );
+    assert_eq!(
+        r_head_ok.headers().get("x-channel-ttl-days").unwrap(),
+        "365"
+    );
+
+    // 3. Unlisted stranger MUST be denied (HEAD false, PUT 403)
+    let r_head_no = srv
+        .client
+        .head(format!("{}/sync.php", srv.base_url))
+        .header("X-Drop-Pubkey", &stranger_pk)
+        .header("X-Channel", "seal")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_head_no.status().as_u16(), 200);
+    assert_eq!(
+        r_head_no.headers().get("x-drop-authorized").unwrap(),
+        "false"
+    );
+
+    let payload_16k = vec![0xA5u8; 16_384];
+    let r_put_stranger = send_member_put_with_headers(
+        &srv,
+        &stranger_sk,
+        &stranger_pk,
+        "seal",
+        &payload_16k,
+        now,
+        &random_hex(16),
+        &[],
+    )
+    .await;
+    assert_eq!(r_put_stranger.status().as_u16(), 403);
+
+    // 4. Card-only member succeeds on exact 16 KiB PUT seal with If-Match: none, gets slot_ack,
+    //    rejects stale If-Match with 412, rejects X-If-Companion-Match with 400, and >16 KiB with 413.
+    let r_put_ok = send_member_put_with_headers(
+        &srv,
+        &card_only_sk,
+        &card_only_pk,
+        "seal",
+        &payload_16k,
+        now,
+        &random_hex(16),
+        &[("If-Match", "none")],
+    )
+    .await;
+    assert_eq!(r_put_ok.status().as_u16(), 200);
+    let ok_json: serde_json::Value = r_put_ok.json().await.unwrap();
+    let expected_etag = sha256_hex(&payload_16k);
+    assert_eq!(ok_json["etag"].as_str(), Some(expected_etag.as_str()));
+    assert!(ok_json["slot_ack"]["sig"].as_str().is_some());
+
+    let r_put_stale = send_member_put_with_headers(
+        &srv,
+        &card_only_sk,
+        &card_only_pk,
+        "seal",
+        &vec![0xB6u8; 16_384],
+        now,
+        &random_hex(16),
+        &[("If-Match", "none")],
+    )
+    .await;
+    assert_eq!(r_put_stale.status().as_u16(), 412);
+
+    let r_put_comp = send_member_put_with_headers(
+        &srv,
+        &card_only_sk,
+        &card_only_pk,
+        "seal",
+        &payload_16k,
+        now,
+        &random_hex(16),
+        &[("X-If-Companion-Match", "none")],
+    )
+    .await;
+    assert_eq!(r_put_comp.status().as_u16(), 400);
+
+    let r_put_too_big = send_member_put_with_headers(
+        &srv,
+        &card_only_sk,
+        &card_only_pk,
+        "seal",
+        &vec![0xC7u8; 16_385],
+        now,
+        &random_hex(16),
+        &[],
+    )
+    .await;
+    assert_eq!(r_put_too_big.status().as_u16(), 413);
+
+    // 5. `seal` MUST NEVER appear in index.json
+    let idx: serde_json::Value = srv
+        .client
+        .get(format!("{}/postbox_data/index.json", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let has_seal_in_idx = idx
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["channel"].as_str() == Some("seal"));
+    assert!(!has_seal_in_idx, "seal must never appear in index.json");
+}
+
+#[tokio::test]
+async fn test_seal_pruning_keeps_slot_until_last_channel_removed_and_exempts_user_quota() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (member_sk, member_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    let friends = cfg.profiles.get_mut("friends").unwrap();
+    friends.max_total_bytes = 2_000;
+    friends.channels.get_mut("backup").unwrap().max_bytes = 2_000;
+    let srv = TestServer::start(cfg).await;
+    let now = unix_now() as i64;
+
+    put_members_ok(&srv, &admin_sk, &admin_pk, "card", &[&member_pk], now).await;
+    put_members_ok(&srv, &admin_sk, &admin_pk, "post", &[&member_pk], now).await;
+    put_members_ok(&srv, &admin_sk, &admin_pk, "backup", &[&member_pk], now).await;
+
+    // Fill user's quota with 1_500 B backup, upload 16 KiB seal, then grow backup to exact 2_000 B cap.
+    // `seal` is excluded from per-user cap so growing backup (+500 B) MUST succeed!
+    let r_bkp = send_member_put_with_headers(
+        &srv,
+        &member_sk,
+        &member_pk,
+        "backup",
+        &vec![0x11u8; 1_500],
+        now,
+        &random_hex(16),
+        &[],
+    )
+    .await;
+    assert_eq!(r_bkp.status().as_u16(), 200);
+
+    // PUT 16 KiB seal MUST still succeed despite tight per-user quota
+    let seal_bytes = vec![0x22u8; 16_384];
+    let r_seal = send_member_put_with_headers(
+        &srv,
+        &member_sk,
+        &member_pk,
+        "seal",
+        &seal_bytes,
+        now,
+        &random_hex(16),
+        &[("If-Match", "none")],
+    )
+    .await;
+    assert_eq!(r_seal.status().as_u16(), 200);
+
+    // Growing backup to full 2_000 B cap (+500 B delta) MUST still succeed because `seal` is excluded from per-user cap
+    let r_bkp2 = send_member_put_with_headers(
+        &srv,
+        &member_sk,
+        &member_pk,
+        "backup",
+        &vec![0x33u8; 2_000],
+        now,
+        &random_hex(16),
+        &[],
+    )
+    .await;
+    assert_eq!(r_bkp2.status().as_u16(), 200);
+
+    // Remove `card` and `backup`, keep `post` -> seal slot MUST remain readable (200)
+    put_members_ok(&srv, &admin_sk, &admin_pk, "card", &[], now).await;
+    put_members_ok(&srv, &admin_sk, &admin_pk, "backup", &[], now).await;
+    assert_eq!(
+        srv.client
+            .get(format!(
+                "{}/postbox_data/{}.seal.bin",
+                srv.base_url, member_pk
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // Remove last remaining channel (`post`) -> seal slot MUST be pruned (404)
+    put_members_ok(&srv, &admin_sk, &admin_pk, "post", &[], now).await;
+    assert_eq!(
+        srv.client
+            .get(format!(
+                "{}/postbox_data/{}.seal.bin",
+                srv.base_url, member_pk
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        404
+    );
+}
+
+#[tokio::test]
+async fn test_seal_rate_limit_headroom_isolated_from_regular_bucket() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let (_m_sk, m_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.security.ip_requests_per_minute = 2;
+    cfg.security.pubkey_requests_per_minute = 2;
+    cfg.security.seal_ip_requests_per_minute = 6;
+    cfg.security.seal_pubkey_requests_per_minute = 6;
+    let limiter = human_money_postbox::ratelimit::RateLimiter::new_with_seal_limits(
+        cfg.security.ip_requests_per_minute,
+        cfg.security.pubkey_requests_per_minute,
+        cfg.security.seal_ip_requests_per_minute,
+        cfg.security.seal_pubkey_requests_per_minute,
+        10,
+        10,
+    );
+    assert!(limiter.allow_pubkey(&m_pk));
+    assert!(limiter.allow_pubkey(&m_pk));
+    assert!(!limiter.allow_pubkey(&m_pk), "regular bucket capped at 2");
+    for _ in 0..6 {
+        assert!(
+            limiter.allow_seal_pubkey(&m_pk),
+            "seal pubkey bucket keeps 6/min independent headroom"
+        );
+    }
+    assert!(!limiter.allow_seal_pubkey(&m_pk), "seal bucket capped at 6");
+}

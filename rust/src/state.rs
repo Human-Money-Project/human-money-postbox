@@ -29,9 +29,11 @@ impl AppState {
         if cfg.lock.enabled {
             let _ = db.get_or_run_lock_selftest(&cfg, crate::crypto::unix_now())?;
         }
-        let rate_limiter = Arc::new(RateLimiter::new(
+        let rate_limiter = Arc::new(RateLimiter::new_with_seal_limits(
             cfg.security.ip_requests_per_minute,
             cfg.security.pubkey_requests_per_minute,
+            cfg.security.seal_ip_requests_per_minute,
+            cfg.security.seal_pubkey_requests_per_minute,
             cfg.security.max_registrations_per_ipv4_24_per_day,
             cfg.security.max_registrations_per_ipv6_48_per_day,
         ));

@@ -376,6 +376,7 @@ impl SyncDb {
                     &access,
                     delta,
                     None,
+                    false,
                     now_secs,
                 )?;
             }
