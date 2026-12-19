@@ -425,8 +425,10 @@ async fn maintenance_prunes_inactive_empty_free_account_but_preserves_suspended_
         .unwrap();
 
     assert!(db.get_registered_user(&stale_pk).unwrap().is_none());
-    db.check_email_not_used_by_other("stale@example.org", &fresh_pk)
+    let stale_status = db
+        .check_email_registration_allowed(&srv.state.config, "stale@example.org", &fresh_pk)
         .unwrap();
+    assert_eq!(stale_status.active_count, 0);
     assert_eq!(
         db.get_registered_user(&suspended_pk)
             .unwrap()
@@ -947,8 +949,14 @@ async fn maintenance_full_cleanup_purges_slots_media_email_and_pool_at_90_days()
         .get_media_blob(&srv.state.config, &stale_media_id, at_90d)
         .unwrap()
         .is_none());
-    db.check_email_not_used_by_other("stale-full@example.org", &replacement_pk)
+    let purged_status = db
+        .check_email_registration_allowed(
+            &srv.state.config,
+            "stale-full@example.org",
+            &replacement_pk,
+        )
         .unwrap();
+    assert_eq!(purged_status.active_count, 0);
 
     assert!(db.get_registered_user(&media_fresh_pk).unwrap().is_some());
     assert!(db

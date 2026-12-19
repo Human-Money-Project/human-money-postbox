@@ -460,13 +460,32 @@ async fn register_page(State(state): State<AppState>, Query(q): Query<RegisterQu
             let pii_note = if store_contact {
                 "Email is stored encrypted for account management."
             } else {
-                "Zero-PII GDPR Privacy: your email address is NOT saved on disk. Only a keyed HMAC-SHA256 hash is kept to prevent duplicate free registrations and verify self-deletion."
+                "Zero-PII GDPR Privacy: your email address is NOT saved on disk. Only a keyed HMAC-SHA256 hash is kept to enforce the per-email account limit and verify self-deletion."
             };
+            let max_per_email = state.config.email.max_accounts_per_email;
+            let auto_delete_days = public_auto_delete_days(&state.config);
+            let mut limit_note = if max_per_email == 1 {
+                "Limit: 1 account per email. Deleting an account in the app frees its slot."
+                    .to_string()
+            } else {
+                format!(
+                    "Limit: up to {} accounts per email. Deleting an account in the app frees its slot.",
+                    max_per_email
+                )
+            };
+            if auto_delete_days > 0 {
+                let _ = write!(
+                    limit_note,
+                    " Unused free accounts are auto-deleted after {} days.",
+                    auto_delete_days
+                );
+            }
             let _ = write!(
                 body,
                 r#"<div class="card">
             <h2>Activate Free Tier via Email Verification</h2>
             <p class="muted">{pii_note}</p>
+            <p class="muted"><strong>{limit_note}</strong></p>
             <form method="POST" action="{reg_base}/email">
               <label>Public Sync Key (64 hex)</label>
               <input name="pubkey" value="{esc_key}" placeholder="64-hex pubkey" required>
@@ -475,6 +494,7 @@ async fn register_page(State(state): State<AppState>, Query(q): Query<RegisterQu
               <button type="submit">Send Confirmation Link</button>
             </form></div>"#,
                 pii_note = pii_note,
+                limit_note = escape_html(&limit_note),
                 reg_base = escape_html(&reg_base),
                 esc_key = esc_key
             );
@@ -602,6 +622,18 @@ async fn register_page(State(state): State<AppState>, Query(q): Query<RegisterQu
     )
 }
 
+fn public_auto_delete_days(cfg: &Config) -> u32 {
+    let default_is_free_pool = cfg
+        .profiles
+        .get(&cfg.mode.default_public_profile)
+        .is_some_and(|p| p.is_free_pool);
+    if default_is_free_pool {
+        cfg.storage.inactive_free_account_days
+    } else {
+        0
+    }
+}
+
 #[derive(Deserialize)]
 struct EmailRegisterForm {
     pubkey: String,
@@ -640,18 +672,21 @@ async fn register_email_submit(
     if let Some(resp) = ensure_pubkey_unregistered_for_public_gate(&state, &pubkey) {
         return resp;
     }
-    if let Err(err) = state
+    let slot_status = match state
         .db
-        .check_email_not_used_by_other(&canon_email, &pubkey)
+        .check_email_registration_allowed(&state.config, &canon_email, &pubkey)
     {
-        return Redirect::to(&format!(
-            "{}?key={}&err={}",
-            reg_base,
-            pubkey,
-            url_encode(&sanitize_db_err_for_ui(&err))
-        ))
-        .into_response();
-    }
+        Ok(status) => status,
+        Err(err) => {
+            return Redirect::to(&format!(
+                "{}?key={}&err={}",
+                reg_base,
+                pubkey,
+                url_encode(&sanitize_db_err_for_ui(&err))
+            ))
+            .into_response();
+        }
+    };
     let Some(subnet_guard) = state.rate_limiter.try_reserve_registration_subnet(ip) else {
         return Redirect::to(&format!(
             "{}?key={}&err=Daily+subnet+registration+limit+reached",
@@ -687,9 +722,28 @@ async fn register_email_submit(
         "{}{}/confirm?token={}",
         state.config.server.public_base_url, state.config.mode.register_path, token
     );
+    let after_count = slot_status.active_count.saturating_add(1);
+    let remaining = slot_status.max_accounts.saturating_sub(after_count);
+    let auto_delete_days = public_auto_delete_days(&state.config);
+    let auto_delete_line = if auto_delete_days > 0 {
+        format!(
+            "\nUnused free accounts are auto-deleted after {} days (slot becomes free again).",
+            auto_delete_days
+        )
+    } else {
+        String::new()
+    };
     let mail_body = format!(
-        "Hello,\n\nPlease confirm your Human Money Postbox registration for public key:\n{}\n\nClick here to activate:\n{}\n\nThis link expires in {} minutes.\n",
-        pubkey, confirm_link, state.config.email.token_ttl_minutes
+        "Hello,\n\nPlease confirm your Human Money Postbox key:\n{}\n\nActivate here (valid for {} min):\n{}\n\n--- Info ---\nAccounts with this email: {} / {} (after activation: {} / {}, {} free)\nKeep this email if you later want to delete this key.{}\n",
+        pubkey,
+        state.config.email.token_ttl_minutes,
+        confirm_link,
+        slot_status.active_count,
+        slot_status.max_accounts,
+        after_count,
+        slot_status.max_accounts,
+        remaining,
+        auto_delete_line,
     );
     if let Err(err) = state
         .send_mail_tracked(
@@ -847,11 +901,14 @@ async fn register_confirm_post(
         now,
     );
     match res {
-        Ok(_) => Redirect::to(&format!(
+        Ok((_, slot_status)) => Redirect::to(&format!(
             "{}?key={}&msg={}",
             reg_base,
             pubkey,
-            url_encode("Key activated! You can return to the Human Money App and click Re-check Activation.")
+            url_encode(&format!(
+                "Key activated! ({}/{} accounts for this email.) Return to the Human Money App and click Re-check Activation.",
+                slot_status.active_count, slot_status.max_accounts
+            ))
         ))
         .into_response(),
         Err(e) => Redirect::to(&format!(

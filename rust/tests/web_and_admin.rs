@@ -2,11 +2,12 @@ mod common;
 use common::*;
 
 use ed25519_dalek::SigningKey;
+use human_money_postbox::config::Config;
 use human_money_postbox::crypto::{
     create_pow_challenge, hash_admin_token, hmac_email, leading_zero_bits, random_hex, sha256_hex,
     sign_stateless_token, unix_now, SignedActionToken,
 };
-use human_money_postbox::db::{AccountStatus, AdminUserSummary};
+use human_money_postbox::db::{AccountStatus, AdminUserSummary, DbError};
 
 #[tokio::test]
 async fn test_s05_registration_prechecks_pow_replay_and_delete_binding() {
@@ -1994,4 +1995,492 @@ async fn test_landing_and_register_pages_enforce_ip_rate_limit() {
         429,
         "GET / landing page must enforce IP rate limiting"
     );
+}
+
+fn extract_confirm_token(mail_body: &str) -> String {
+    let url = mail_body
+        .lines()
+        .find(|l| l.starts_with("http://"))
+        .expect("confirmation mail must include http link")
+        .trim();
+    url.split("token=")
+        .nth(1)
+        .expect("confirmation link must include token query param")
+        .to_string()
+}
+
+fn email_test_config(admin_pk: &str, max_per_email: u32, inactive_days: u32) -> Config {
+    let mut cfg = base_hybrid_config(admin_pk);
+    cfg.mode.enable_public_registration = true;
+    cfg.mode.registration_gates = vec!["email".to_string()];
+    cfg.email.enabled = true;
+    cfg.email.transport = "log".to_string();
+    cfg.email.max_accounts_per_email = max_per_email;
+    cfg.storage.inactive_free_account_days = inactive_days;
+    cfg.security.max_registrations_per_ipv4_24_per_day = 20;
+    cfg.security.max_registrations_per_ipv6_48_per_day = 20;
+    cfg
+}
+
+#[tokio::test]
+async fn email_limit_one_blocks_second_key_and_aliases_without_mail() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let cfg = email_test_config(&admin_pk, 1, 90);
+    let srv = TestServer::start(cfg).await;
+    let (_, pk1) = gen_keypair();
+    let (_, pk2) = gen_keypair();
+
+    let reg_html = srv
+        .client
+        .get(format!("{}/register", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        reg_html.contains("Limit: 1 account per email."),
+        "GET /register must advertise single-account limit"
+    );
+    assert!(
+        reg_html.contains("Unused free accounts are auto-deleted after 90 days."),
+        "GET /register must advertise auto-delete days when active"
+    );
+
+    let sub1 = srv
+        .client
+        .post(format!("{}/register/email", srv.base_url))
+        .form(&[("pubkey", pk1.as_str()), ("email", "alice.test@gmail.com")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub1.status().as_u16(), 303);
+    let mails = srv.state.mailer.take_recorded();
+    assert_eq!(mails.len(), 1);
+    assert!(mails[0]
+        .body
+        .contains("Accounts with this email: 0 / 1 (after activation: 1 / 1, 0 free)"));
+    assert!(mails[0]
+        .body
+        .contains("Unused free accounts are auto-deleted after 90 days"));
+
+    // Mint a competing token for pk2 before pk1 activates, then activate pk1 first.
+    let tok1 = extract_confirm_token(&mails[0].body);
+    let sub2_early = srv
+        .client
+        .post(format!("{}/register/email", srv.base_url))
+        .form(&[("pubkey", pk2.as_str()), ("email", "alicetest+alt@googlemail.com")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub2_early.status().as_u16(), 303);
+    let early_mails = srv.state.mailer.take_recorded();
+    assert_eq!(early_mails.len(), 1);
+    let tok2_early = extract_confirm_token(&early_mails[0].body);
+
+    let conf1 = srv
+        .client
+        .post(format!("{}/register/confirm", srv.base_url))
+        .form(&[("token", tok1.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conf1.status().as_u16(), 303);
+    let loc1 = conf1.headers().get("location").unwrap().to_str().unwrap();
+    assert!(loc1.contains("1%2F1+accounts+for+this+email"), "loc={loc1}");
+
+    // Late confirm for pk2 must fail atomically with 409 limit message.
+    let conf2 = srv
+        .client
+        .post(format!("{}/register/confirm", srv.base_url))
+        .form(&[("token", tok2_early.as_str())])
+        .send()
+        .await
+        .unwrap();
+    let loc2 = conf2.headers().get("location").unwrap().to_str().unwrap();
+    assert!(loc2.contains("already+linked+to+another+registered+key"), "loc={loc2}");
+    assert!(srv.state.db.get_registered_user(&pk2).unwrap().is_none());
+
+    // Subsequent POST /register/email with Gmail alias must be rejected without sending mail.
+    let sub2_blocked = srv
+        .client
+        .post(format!("{}/register/email", srv.base_url))
+        .form(&[("pubkey", pk2.as_str()), ("email", "a.l.i.c.e.test+2@gmail.com")])
+        .send()
+        .await
+        .unwrap();
+    let loc_blocked = sub2_blocked
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        loc_blocked.contains("already+linked+to+another+registered+key"),
+        "loc={loc_blocked}"
+    );
+    assert!(
+        srv.state.mailer.take_recorded().is_empty(),
+        "blocked duplicate email must NOT dispatch mail"
+    );
+}
+
+#[tokio::test]
+async fn email_default_limit_two_flows_and_parallel_confirm_race() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.mode.enable_public_registration = true;
+    cfg.mode.registration_gates = vec!["email".to_string()];
+    cfg.email.enabled = true;
+    cfg.email.transport = "log".to_string();
+    assert_eq!(cfg.email.max_accounts_per_email, 2, "default must be 2");
+    cfg.security.max_registrations_per_ipv4_24_per_day = 20;
+    let srv = TestServer::start(cfg).await;
+    let (_, pk1) = gen_keypair();
+    let (_, pk2) = gen_keypair();
+    let (_, pk3) = gen_keypair();
+
+    let reg_html = srv
+        .client
+        .get(format!("{}/register", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(reg_html.contains("Limit: up to 2 accounts per email."));
+
+    // 1st key (test account)
+    srv.client
+        .post(format!("{}/register/email", srv.base_url))
+        .form(&[("pubkey", pk1.as_str()), ("email", "alice@example.org")])
+        .send()
+        .await
+        .unwrap();
+    let m1 = srv.state.mailer.take_recorded();
+    assert_eq!(m1.len(), 1);
+    assert!(m1[0]
+        .body
+        .contains("Accounts with this email: 0 / 2 (after activation: 1 / 2, 1 free)"));
+    let tok1 = extract_confirm_token(&m1[0].body);
+    let c1 = srv
+        .client
+        .post(format!("{}/register/confirm", srv.base_url))
+        .form(&[("token", tok1.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert!(c1
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("1%2F2+accounts+for+this+email"));
+
+    // Mint tokens for pk2 and pk3 while active_count == 1 (race scenario).
+    srv.client
+        .post(format!("{}/register/email", srv.base_url))
+        .form(&[("pubkey", pk2.as_str()), ("email", "alice@example.org")])
+        .send()
+        .await
+        .unwrap();
+    srv.client
+        .post(format!("{}/register/email", srv.base_url))
+        .form(&[("pubkey", pk3.as_str()), ("email", "alice@example.org")])
+        .send()
+        .await
+        .unwrap();
+    let race_mails = srv.state.mailer.take_recorded();
+    assert_eq!(race_mails.len(), 2);
+    assert!(race_mails[0]
+        .body
+        .contains("Accounts with this email: 1 / 2 (after activation: 2 / 2, 0 free)"));
+    let tok2 = extract_confirm_token(&race_mails[0].body);
+    let tok3 = extract_confirm_token(&race_mails[1].body);
+
+    let c2 = srv
+        .client
+        .post(format!("{}/register/confirm", srv.base_url))
+        .form(&[("token", tok2.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert!(c2
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("2%2F2+accounts+for+this+email"));
+
+    // 3rd confirm MUST fail atomically at max=2.
+    let c3 = srv
+        .client
+        .post(format!("{}/register/confirm", srv.base_url))
+        .form(&[("token", tok3.as_str())])
+        .send()
+        .await
+        .unwrap();
+    let loc3 = c3.headers().get("location").unwrap().to_str().unwrap();
+    assert!(
+        loc3.contains("maximum+of+2+registered+keys"),
+        "expected max-2 rejection on race token, got {loc3}"
+    );
+    assert!(srv.state.db.get_registered_user(&pk3).unwrap().is_none());
+
+    // Pre-flight submit for pk3 must also fail without sending mail.
+    let sub3 = srv
+        .client
+        .post(format!("{}/register/email", srv.base_url))
+        .form(&[("pubkey", pk3.as_str()), ("email", "alice+extra@example.org")])
+        .send()
+        .await
+        .unwrap();
+    assert!(sub3
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("maximum+of+2+registered+keys"));
+    assert!(srv.state.mailer.take_recorded().is_empty());
+}
+
+#[tokio::test]
+async fn email_suspended_account_blocks_remaining_slots_even_after_self_delete() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let srv = TestServer::start(email_test_config(&admin_pk, 3, 90)).await;
+    let (_, pk1) = gen_keypair();
+    let (_, pk2) = gen_keypair();
+    let now = unix_now();
+
+    srv.state
+        .db
+        .register_or_upgrade_user(
+            &srv.state.config,
+            &pk1,
+            "free",
+            Some("banned@example.org"),
+            None,
+            "email",
+            now,
+        )
+        .unwrap();
+    srv.state
+        .db
+        .set_user_status(&pk1, AccountStatus::Suspended, now)
+        .unwrap();
+
+    // Even with 2 free slots remaining (1 of 3 used), suspended email must block pk2.
+    let err_preflight = srv
+        .state
+        .db
+        .check_email_registration_allowed(&srv.state.config, "banned@example.org", &pk2)
+        .unwrap_err();
+    assert!(
+        matches!(err_preflight, DbError::Http { status: 403, ref message } if message == "Account is suspended"),
+        "expected 403 Account is suspended, got {err_preflight:?}"
+    );
+
+    let sub2 = srv
+        .client
+        .post(format!("{}/register/email", srv.base_url))
+        .form(&[("pubkey", pk2.as_str()), ("email", "banned@example.org")])
+        .send()
+        .await
+        .unwrap();
+    assert!(sub2
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("Account+is+suspended"));
+    assert!(srv.state.mailer.take_recorded().is_empty());
+
+    // Self-deleting the suspended account retains ban marker and email index.
+    let outcome = srv.state.db.delete_account_as_self(&pk1, now + 1).unwrap();
+    assert!(outcome.retained_suspension);
+    let err_after = srv
+        .state
+        .db
+        .check_email_registration_allowed(&srv.state.config, "banned@example.org", &pk2)
+        .unwrap_err();
+    assert!(
+        matches!(err_after, DbError::Http { status: 403, ref message } if message == "Account is suspended"),
+        "expected 403 after self-delete of suspended account, got {err_after:?}"
+    );
+}
+
+#[tokio::test]
+async fn email_selective_delete_frees_one_slot_and_preserves_sibling() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let srv = TestServer::start(email_test_config(&admin_pk, 2, 90)).await;
+    let (_, pk1) = gen_keypair();
+    let (_, pk2) = gen_keypair();
+    let (_, pk3) = gen_keypair();
+    let now = unix_now();
+
+    srv.state
+        .db
+        .register_or_upgrade_user(
+            &srv.state.config,
+            &pk1,
+            "free",
+            Some("two@example.org"),
+            None,
+            "email",
+            now,
+        )
+        .unwrap();
+    srv.state
+        .db
+        .register_or_upgrade_user(
+            &srv.state.config,
+            &pk2,
+            "free",
+            Some("two@example.org"),
+            None,
+            "email",
+            now,
+        )
+        .unwrap();
+
+    // Delete pk1 via web delete-confirm flow -> pk2 stays active, exactly 1 slot frees up.
+    let del_tok = sign_stateless_token(
+        srv.state.db.pepper(),
+        &SignedActionToken {
+            action: "delete_account".to_string(),
+            pubkey: pk1.clone(),
+            email_hmac: hmac_email(srv.state.db.pepper(), "two@example.org"),
+            contact_email: None,
+            profile: "free".to_string(),
+            exp: now + 30 * 60,
+            jti: random_hex(16),
+        },
+    );
+    let del_res = srv
+        .client
+        .post(format!("{}/register/delete-confirm", srv.base_url))
+        .form(&[("token", del_tok.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_res.status().as_u16(), 303);
+
+    assert!(srv.state.db.get_registered_user(&pk1).unwrap().is_none());
+    assert!(srv.state.db.get_registered_user(&pk2).unwrap().is_some());
+    let status = srv
+        .state
+        .db
+        .check_email_registration_allowed(&srv.state.config, "two@example.org", &pk3)
+        .unwrap();
+    assert_eq!(status.active_count, 1);
+    assert_eq!(status.max_accounts, 2);
+
+    // pk3 can now take the freed slot.
+    srv.state
+        .db
+        .register_or_upgrade_user(
+            &srv.state.config,
+            &pk3,
+            "free",
+            Some("two@example.org"),
+            None,
+            "email",
+            now + 1,
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn email_lowering_limit_keeps_existing_admin_update_and_zero_auto_delete_hides_notice() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let srv = TestServer::start(email_test_config(&admin_pk, 3, 0)).await;
+    let (_, pk1) = gen_keypair();
+    let (_, pk2) = gen_keypair();
+    let (_, pk3) = gen_keypair();
+    let now = unix_now();
+
+    // inactive_free_account_days = 0 must omit auto-delete claim on UI and mail.
+    let reg_html = srv
+        .client
+        .get(format!("{}/register", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !reg_html.contains("auto-deleted after"),
+        "GET /register must omit auto-delete text when inactive_free_account_days == 0"
+    );
+    srv.client
+        .post(format!("{}/register/email", srv.base_url))
+        .form(&[("pubkey", pk1.as_str()), ("email", "keep@example.org")])
+        .send()
+        .await
+        .unwrap();
+    let mails = srv.state.mailer.take_recorded();
+    assert_eq!(mails.len(), 1);
+    assert!(
+        !mails[0].body.contains("auto-deleted after"),
+        "confirmation email must omit auto-delete text when inactive_free_account_days == 0"
+    );
+
+    srv.state
+        .db
+        .register_or_upgrade_user(
+            &srv.state.config,
+            &pk1,
+            "free",
+            Some("keep@example.org"),
+            None,
+            "email",
+            now,
+        )
+        .unwrap();
+    srv.state
+        .db
+        .register_or_upgrade_user(
+            &srv.state.config,
+            &pk2,
+            "free",
+            Some("keep@example.org"),
+            None,
+            "email",
+            now,
+        )
+        .unwrap();
+
+    // Lower max_accounts_per_email from 3 to 1: new pk3 fails with 409, existing pk1 admin update succeeds.
+    let mut lowered_cfg = (*srv.state.config).clone();
+    lowered_cfg.email.max_accounts_per_email = 1;
+    let err_new = srv
+        .state
+        .db
+        .check_email_registration_allowed(&lowered_cfg, "keep@example.org", &pk3)
+        .unwrap_err();
+    assert!(
+        matches!(err_new, DbError::Http { status: 409, ref message } if message == "This email address is already linked to another registered key"),
+        "expected 409 after lowering limit, got {err_new:?}"
+    );
+    let updated = srv
+        .state
+        .db
+        .register_or_upgrade_user_admin(
+            &lowered_cfg,
+            &pk1,
+            "pro",
+            Some("keep@example.org"),
+            human_money_postbox::db::ExpiryUpdate::ExtendOrSetDays(30),
+            human_money_postbox::db::LabelUpdate::Keep,
+            now + 1,
+        )
+        .unwrap();
+    assert_eq!(updated.profile, "pro");
 }

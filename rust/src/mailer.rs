@@ -418,6 +418,7 @@ mod tests {
             from_name: "HuMoCo\x00Sync".to_string(),
             token_ttl_minutes: 30,
             sendmail_path: "/usr/sbin/sendmail".to_string(),
+            max_accounts_per_email: 2,
         }
     }
 

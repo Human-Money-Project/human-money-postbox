@@ -280,12 +280,8 @@ impl SyncDb {
                 for (pk, email_hmac) in to_remove {
                     reg_table.remove(pk.as_str())?;
                     if let Some(hmac) = email_hmac {
-                        let matches = email_idx
-                            .get(hmac.as_str())?
-                            .is_some_and(|g| g.value() == pk.as_str());
-                        if matches {
-                            email_idx.remove(hmac.as_str())?;
-                        }
+                        let idx_key = super::users_redeem::email_index_key(&hmac, &pk);
+                        let _ = email_idx.remove(idx_key.as_str())?;
                     }
                     if let Some(assets) = owner_assets.remove(&pk) {
                         for skey in assets.slot_keys {
@@ -403,71 +399,69 @@ mod tests {
     fn maintenance_removes_only_matching_email_index_entry() {
         let (_dir, db, cfg) = open_test_db();
         let stale_pk = "2".repeat(64);
-        let other_pk = "3".repeat(64);
-        let shared_hmac = "f".repeat(64);
+        let sibling_pk = "3".repeat(64);
+        let orphan_pk = "4".repeat(64);
         let t0 = 1_700_000_000u64;
 
         db.register_or_upgrade_user(
             &cfg,
             &stale_pk,
             "free",
-            Some("stale-idx@example.org"),
+            Some("shared-idx@example.org"),
             None,
             "email",
             t0,
         )
         .unwrap();
-        db.register_or_upgrade_user(&cfg, &other_pk, "free", None, None, "pow", t0 + 80 * 86_400)
-            .unwrap();
+        db.register_or_upgrade_user(
+            &cfg,
+            &sibling_pk,
+            "free",
+            Some("shared-idx@example.org"),
+            None,
+            "email",
+            t0 + 80 * 86_400,
+        )
+        .unwrap();
 
-        // Point a separate stale record's email_hmac at an EMAIL_INDEX row owned by `other_pk`.
-        let conflict_stale_pk = "4".repeat(64);
-        db.register_or_upgrade_user(&cfg, &conflict_stale_pk, "free", None, None, "email", t0)
-            .unwrap();
+        let shared_hmac = crate::crypto::hmac_email(db.pepper(), "shared-idx@example.org");
+        let stale_key = super::users_redeem::email_index_key(&shared_hmac, &stale_pk);
+        let sibling_key = super::users_redeem::email_index_key(&shared_hmac, &sibling_pk);
+        let orphan_key = super::users_redeem::email_index_key(&shared_hmac, &orphan_pk);
+
+        // Insert a stale orphan index entry under the same hmac pointing to an unregistered key.
         {
             let write_txn = db.db.begin_write().unwrap();
             {
-                let mut reg = write_txn.open_table(REGISTERED_USERS).unwrap();
-                let mut rec: RegisteredUserRecord = serde_json::from_slice(
-                    reg.get(conflict_stale_pk.as_str())
-                        .unwrap()
-                        .unwrap()
-                        .value(),
-                )
-                .unwrap();
-                rec.email_hmac = Some(shared_hmac.clone());
-                reg.insert(
-                    conflict_stale_pk.as_str(),
-                    serde_json::to_vec(&rec).unwrap().as_slice(),
-                )
-                .unwrap();
-
                 let mut idx = write_txn.open_table(EMAIL_INDEX).unwrap();
-                idx.insert(shared_hmac.as_str(), other_pk.as_str()).unwrap();
+                idx.insert(orphan_key.as_str(), orphan_pk.as_str()).unwrap();
             }
             write_txn.commit().unwrap();
         }
 
-        let stale_hmac = crate::crypto::hmac_email(db.pepper(), "stale-idx@example.org");
         db.run_maintenance(&cfg, t0 + 90 * 86_400).unwrap();
 
         assert!(db.get_registered_user(&stale_pk).unwrap().is_none());
-        assert!(db
-            .get_registered_user(&conflict_stale_pk)
-            .unwrap()
-            .is_none());
+        assert!(db.get_registered_user(&sibling_pk).unwrap().is_some());
         let read_txn = db.db.begin_read().unwrap();
         let idx = read_txn.open_table(EMAIL_INDEX).unwrap();
         assert!(
-            idx.get(stale_hmac.as_str()).unwrap().is_none(),
+            idx.get(stale_key.as_str()).unwrap().is_none(),
             "matching EMAIL_INDEX entry for purged user must be removed"
         );
         assert_eq!(
-            idx.get(shared_hmac.as_str())
+            idx.get(sibling_key.as_str())
                 .unwrap()
                 .map(|g| g.value().to_string()),
-            Some(other_pk),
-            "EMAIL_INDEX entry owned by another pubkey must be preserved"
+            Some(sibling_pk),
+            "sibling EMAIL_INDEX entry under same email must be preserved"
+        );
+        assert_eq!(
+            idx.get(orphan_key.as_str())
+                .unwrap()
+                .map(|g| g.value().to_string()),
+            Some(orphan_pk),
+            "unrelated EMAIL_INDEX entry must not be removed by purging stale_pk"
         );
     }
 }

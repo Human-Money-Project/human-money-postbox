@@ -352,6 +352,7 @@ pub struct EmailConfig {
     pub from_name: String,
     pub token_ttl_minutes: u32,
     pub sendmail_path: String,
+    pub max_accounts_per_email: u32,
 }
 
 impl fmt::Debug for EmailConfig {
@@ -368,6 +369,7 @@ impl fmt::Debug for EmailConfig {
             .field("from_name", &self.from_name)
             .field("token_ttl_minutes", &self.token_ttl_minutes)
             .field("sendmail_path", &self.sendmail_path)
+            .field("max_accounts_per_email", &self.max_accounts_per_email)
             .finish()
     }
 }
@@ -386,6 +388,7 @@ impl Default for EmailConfig {
             from_name: "Human Money Postbox".to_string(),
             token_ttl_minutes: 30,
             sendmail_path: "/usr/sbin/sendmail".to_string(),
+            max_accounts_per_email: 2,
         }
     }
 }
@@ -1031,6 +1034,12 @@ impl Config {
             }
         }
 
+        if self.email.max_accounts_per_email == 0 || self.email.max_accounts_per_email > 100 {
+            return Err(ConfigError::Validation(
+                "email.max_accounts_per_email must be between 1 and 100".to_string(),
+            ));
+        }
+
         if humoco_proto::decode_quarter(self.lock.max_retention_quarter).is_err() {
             return Err(ConfigError::Validation(
                 "lock.max_retention_quarter must encode YYYY-QN with year in 2020..=9999"
@@ -1457,6 +1466,29 @@ mod tests {
         ex.server.admin_pubkey = "b".repeat(64);
         ex.normalize();
         ex.validate().expect("config.example.toml must validate");
+        assert_eq!(ex.email.max_accounts_per_email, 2);
+    }
+
+    #[test]
+    fn email_max_accounts_per_email_default_and_bounds() {
+        assert_eq!(EmailConfig::default().max_accounts_per_email, 2);
+        for valid_n in [1, 2, 100] {
+            let mut c = valid_base_cfg();
+            c.email.max_accounts_per_email = valid_n;
+            assert!(
+                c.validate().is_ok(),
+                "expected max_accounts_per_email={valid_n} to validate"
+            );
+        }
+        for bad_n in [0, 101] {
+            let mut c = valid_base_cfg();
+            c.email.max_accounts_per_email = bad_n;
+            let err = c.validate().unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Validation(ref msg) if msg.contains("max_accounts_per_email")),
+                "expected Validation error for max_accounts_per_email={bad_n}, got {err:?}"
+            );
+        }
     }
 
     #[test]

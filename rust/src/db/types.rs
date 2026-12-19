@@ -73,6 +73,12 @@ pub enum AccountStatus {
     Suspended,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmailSlotStatus {
+    pub active_count: u32,
+    pub max_accounts: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisteredUserRecord {
     pub pubkey: String,

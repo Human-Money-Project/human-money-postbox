@@ -13,6 +13,65 @@ const MAX_ENCRYPTED_ADMIN_LABEL_LEN: usize = 1024;
 const MIN_ENCRYPTED_ADMIN_LABEL_DECODED_BYTES: usize = 12 + 16; // 12B AES-GCM nonce + 16B tag
 const MAX_REDEEM_NOTE_LEN: usize = 200;
 
+pub(super) fn email_index_key(hmac: &str, pubkey: &str) -> String {
+    format!("{hmac}:{pubkey}")
+}
+
+pub(super) fn email_index_prefix_range(hmac: &str) -> (String, String) {
+    (format!("{hmac}:"), format!("{hmac};"))
+}
+
+/// Inspects all composite `EMAIL_INDEX` bindings (`<hmac>:<pubkey> -> <pubkey>`) for `hmac`
+/// and enforces the operator's `max_accounts` limit plus the ban-evasion check.
+/// Returns `(live_count, target_already_bound, orphan_keys)`.
+pub(super) fn inspect_email_bindings_in_txn<
+    R1: ReadableTable<&'static str, &'static str>,
+    R2: ReadableTable<&'static str, &'static [u8]>,
+>(
+    email_idx: &R1,
+    reg_table: &R2,
+    hmac: &str,
+    target_pubkey: &str,
+    max_accounts: u32,
+    gate: &str,
+) -> Result<(u32, bool, Vec<String>), DbError> {
+    let (start, end) = email_index_prefix_range(hmac);
+    let mut live_count = 0u32;
+    let mut target_already_bound = false;
+    let mut orphan_keys = Vec::new();
+
+    for entry in email_idx.range(start.as_str()..end.as_str())? {
+        let (k, v) = entry?;
+        let bound_pk = v.value();
+        let Some(bound_g) = reg_table.get(bound_pk)? else {
+            orphan_keys.push(k.value().to_string());
+            continue;
+        };
+        let bound_rec: RegisteredUserRecord = serde_json::from_slice(bound_g.value())?;
+        if gate != "admin" && bound_rec.status == AccountStatus::Suspended {
+            return Err(DbError::http(403, "Account is suspended"));
+        }
+        live_count = live_count.saturating_add(1);
+        if bound_pk == target_pubkey {
+            target_already_bound = true;
+        }
+    }
+
+    if !target_already_bound && live_count >= max_accounts {
+        let msg = if max_accounts == 1 {
+            "This email address is already linked to another registered key".to_string()
+        } else {
+            format!(
+                "This email address has already reached the maximum of {} registered keys",
+                max_accounts
+            )
+        };
+        return Err(DbError::http(409, msg));
+    }
+
+    Ok((live_count, target_already_bound, orphan_keys))
+}
+
 pub fn validate_encrypted_admin_label(raw: &str) -> Result<String, DbError> {
     let trimmed = raw.trim();
     if trimmed.len() > MAX_ENCRYPTED_ADMIN_LABEL_LEN {
@@ -212,6 +271,7 @@ impl SyncDb {
             None,
             now_secs,
         )
+        .map(|(rec, _)| rec)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -278,6 +338,7 @@ impl SyncDb {
             None,
             now_secs,
         )
+        .map(|(rec, _)| rec)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -291,7 +352,7 @@ impl SyncDb {
         email_hmac: &str,
         contact_email_opt: Option<&str>,
         now_secs: u64,
-    ) -> Result<RegisteredUserRecord, DbError> {
+    ) -> Result<(RegisteredUserRecord, EmailSlotStatus), DbError> {
         self.register_or_upgrade_user_full(
             cfg,
             pubkey,
@@ -319,7 +380,7 @@ impl SyncDb {
         gate: &str,
         consume_jti: Option<(&str, u64)>,
         now_secs: u64,
-    ) -> Result<RegisteredUserRecord, DbError> {
+    ) -> Result<(RegisteredUserRecord, EmailSlotStatus), DbError> {
         let Some(profile_cfg) = cfg.profiles.get(profile_name) else {
             return Err(DbError::http(
                 400,
@@ -333,7 +394,7 @@ impl SyncDb {
         };
 
         let write_txn = self.db.begin_write()?;
-        let rec = {
+        let (rec, slot_status) = {
             let server_meta = write_txn.open_table(SERVER_META)?;
             let effective_cfg = Self::effective_config_in_txn(cfg, &server_meta)?;
             let cfg = effective_cfg.as_ref();
@@ -365,24 +426,6 @@ impl SyncDb {
                     }
                     return Err(DbError::http(409, "Public key is already registered"));
                 }
-                if let Some(hmac) = email_hmac_opt {
-                    if let Some(bound_pk_guard) = email_idx.get(hmac)? {
-                        let bound_pk = bound_pk_guard.value().to_string();
-                        if let Some(bound_g) = reg_table.get(bound_pk.as_str())? {
-                            let bound_rec: RegisteredUserRecord =
-                                serde_json::from_slice(bound_g.value())?;
-                            if bound_rec.status == AccountStatus::Suspended {
-                                return Err(DbError::http(403, "Account is suspended"));
-                            }
-                            if bound_pk != pubkey {
-                                return Err(DbError::http(
-                                    409,
-                                    "This email address is already bound to another registered key",
-                                ));
-                            }
-                        }
-                    }
-                }
                 if cfg.storage.max_free_users > 0 && profile_cfg.is_free_pool {
                     let free_count = Self::count_free_pool_users_in_txn(&reg_table, cfg)?;
                     if free_count >= cfg.storage.max_free_users {
@@ -395,29 +438,38 @@ impl SyncDb {
             let mut final_enc_email = existing
                 .as_ref()
                 .and_then(|r| r.encrypted_contact_email.clone());
+            let mut slot_status = EmailSlotStatus {
+                active_count: 0,
+                max_accounts: cfg.email.max_accounts_per_email,
+            };
 
             if let Some(hmac) = email_hmac_opt {
-                if let Some(bound_pk_guard) = email_idx.get(hmac)? {
-                    let bound_pk = bound_pk_guard.value().to_string();
-                    if bound_pk != pubkey && reg_table.get(bound_pk.as_str())?.is_some() {
-                        return Err(DbError::http(
-                            409,
-                            "This email address is already bound to another registered key",
-                        ));
-                    }
+                let (live_count, target_already_bound, orphan_keys) =
+                    inspect_email_bindings_in_txn(
+                        &email_idx,
+                        &reg_table,
+                        hmac,
+                        pubkey,
+                        cfg.email.max_accounts_per_email,
+                        gate,
+                    )?;
+                for ok in orphan_keys {
+                    let _ = email_idx.remove(ok.as_str())?;
                 }
                 if let Some(ref prev_hmac) = final_email_hmac {
                     if prev_hmac != hmac {
-                        let owns_prev = email_idx
-                            .get(prev_hmac.as_str())?
-                            .is_some_and(|g| g.value() == pubkey);
-                        if owns_prev {
-                            let _ = email_idx.remove(prev_hmac.as_str())?;
-                        }
+                        let prev_key = email_index_key(prev_hmac, pubkey);
+                        let _ = email_idx.remove(prev_key.as_str())?;
                     }
                 }
-                email_idx.insert(hmac, pubkey)?;
+                let idx_key = email_index_key(hmac, pubkey);
+                email_idx.insert(idx_key.as_str(), pubkey)?;
                 final_email_hmac = Some(hmac.to_string());
+                slot_status.active_count = if target_already_bound {
+                    live_count
+                } else {
+                    live_count.saturating_add(1)
+                };
             }
 
             if profile_cfg.store_contact_email {
@@ -484,10 +536,10 @@ impl SyncDb {
                 registration_gate,
             };
             reg_table.insert(pubkey, serde_json::to_vec(&rec)?.as_slice())?;
-            rec
+            (rec, slot_status)
         };
         write_txn.commit()?;
-        Ok(rec)
+        Ok((rec, slot_status))
     }
 
     pub fn confirm_email_deletion_with_jti(
@@ -549,33 +601,33 @@ impl SyncDb {
         Ok(outcome)
     }
 
-    pub fn check_email_not_used_by_other(
+    pub fn check_email_registration_allowed(
         &self,
+        cfg: &Config,
         raw_email: &str,
         pubkey: &str,
-    ) -> Result<(), DbError> {
+    ) -> Result<EmailSlotStatus, DbError> {
         let canon = canonicalize_email(raw_email)
             .ok_or_else(|| DbError::http(400, "Invalid email address"))?;
         let hmac = hmac_email(&self.pepper, &canon);
         let read_txn = self.db.begin_read()?;
+        let server_meta = read_txn.open_table(SERVER_META)?;
+        let effective_cfg = Self::effective_config_in_txn(cfg, &server_meta)?;
         let email_idx = read_txn.open_table(EMAIL_INDEX)?;
         let reg_table = read_txn.open_table(REGISTERED_USERS)?;
-        if let Some(bound_pk_guard) = email_idx.get(hmac.as_str())? {
-            let bound_pk = bound_pk_guard.value();
-            if let Some(bound_g) = reg_table.get(bound_pk)? {
-                let bound_rec: RegisteredUserRecord = serde_json::from_slice(bound_g.value())?;
-                if bound_rec.status == AccountStatus::Suspended {
-                    return Err(DbError::http(403, "Account is suspended"));
-                }
-                if bound_pk != pubkey {
-                    return Err(DbError::http(
-                        409,
-                        "This email address is already linked to another registered key",
-                    ));
-                }
-            }
-        }
-        Ok(())
+        let max_accounts = effective_cfg.email.max_accounts_per_email;
+        let (live_count, _, _) = inspect_email_bindings_in_txn(
+            &email_idx,
+            &reg_table,
+            &hmac,
+            pubkey,
+            max_accounts,
+            "email",
+        )?;
+        Ok(EmailSlotStatus {
+            active_count: live_count,
+            max_accounts,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -213,7 +213,20 @@ pub(crate) async fn render_overview_tab(
     let gates = if state.config.mode.registration_gates.is_empty() {
         "none".to_string()
     } else {
-        state.config.mode.registration_gates.join(", ")
+        state
+            .config
+            .mode
+            .registration_gates
+            .iter()
+            .map(|g| {
+                if g == "email" {
+                    format!("email (max {}/addr)", state.config.email.max_accounts_per_email)
+                } else {
+                    g.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     };
 
     let _ = write!(

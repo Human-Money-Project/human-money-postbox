@@ -83,6 +83,8 @@ from_address = "noreply@example.org"
 from_name = "Human Money Postbox"
 token_ttl_minutes = 30
 sendmail_path = "/usr/sbin/sendmail"
+# Maximum registered accounts allowed per email address (1..=100, default: 2)
+max_accounts_per_email = 2
 
 [notifications]
 # Optional operator alerts & periodic Zero-PII reports (email via [email] SMTP/sendmail and/or webhook)

@@ -392,6 +392,7 @@ async fn test_4_zero_pii_email_codes_downgrade_and_safe_deletion() {
     cfg.mode.registration_gates = vec!["email".to_string(), "code".to_string()];
     cfg.email.enabled = true;
     cfg.email.transport = "log".to_string();
+    cfg.email.max_accounts_per_email = 1;
     cfg.storage.downgrade_grace_days = 7;
     cfg.security.api_bearer_token_hash = format!("sha256:{}", sha256_hex(bearer_secret.as_bytes()));
 

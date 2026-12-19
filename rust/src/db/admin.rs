@@ -42,12 +42,8 @@ impl SyncDb {
                 retained_suspension = true;
             } else {
                 if let Some(ref hmac) = rec.email_hmac {
-                    let owns_index = email_idx
-                        .get(hmac.as_str())?
-                        .is_some_and(|g| g.value() == pubkey);
-                    if owns_index {
-                        let _ = email_idx.remove(hmac.as_str())?;
-                    }
+                    let idx_key = super::users_redeem::email_index_key(hmac, pubkey);
+                    let _ = email_idx.remove(idx_key.as_str())?;
                 }
                 reg_table.remove(pubkey)?;
                 deleted_account = true;
