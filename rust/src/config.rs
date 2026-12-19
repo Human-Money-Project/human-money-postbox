@@ -24,7 +24,8 @@ pub const DEFAULT_SEAL_TTL_DAYS: u32 = 365;
 pub const ADMIN_MEMBER_CHANNELS: [&str; 6] = ["card", "wot", "backup", "post", "media", "lock"];
 pub const ALLOWED_GATES: [&str; 4] = ["email", "code", "pow", "open"];
 const RESERVED_DATA_DIRS: [&str; 4] = ["anchors", "sync", "admin", "api"];
-const RESERVED_ROUTE_PREFIXES: [&str; 5] = ["anchors", "sync", "sync.php", "admin", "api"];
+const RESERVED_ROUTE_PREFIXES: [&str; 6] =
+    ["anchors", "sync", "sync.php", "admin", "api", "health"];
 const ALLOWED_EMAIL_TRANSPORTS: [&str; 3] = ["log", "sendmail", "smtp"];
 const ALLOWED_SMTP_TLS_MODES: [&str; 3] = ["tls", "starttls", "plain"];
 const ALLOWED_NOTIFICATION_LANGS: [&str; 2] = ["en", "de"];
@@ -728,6 +729,7 @@ impl Drop for Config {
         self.email.smtp_password.zeroize();
         self.security.admin_token_hash.zeroize();
         self.security.api_bearer_token_hash.zeroize();
+        self.notifications.webhook_bearer_token.zeroize();
     }
 }
 

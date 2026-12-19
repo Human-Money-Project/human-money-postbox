@@ -581,4 +581,177 @@ async fn send_webhook_posts_payload_and_rejects_redirect_and_500() {
     .await
     .expect_err("500 must fail");
     assert_eq!(err500, "Webhook returned HTTP 500");
+
+    // 4. IPv6 literal webhook emits single-bracketed Host header & RFC-2047 UTF-8 Title
+    let v6_listener = match TcpListener::bind("[::1]:0").await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("Skipping IPv6 webhook loopback check (no IPv6 loopback): {e}");
+            return;
+        }
+    };
+    let v6_addr = v6_listener.local_addr().expect("v6 addr");
+    let v6_srv = tokio::spawn(async move {
+        let (mut sock, _) = v6_listener.accept().await.expect("v6 accept");
+        let mut buf = vec![0u8; 4096];
+        let n = sock.read(&mut buf).await.expect("v6 read");
+        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .expect("v6 write");
+        req
+    });
+    let v6_url = format!("http://[::1]:{}/hook", v6_addr.port());
+    send_webhook(&v6_url, "ntfy", "", "Svc", "Übersicht — Test", "ok", 42)
+        .await
+        .expect("ipv6 webhook");
+    let v6_req = v6_srv.await.expect("v6 join");
+    let expected_host = format!("Host: [::1]:{}\r\n", v6_addr.port());
+    assert!(
+        v6_req.contains(&expected_host),
+        "expected single-bracketed Host header {:?}, got:\n{}",
+        expected_host,
+        v6_req
+    );
+    assert!(
+        v6_req.contains("Title: =?UTF-8?B?"),
+        "expected RFC-2047 encoded Title header, got:\n{}",
+        v6_req
+    );
+}
+
+#[tokio::test]
+async fn admin_test_mail_returns_400_when_enabled_without_target_and_health_exempt_on_loopback() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.notifications.enabled = true;
+    cfg.notifications.admin_email.clear();
+    cfg.notifications.webhook_url.clear();
+    cfg.security.ip_requests_per_minute = 1;
+    let srv = TestServer::start(cfg).await;
+
+    // 1. POST ?admin_test_mail with enabled=true but no target -> 400 (SPEC §2.2.7)
+    let now = unix_now() as i64;
+    let nonce = random_hex(16);
+    let msg = format_admin_post_test_mail_message(now, &nonce, &sha256_hex(b""));
+    let mut req = srv
+        .client
+        .post(format!("{}/sync?admin_test_mail", srv.base_url));
+    for (k, v) in sign_admin_headers(&admin_sk, &msg, now, &nonce) {
+        req = req.header(k, v);
+    }
+    let resp = req.send().await.expect("admin_test_mail");
+    assert_eq!(resp.status().as_u16(), 400);
+    let body: serde_json::Value = resp.json().await.expect("json");
+    assert_eq!(
+        body["error"].as_str(),
+        Some("No notification target configured (set notifications.admin_email and/or notifications.webhook_url)")
+    );
+
+    // 2. Loopback GET /health remains 200 even after IP bucket is exhausted (ip_requests_per_minute=1)
+    let health = srv
+        .client
+        .get(format!("{}/health", srv.base_url))
+        .send()
+        .await
+        .expect("GET /health");
+    assert_eq!(health.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn partial_dual_channel_failure_advances_alert_cooldown() {
+    let (_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.notifications.enabled = true;
+    cfg.notifications.admin_email = "ops@example.org".to_string();
+    cfg.email.enabled = true;
+    cfg.email.transport = "log".to_string();
+    // Broken webhook listener returns 500
+    let listener500 = TcpListener::bind("127.0.0.1:0").await.expect("bind 500");
+    let addr500 = listener500.local_addr().expect("addr 500");
+    tokio::spawn(async move {
+        let (mut sock, _) = listener500.accept().await.expect("accept");
+        let mut buf = vec![0u8; 2048];
+        let n = sock.read(&mut buf).await.expect("read webhook request");
+        assert!(n > 0);
+        sock.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .expect("write 500");
+    });
+    cfg.notifications.webhook_url = format!("http://{}/hook", addr500);
+    cfg.notifications.storage_warn_percent = 1;
+    // Set storage cap small so storage_high triggers via db_file_bytes
+    cfg.storage.max_total_storage_mb = 1;
+    cfg.storage.max_free_pool_mb = 1;
+    let srv = TestServer::start(cfg).await;
+    // Trigger storage_high via an actual stored slot exceeding 1% of 1 MiB (~32 KiB).
+    let now = unix_now();
+    let (u_sk, u_pk) = gen_keypair();
+    let m_body = serde_json::to_vec(&serde_json::json!({ "pubkeys": [u_pk] })).unwrap();
+    let m_nonce = random_hex(16);
+    let m_sig = hex::encode(
+        _sk.sign(
+            human_money_postbox::crypto::format_admin_put_members_message(
+                "card",
+                now as i64,
+                &m_nonce,
+                &sha256_hex(&m_body),
+            )
+            .as_bytes(),
+        )
+        .to_bytes(),
+    );
+    assert_eq!(
+        srv.client
+            .put(format!("{}/sync.php?members&channel=card", srv.base_url))
+            .header("X-Drop-Pubkey", &admin_pk)
+            .header("X-Drop-Timestamp", now.to_string())
+            .header("X-Drop-Nonce", &m_nonce)
+            .header("X-Drop-Signature", &m_sig)
+            .body(m_body)
+            .send()
+            .await
+            .expect("put members")
+            .status()
+            .as_u16(),
+        200
+    );
+    let big_slot = vec![0x42u8; 32 * 1024];
+    srv.state
+        .db
+        .put_slot(
+            &srv.state.config,
+            &u_pk,
+            "card",
+            &big_slot,
+            &human_money_postbox::db::ConditionalPrecondition::None,
+            now,
+        )
+        .expect("put slot");
+    let _ = u_sk;
+    let snap = srv
+        .state
+        .collect_ops_snapshot_async(now)
+        .await
+        .expect("snap");
+    assert!(
+        snap.used_bytes >= 32 * 1024,
+        "used_bytes={}",
+        snap.used_bytes
+    );
+    run_notification_pass(&srv.state, now).await;
+    let nstate = srv.state.db.load_notification_state().expect("load nstate");
+    assert_eq!(
+        nstate.last_alert_sent.get("storage_high"),
+        Some(&now),
+        "nstate={:?} max_bytes={} used_bytes={}",
+        nstate,
+        snap.max_bytes,
+        snap.used_bytes
+    );
+    assert!(!nstate.last_alert_failed.contains_key("storage_high"));
+    assert!(nstate
+        .last_error
+        .as_deref()
+        .is_some_and(|e| e.contains("Webhook returned HTTP 500")));
 }

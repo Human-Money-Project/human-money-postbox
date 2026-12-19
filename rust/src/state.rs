@@ -91,6 +91,18 @@ impl AppState {
         Ok(status)
     }
 
+    /// Runs `collect_ops_snapshot` on Tokio's blocking thread pool so `redb` scans and `df -kP`
+    /// never stall async worker threads.
+    pub async fn collect_ops_snapshot_async(
+        &self,
+        now_secs: u64,
+    ) -> Result<AdminStatusResponse, DbError> {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || state.collect_ops_snapshot(now_secs))
+            .await
+            .map_err(|e| DbError::Backend(format!("ops snapshot task failed: {}", e)))?
+    }
+
     /// Runs a maintenance pass synchronously and records the result in `RuntimeMetrics`.
     pub fn run_maintenance_tracked(
         &self,

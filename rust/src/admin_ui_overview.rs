@@ -55,7 +55,7 @@ fn render_selftest_details(selftest: Option<&serde_json::Value>) -> String {
     )
 }
 
-pub(crate) fn render_overview_tab(
+pub(crate) async fn render_overview_tab(
     state: &AppState,
     admin_base: &str,
     csrf: &str,
@@ -100,7 +100,7 @@ pub(crate) fn render_overview_tab(
         );
     }
 
-    let snapshot = match state.collect_ops_snapshot(now) {
+    let snapshot = match state.collect_ops_snapshot_async(now).await {
         Ok(s) => s,
         Err(e) => {
             let _ = write!(

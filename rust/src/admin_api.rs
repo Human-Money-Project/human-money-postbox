@@ -140,7 +140,7 @@ async fn api_stats(
         return resp;
     }
     let now = unix_now();
-    match state.collect_ops_snapshot(now) {
+    match state.collect_ops_snapshot_async(now).await {
         Ok(stats) => (StatusCode::OK, Json(stats)).into_response(),
         Err(e) => db_err_to_response(e),
     }

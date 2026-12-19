@@ -47,6 +47,7 @@ impl SyncDb {
             let mut post_acl = write_txn.open_table(POST_ACL)?;
             let mut post_inboxes = write_txn.open_table(POST_INBOXES)?;
             let mut redeem_codes = write_txn.open_table(REDEEM_CODES)?;
+            let mut ticket_quota = write_txn.open_table(LOCK_TICKET_QUOTA)?;
             let quarter_idx = write_txn.open_table(LOCK_QUARTER_INDEX)?;
 
             needs_lock_gc = quarter_idx
@@ -190,21 +191,26 @@ impl SyncDb {
                 media_data.remove(k.as_str())?;
             }
 
-            // 4b. Prune expired (> 90d) post inbox entries
+            // 4b. Prune expired post inbox entries using profile TTL (floor 90d, preserving
+            //     longer TTL for temporarily suspended or disabled-gate non-default profiles).
             let mut post_updates: Vec<(String, Option<Vec<u8>>)> = Vec::new();
             for entry in post_inboxes.iter()? {
                 let (k, v) = entry?;
                 let owner_pk = k.value();
-                let post_ttl_secs = match Self::resolve_member_access_in_txn(
+                let ttl_days = Self::effective_channel_ttl_days_in_txn(
                     &admin_table,
                     &reg_table,
                     cfg,
                     owner_pk,
+                    "post",
                     now_secs,
-                )? {
-                    Some(access) => super::post_inbox::resolve_post_ttl_secs(&access.profile),
-                    None => super::post_inbox::POST_INBOX_TTL_SECS,
-                };
+                )?;
+                let post_ttl_secs = (if ttl_days == 0 {
+                    super::post_inbox::POST_INBOX_TTL_DAYS
+                } else {
+                    ttl_days
+                } as u64)
+                    .saturating_mul(86_400);
                 let mut inbox = super::post_inbox::decode_stored_post_inbox(v.value())?;
                 if super::post_inbox::prune_expired_post_entries(
                     &mut inbox.entries,
@@ -313,6 +319,20 @@ impl SyncDb {
             report.pruned_redeem_codes = dead_codes.len();
             for code in dead_codes {
                 redeem_codes.remove(code.as_str())?;
+            }
+
+            // 7. Prune stale daily ticket-quota rows (strictly `< today_utc` so today's limit holds).
+            let today_utc = now_secs / 86_400;
+            let mut stale_ticket_keys = Vec::new();
+            for entry in ticket_quota.iter()? {
+                let (k, v) = entry?;
+                if v.value().0 < today_utc {
+                    stale_ticket_keys.push(k.value().to_string());
+                }
+            }
+            report.pruned_ticket_quotas = stale_ticket_keys.len();
+            for k in stale_ticket_keys {
+                ticket_quota.remove(k.as_str())?;
             }
         }
         if report.db_changed() {

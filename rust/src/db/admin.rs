@@ -150,6 +150,121 @@ impl SyncDb {
         Ok(outcome)
     }
 
+    /// Cheap read-only check whether a pubkey has any membership, registration, slot, media,
+    /// or post mailbox footprint. Used to avoid burning write txns/fsyncs for random unknown keys.
+    pub fn has_pubkey_footprint(&self, pubkey: &str) -> Result<bool, DbError> {
+        let read_txn = self.db.begin_read()?;
+        let admin_table = read_txn.open_table(ADMIN_MEMBERS)?;
+        if Self::has_any_raw_admin_membership(&admin_table, pubkey)? {
+            return Ok(true);
+        }
+        let reg_table = read_txn.open_table(REGISTERED_USERS)?;
+        if reg_table.get(pubkey)?.is_some() {
+            return Ok(true);
+        }
+        let post_acl = read_txn.open_table(POST_ACL)?;
+        if post_acl.get(pubkey)?.is_some() {
+            return Ok(true);
+        }
+        let post_inboxes = read_txn.open_table(POST_INBOXES)?;
+        if post_inboxes.get(pubkey)?.is_some() {
+            return Ok(true);
+        }
+        let slot_meta = read_txn.open_table(SLOT_META)?;
+        for entry in slot_meta.iter()? {
+            let (_, v) = entry?;
+            let meta: SlotMetaRecord = serde_json::from_slice(v.value())?;
+            if meta.owner_pubkey == pubkey {
+                return Ok(true);
+            }
+        }
+        let media_meta = read_txn.open_table(MEDIA_META)?;
+        for entry in media_meta.iter()? {
+            let (_, v) = entry?;
+            let meta: MediaMetaRecord = serde_json::from_slice(v.value())?;
+            if meta.owner_pubkey == pubkey {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Read-only authorization/ownership pre-check for `DELETE` slot/media so unauthenticated
+    /// random keypairs do not force `NONCES` write txns/fsyncs, while ex-members who still own
+    /// leftover data remain allowed to delete it.
+    pub fn can_attempt_delete(
+        &self,
+        cfg: &Config,
+        pubkey: &str,
+        channel: &str,
+        media_id: Option<&str>,
+        now_secs: u64,
+    ) -> Result<bool, DbError> {
+        let read_txn = self.db.begin_read()?;
+        let server_meta = read_txn.open_table(SERVER_META)?;
+        let effective_cfg = Self::effective_config_in_txn(cfg, &server_meta)?;
+        let cfg = effective_cfg.as_ref();
+        let admin_table = read_txn.open_table(ADMIN_MEMBERS)?;
+        let reg_table = read_txn.open_table(REGISTERED_USERS)?;
+        if Self::resolve_member_access_in_txn(&admin_table, &reg_table, cfg, pubkey, now_secs)?
+            .is_some_and(|a| a.allowed_channels.contains(channel))
+        {
+            return Ok(true);
+        }
+        if channel == "media" {
+            let media_meta = read_txn.open_table(MEDIA_META)?;
+            if let Some(mid) = media_id {
+                if let Some(g) = media_meta.get(mid)? {
+                    let meta: MediaMetaRecord = serde_json::from_slice(g.value())?;
+                    return Ok(meta.owner_pubkey == pubkey);
+                }
+                return Ok(false);
+            }
+            for entry in media_meta.iter()? {
+                let (_, v) = entry?;
+                let meta: MediaMetaRecord = serde_json::from_slice(v.value())?;
+                if meta.owner_pubkey == pubkey {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let slot_meta = read_txn.open_table(SLOT_META)?;
+        let key = super::maintenance::slot_key(channel, pubkey);
+        if let Some(g) = slot_meta.get(key.as_str())? {
+            let meta: SlotMetaRecord = serde_json::from_slice(g.value())?;
+            return Ok(meta.owner_pubkey == pubkey);
+        }
+        Ok(false)
+    }
+
+    /// Read-only check whether a pubkey may access `post` (`?post_acl`, `?post_inbox`, `?post_ack`),
+    /// optionally allowing drain of a pre-existing inbox even if membership was removed.
+    pub fn can_access_post_channel(
+        &self,
+        cfg: &Config,
+        pubkey: &str,
+        allow_existing_inbox: bool,
+        now_secs: u64,
+    ) -> Result<bool, DbError> {
+        let read_txn = self.db.begin_read()?;
+        let server_meta = read_txn.open_table(SERVER_META)?;
+        let effective_cfg = Self::effective_config_in_txn(cfg, &server_meta)?;
+        let cfg = effective_cfg.as_ref();
+        let admin_table = read_txn.open_table(ADMIN_MEMBERS)?;
+        let reg_table = read_txn.open_table(REGISTERED_USERS)?;
+        if Self::resolve_member_access_in_txn(&admin_table, &reg_table, cfg, pubkey, now_secs)?
+            .is_some_and(|a| a.allowed_channels.contains("post"))
+        {
+            return Ok(true);
+        }
+        if allow_existing_inbox {
+            let post_inboxes = read_txn.open_table(POST_INBOXES)?;
+            return Ok(post_inboxes.get(pubkey)?.is_some());
+        }
+        Ok(false)
+    }
+
     /// Self-service deletion: wipes all blobs and PII, but retains an empty Suspended marker
     /// if the account was suspended so self-deletion cannot bypass an operator ban.
     pub fn delete_account_as_self(

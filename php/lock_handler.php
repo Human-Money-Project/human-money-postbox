@@ -231,7 +231,7 @@ function lock_paths(string $dataDir): array {
     }
     return ['locks' => $dataDir . '/locks', 'meta' => $meta];
 }
-function lock_atomic_write(string $path, string $bytes): bool {
+function lock_atomic_write(string $path, string $bytes, int $mode = 0644): bool {
     $dir = dirname($path);
     if (!is_dir($dir) && !mkdir($dir, 0755, true) && !is_dir($dir)) return false;
     $tmp = $dir . '/.tmp.' . basename($path) . '.' . getmypid() . '.' . bin2hex(random_bytes(4));
@@ -239,13 +239,14 @@ function lock_atomic_write(string $path, string $bytes): bool {
     if ($fp === false) return false;
     $ok = fwrite($fp, $bytes) === strlen($bytes) && fflush($fp) && fsync($fp);
     fclose($fp);
+    if ($ok) @chmod($tmp, $mode);
     if (!$ok || !@rename($tmp, $path)) { @unlink($tmp); return false; }
     return true;
 }
 function lock_write_json(string $path, mixed $data): void {
     try { $json = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR); }
     catch (\Throwable) { lock_fail(500, 'Failed to encode lock JSON'); }
-    if (!lock_atomic_write($path, $json)) lock_fail(500, 'Failed to persist lock JSON');
+    if (!lock_atomic_write($path, $json, 0600)) lock_fail(500, 'Failed to persist lock JSON');
 }
 function lock_assert_within_deadline(float $lockAcquiredAt, ?float $nowMicro = null): void {
     if ((($nowMicro ?? microtime(true)) - $lockAcquiredAt) > LOCK_EXECUTION_DEADLINE_SECS) {
@@ -259,6 +260,7 @@ function lock_link_slot_file(string $slotDir, string $slotPath, string $fileHex,
     $okW = fwrite($fp, $wireBytes) === LOCK_ENTRY_WIRE_LEN && fflush($fp) && fsync($fp);
     fclose($fp);
     if (!$okW) { @unlink($tmp); lock_fail(500, 'Failed to flush temp slot file'); }
+    @chmod($tmp, 0644);
     $linked = @link($tmp, $slotPath);
     if (!$linked) {
         clearstatcache(true, $tmp);
@@ -287,6 +289,7 @@ function lock_write_new_bucket_json(string $bFile, array $b): void {
     $okW = fwrite($fp, $json) === strlen($json) && fflush($fp) && fsync($fp);
     fclose($fp);
     if (!$okW) { @unlink($tmp); lock_fail(500, 'Failed to flush temp bucket file'); }
+    @chmod($tmp, 0600);
     $linked = @link($tmp, $bFile);
     if (!$linked) {
         clearstatcache(true, $bFile);
@@ -342,13 +345,13 @@ function lock_bucket_count_add(array $p, int $delta): int {
         if ($cur === null) {
             $cur = count(glob($p['meta'] . '/buckets/*.json') ?: []);
             if ($delta === 0) {
-                if (!lock_atomic_write($p['meta'] . '/used_buckets.txt', (string)$cur)) lock_fail(500, 'Failed to persist lock bucket counter');
+                if (!lock_atomic_write($p['meta'] . '/used_buckets.txt', (string)$cur, 0600)) lock_fail(500, 'Failed to persist lock bucket counter');
                 return $cur;
             }
         }
         if ($delta === 0) return $cur;
         $next = max(0, $cur + $delta);
-        if (!lock_atomic_write($p['meta'] . '/used_buckets.txt', (string)$next)) lock_fail(500, 'Failed to persist lock bucket counter');
+        if (!lock_atomic_write($p['meta'] . '/used_buckets.txt', (string)$next, 0600)) lock_fail(500, 'Failed to persist lock bucket counter');
         return $next;
     });
 }
@@ -378,6 +381,7 @@ function lock_load_or_init_keys(string $dataDir): array {
     $wrote = fwrite($fp, $payload) === strlen($payload) && fflush($fp) && fsync($fp);
     fclose($fp);
     if (!$wrote) { @unlink($tmp); lock_fail(500, 'Failed to flush .lock_key.php'); }
+    @chmod($tmp, 0600);
     $linked = @link($tmp, $keyPath);
     if (!$linked) {
         clearstatcache(true, $tmp);
@@ -397,7 +401,7 @@ function lock_used_inodes_add(array $p, int $delta): int {
     if ($delta === 0) return lock_used_inodes_get($p);
     return lock_with_lock($p['meta'] . '/.inodes.lockdir', static function () use ($p, $delta): int {
         $next = max(0, lock_used_inodes_get($p) + $delta);
-        if (!lock_atomic_write($p['meta'] . '/used_inodes.txt', (string)$next)) lock_fail(500, 'Failed to persist lock inode counter');
+        if (!lock_atomic_write($p['meta'] . '/used_inodes.txt', (string)$next, 0600)) lock_fail(500, 'Failed to persist lock inode counter');
         return $next;
     });
 }
@@ -424,7 +428,7 @@ function lock_ip_ratelimit_allow(array $p, bool $disable): bool {
     $rlFile = $p['meta'] . '/ratelimit.bin.php';
     return lock_with_lock($p['meta'] . '/.rl.lockdir', static function () use ($pepFile, $rlFile): bool {
         $pep = @file_get_contents($pepFile);
-        if ($pep === false || strlen($pep) !== 16) { $pep = random_bytes(16); lock_atomic_write($pepFile, $pep); }
+        if ($pep === false || strlen($pep) !== 16) { $pep = random_bytes(16); lock_atomic_write($pepFile, $pep, 0600); }
         $fp = @fopen($rlFile, 'c+b');
         if ($fp === false) return true;
         if ((fstat($fp)['size'] ?? 0) < 65564) { fseek($fp, 0); fwrite($fp, "<?php __halt_compiler(); ?>\n" . str_repeat("\0", 65536)); }
@@ -769,6 +773,8 @@ function lock_handle_batch(array $fullConfig, array $cfg, array $keys, string $d
         if ($kr !== null) {
             if (lock_is_retention_expired((int)$kr['retain_until_quarter'], $now)) return ['code' => 410, 'body' => ['error' => 'retention_expired']];
             if ($b === null) {
+                // Seed used_buckets.txt before writing tombstone so cold start doesn't double-count 1 -> 2.
+                lock_bucket_count_get($p);
                 $tomb = ['anchor_id' => $aHex, 'retain_until_quarter' => $kr['retain_until_quarter'], 'creator_root_pub' => str_repeat('00', 32), 'write_seq' => $kr['write_seq'], 'bucket_head' => $kr['bucket_head'], 'bound_root_slot' => null, 'ticket_admitted' => false, 'freeze_state' => ['self_frozen' => ['frozen_at' => $now, 'reason' => 'Rollback detected on missing bucket']], 'slots' => [], 'output_claims' => []];
                 lock_write_json($bFile, $tomb);
                 try {
@@ -809,7 +815,7 @@ function lock_handle_batch(array $fullConfig, array $cfg, array $keys, string $d
         $usedInodes = lock_used_inodes_get($p);
         $preSeq = (int)$b['write_seq']; $preHead = (string)$b['bucket_head'];
         $cRoot32 = hex2bin($b['creator_root_pub']);
-        $batchAcc = []; $batchClaims = []; $pending = []; $conflict = null; $addedInodes = 0; $toWrite = [];
+        $batchAcc = []; $batchClaims = []; $pending = []; $conflict = null; $addedInodes = 0; $orphanAdopted = false; $toWrite = [];
 
         foreach ($entries as $idx => $e) {
             $slotHex = bin2hex($e['slot']); $pSlotHex = bin2hex($e['parentSlot']);
@@ -862,13 +868,31 @@ function lock_handle_batch(array $fullConfig, array $cfg, array $keys, string $d
                 $disk = @file_get_contents($slotPath);
                 $stored = ($disk !== false && strlen($disk) === LOCK_ENTRY_WIRE_LEN) ? lock_parse_entry(bin2hex($disk)) : null;
                 if ($stored === null) lock_fail(500, 'Read-back verification failed');
-                if ($stored['idBytes'] === $e['idBytes']) {
-                    if (!isset($b['slots'][$slotHex])) {
-                        $b['slots'][$slotHex] = $fileHex;
-                        if ($matchedParentHashHex !== null) $b['output_claims']["{$matchedParentHashHex}:{$e['ob']}"] = $slotHex;
-                        $addedInodes++; $b['write_seq'] = (int)$b['write_seq'] + 1;
-                        $b['bucket_head'] = hash('sha256', 'HUMOCO_BUCKET_STEP_V1' . hex2bin($b['bucket_head']) . pack('P', (int)$b['write_seq']) . $e['slot'] . $e['entryHash']);
+                // Adopt any crash-orphan on-disk entry into bucket metadata BEFORE branching on
+                // idBytes equality so ConflictSeen never leaves write_seq/bucket_head/output_claims stale.
+                if (!isset($b['slots'][$slotHex])) {
+                    $b['slots'][$slotHex] = $fileHex;
+                    if ($stored['depth'] > 0) {
+                        $sParentHex = bin2hex($stored['parentSlot']);
+                        $sParent = null;
+                        if (isset($batchAcc[$sParentHex])) {
+                            $sParent = $batchAcc[$sParentHex];
+                        } elseif (isset($b['slots'][$sParentHex])) {
+                            $spr = @file_get_contents("{$slotDir}/" . $b['slots'][$sParentHex] . '.lock');
+                            if ($spr !== false && strlen($spr) === LOCK_ENTRY_WIRE_LEN) {
+                                $sParent = lock_parse_entry(bin2hex($spr));
+                            }
+                        }
+                        if ($sParent !== null) {
+                            $b['output_claims'][bin2hex($sParent['entryHash']) . ':' . $stored['ob']] = $slotHex;
+                        }
                     }
+                    $addedInodes++;
+                    $orphanAdopted = true;
+                    $b['write_seq'] = (int)$b['write_seq'] + 1;
+                    $b['bucket_head'] = hash('sha256', 'HUMOCO_BUCKET_STEP_V1' . hex2bin($b['bucket_head']) . pack('P', (int)$b['write_seq']) . $stored['slot'] . $stored['entryHash']);
+                }
+                if ($stored['idBytes'] === $e['idBytes']) {
                     if ($matchedParentHashHex !== null) $batchClaims["{$matchedParentHashHex}:{$e['ob']}"] = $slotHex;
                     $batchAcc[$slotHex] = $stored;
                     $pending[] = ['kind' => 'first_write', 'slot' => $stored['slot'], 'childLock' => $stored['childLock'], 'entryHash' => $e['entryHash'], 'writeSeq' => (int)$b['write_seq'], 'head' => hex2bin($b['bucket_head'])];
@@ -929,7 +953,7 @@ function lock_handle_batch(array $fullConfig, array $cfg, array $keys, string $d
                 lock_write_new_bucket_json($bFile, $b);
                 $createdBucketFile = true;
                 lock_bucket_count_add($p, 1);
-            } elseif ($addedInodes > 0) {
+            } elseif ($addedInodes > 0 || $orphanAdopted) {
                 lock_write_json($bFile, $b);
             }
         } catch (\Throwable $t) {
@@ -1031,7 +1055,10 @@ function lock_schedule_self_freeze_alert(array $config, string $dataDir, string 
         ? "Auf {$baseUrl} wurde ein Lock-Bucket wegen eines erkannten Rollbacks selbst eingefroren (Self-Freeze).\nBucket: {$bucketHex}\nBitte prüfe sofort die Hoster-Backups/Snapshots und OPERATOR_GUIDE.md.\n"
         : "On {$baseUrl}, a lock bucket was self-frozen due to a detected rollback.\nBucket: {$bucketHex}\nPlease inspect host backups/snapshots immediately and review OPERATOR_GUIDE.md.\n";
     $subject = str_replace(["\r", "\n"], '', $subject);
-    $headers = "Content-Type: text/plain; charset=UTF-8\r\n";
+    if ($subject !== '' && preg_match('/[^\x20-\x7E]/', $subject) === 1) {
+        $subject = '=?UTF-8?B?' . base64_encode($subject) . '?=';
+    }
+    $headers = "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n";
     if ($from !== '') {
         $headers .= "From: {$from}\r\n";
     }
@@ -1065,7 +1092,17 @@ function lock_run_gc(string $dataDir, int $now): array {
         }
     } finally {
         if ($purgedB > 0) lock_bucket_count_add($p, -$purgedB);
-        if ($purgedInodes > 0) lock_used_inodes_add($p, -$purgedInodes);
+        // Reconcile used_inodes.txt against remaining bucket JSONs so crash drift self-heals.
+        lock_with_lock($p['meta'] . '/.inodes.lockdir', static function () use ($p): void {
+            $actual = 0;
+            foreach (glob($p['meta'] . '/buckets/*.json') ?: [] as $bf) {
+                $bj = lock_read_json($bf);
+                if (is_array($bj) && isset($bj['slots']) && is_array($bj['slots'])) {
+                    $actual += count($bj['slots']);
+                }
+            }
+            @lock_atomic_write($p['meta'] . '/used_inodes.txt', (string)$actual, 0600);
+        });
     }
     return [$purgedB, $purgedInodes];
 }

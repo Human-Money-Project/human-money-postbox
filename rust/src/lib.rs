@@ -52,6 +52,9 @@ async fn ip_rate_limit_middleware(
     next: Next,
 ) -> Response {
     let peer_addr = peer.map(|ConnectInfo(s)| s);
+    if req.uri().path() == "/health" && peer_addr.is_some_and(|s| s.ip().is_loopback()) {
+        return next.run(req).await;
+    }
     let ip = extract_client_ip(
         peer_addr,
         req.headers(),

@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::crypto::sha256_hex;
 use crate::sync_routes::parse_json_strict;
 
-pub const POST_INBOX_TTL_SECS: u64 = 90 * 86_400; // 7_776_000 s
+pub const POST_INBOX_TTL_DAYS: u32 = 90;
 pub const POST_INBOX_MAX_ENTRIES: usize = 32;
 pub const POST_INBOX_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 pub const POST_INBOX_MAX_ENTRY_BYTES: usize = 524_288;
@@ -555,6 +555,20 @@ impl SyncDb {
                         post_inboxes.insert(slot_pubkey, pruned_bytes.as_slice())?;
                     }
                 }
+                let old_encoded_len = post_inboxes
+                    .get(slot_pubkey)?
+                    .map(|g| g.value().len())
+                    .unwrap_or(0);
+                inbox.entries.push(StoredPostInboxEntry {
+                    received_at: now_secs,
+                    source_kind,
+                    source_hash16,
+                    tag16,
+                    raw_entry: raw_entry.to_vec(),
+                });
+                let encoded = encode_stored_post_inbox(&inbox)?;
+                let delta_bytes = encoded.len().saturating_sub(old_encoded_len) as u64;
+
                 let is_free_pool = super::quota::is_owner_free_pool(
                     cfg,
                     &admin_table,
@@ -573,7 +587,7 @@ impl SyncDb {
                         &post_inboxes,
                         &mut media_meta,
                         &mut media_data,
-                        raw_entry.len() as u64,
+                        delta_bytes,
                         None,
                         now_secs,
                     ) {
@@ -595,7 +609,7 @@ impl SyncDb {
                     &mut media_meta,
                     &mut media_data,
                     is_free_pool,
-                    raw_entry.len() as u64,
+                    delta_bytes,
                     None,
                     now_secs,
                 ) {
@@ -605,14 +619,6 @@ impl SyncDb {
                     };
                 }
 
-                inbox.entries.push(StoredPostInboxEntry {
-                    received_at: now_secs,
-                    source_kind,
-                    source_hash16,
-                    tag16,
-                    raw_entry: raw_entry.to_vec(),
-                });
-                let encoded = encode_stored_post_inbox(&inbox)?;
                 post_inboxes.insert(slot_pubkey, encoded.as_slice())?;
                 PostDepositOutcome {
                     tag_hex: hex::encode(tag16),

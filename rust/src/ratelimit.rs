@@ -17,6 +17,8 @@ const ADMIN_SESSION_MAX_AGE_SECS: u64 = 8 * 3_600;
 const ADMIN_FLASH_TTL_SECS: u64 = 300;
 const ADMIN_AUTH_WINDOW_SECS: u64 = 300;
 const ADMIN_AUTH_MAX_FAILURES: u32 = 10;
+const DELETE_REQ_WINDOW_SECS: u64 = 600;
+const DELETE_REQ_MAX_PER_KEY: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct AdminFlash {
@@ -94,6 +96,7 @@ pub struct RateLimiter {
     subnet_registrations: Mutex<HashMap<String, SubnetCounter>>,
     admin_sessions: Mutex<HashMap<String, AdminSession>>,
     admin_auth_failures: Mutex<HashMap<IpAddr, AuthFailureWindow>>,
+    delete_req_windows: Mutex<HashMap<String, AuthFailureWindow>>,
 }
 
 impl RateLimiter {
@@ -135,6 +138,7 @@ impl RateLimiter {
             subnet_registrations: Mutex::new(HashMap::new()),
             admin_sessions: Mutex::new(HashMap::new()),
             admin_auth_failures: Mutex::new(HashMap::new()),
+            delete_req_windows: Mutex::new(HashMap::new()),
         }
     }
 
@@ -286,6 +290,18 @@ impl RateLimiter {
         let mut guard = self.admin_auth_failures.lock();
         if !guard.contains_key(&key) && guard.len() >= MAX_RATE_BUCKETS {
             guard.retain(|_, w| now.saturating_sub(w.window_start) < ADMIN_AUTH_WINDOW_SECS);
+            if guard.len() >= MAX_RATE_BUCKETS {
+                let target_len = MAX_RATE_BUCKETS * 3 / 4;
+                let remove_n = guard.len().saturating_sub(target_len);
+                let mut candidates: Vec<(IpAddr, bool, u64)> = guard
+                    .iter()
+                    .map(|(k, w)| (*k, w.failures >= ADMIN_AUTH_MAX_FAILURES, w.window_start))
+                    .collect();
+                candidates.sort_by_key(|(_, locked, ws)| (*locked, *ws));
+                for (k, _, _) in candidates.into_iter().take(remove_n) {
+                    guard.remove(&k);
+                }
+            }
         }
         let entry = guard.entry(key).or_insert(AuthFailureWindow {
             window_start: now,
@@ -297,6 +313,57 @@ impl RateLimiter {
         } else {
             entry.failures = entry.failures.saturating_add(1);
         }
+    }
+
+    /// Limits self-deletion confirmation emails per pubkey and per subnet (3 / 10 min)
+    /// before checking whether the email matches, preventing SMTP abuse.
+    pub fn allow_delete_request(&self, ip: IpAddr, pubkey: &str) -> bool {
+        self.allow_delete_request_at(ip, pubkey, unix_now())
+    }
+
+    pub(crate) fn allow_delete_request_at(&self, ip: IpAddr, pubkey: &str, now: u64) -> bool {
+        let (subnet_key, _) = self.subnet_key_and_limit(ip);
+        let pk_key = format!("pk:{}", pubkey);
+        let mut guard = self.delete_req_windows.lock();
+        if guard.len() >= MAX_SUBNET_ENTRIES {
+            guard.retain(|_, w| now.saturating_sub(w.window_start) < DELETE_REQ_WINDOW_SECS);
+            if guard.len() >= MAX_SUBNET_ENTRIES {
+                let target_len = MAX_SUBNET_ENTRIES * 3 / 4;
+                let remove_n = guard.len().saturating_sub(target_len);
+                let mut candidates: Vec<(String, u64)> = guard
+                    .iter()
+                    .map(|(k, w)| (k.clone(), w.window_start))
+                    .collect();
+                candidates.sort_by_key(|(_, ws)| *ws);
+                for (k, _) in candidates.into_iter().take(remove_n) {
+                    guard.remove(&k);
+                }
+            }
+        }
+        let pk_allowed = guard.get(&pk_key).is_none_or(|w| {
+            now.saturating_sub(w.window_start) >= DELETE_REQ_WINDOW_SECS
+                || w.failures < DELETE_REQ_MAX_PER_KEY
+        });
+        let sn_allowed = guard.get(&subnet_key).is_none_or(|w| {
+            now.saturating_sub(w.window_start) >= DELETE_REQ_WINDOW_SECS
+                || w.failures < DELETE_REQ_MAX_PER_KEY
+        });
+        if !pk_allowed || !sn_allowed {
+            return false;
+        }
+        for key in [pk_key, subnet_key] {
+            let entry = guard.entry(key).or_insert(AuthFailureWindow {
+                window_start: now,
+                failures: 0,
+            });
+            if now.saturating_sub(entry.window_start) >= DELETE_REQ_WINDOW_SECS {
+                entry.window_start = now;
+                entry.failures = 1;
+            } else {
+                entry.failures = entry.failures.saturating_add(1);
+            }
+        }
+        true
     }
 
     pub fn create_admin_session(&self, session_id: String, ttl_secs: u64) {
@@ -507,20 +574,30 @@ pub fn extract_client_ip(
     if !is_trusted_peer {
         return peer_ip;
     }
-    let parts: Vec<&str> = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|s| s.split(','))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if !parts.is_empty() {
-        let hops = trusted_proxy_hops as usize;
-        let idx = parts.len().saturating_sub(hops);
-        if let Ok(ip) = parts[idx].parse::<IpAddr>() {
-            return normalize_ip(ip);
+    // Split X-Forwarded-For on raw bytes so leading client-supplied obs-text (0x80..=0xFF)
+    // cannot discard the proxy-appended hop. Never fall through to X-Real-IP when XFF is present.
+    let mut saw_xff = false;
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for v in headers.get_all("x-forwarded-for") {
+        saw_xff = true;
+        for slice in v.as_bytes().split(|&b| b == b',') {
+            let trimmed = slice.trim_ascii();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
         }
+    }
+    if saw_xff {
+        if !parts.is_empty() {
+            let hops = trusted_proxy_hops as usize;
+            let idx = parts.len().saturating_sub(hops);
+            if let Ok(s) = std::str::from_utf8(parts[idx]) {
+                if let Ok(ip) = s.parse::<IpAddr>() {
+                    return normalize_ip(ip);
+                }
+            }
+        }
+        return peer_ip;
     }
     if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
         if let Ok(ip) = real_ip.trim().parse::<IpAddr>() {
@@ -711,5 +788,61 @@ mod tests {
         assert!(rl.is_admin_session_valid_at("s1", t0 + 28_799));
         assert!(!rl.is_admin_session_valid_at("s1", t0 + 28_800));
         assert!(!rl.touch_admin_session_at("s1", t0 + 28_800));
+    }
+
+    #[test]
+    fn extract_client_ip_handles_obs_text_xff_and_blocks_x_real_ip_fallback() {
+        let proxy_peer = SocketAddr::from(([127, 0, 0, 1], 4000));
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(b"\x80, 203.0.113.42").unwrap(),
+        );
+        hdrs.insert("x-real-ip", "198.51.100.7".parse().unwrap());
+        assert_eq!(
+            extract_client_ip(Some(proxy_peer), &hdrs, 1),
+            IpAddr::from([203, 0, 113, 42])
+        );
+
+        // When XFF is present with no parseable IP, must fall back to peer_ip, NEVER X-Real-IP.
+        let mut bad_xff = HeaderMap::new();
+        bad_xff.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(b"\x80\xff").unwrap(),
+        );
+        bad_xff.insert("x-real-ip", "198.51.100.99".parse().unwrap());
+        assert_eq!(
+            extract_client_ip(Some(proxy_peer), &bad_xff, 1),
+            IpAddr::from([127, 0, 0, 1])
+        );
+    }
+
+    #[test]
+    fn admin_auth_failures_enforces_hard_cap_eviction() {
+        let rl = RateLimiter::new(100, 100, 10, 10);
+        let now = 1_700_000_000u64;
+        for i in 0..(MAX_RATE_BUCKETS + 10) {
+            let ip = IpAddr::from([
+                10,
+                ((i >> 16) & 0xff) as u8,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+            ]);
+            rl.record_admin_auth_failure_at(ip, now);
+        }
+        assert!(rl.admin_auth_failures.lock().len() <= MAX_RATE_BUCKETS);
+    }
+
+    #[test]
+    fn delete_request_cooldown_limits_per_pubkey_and_subnet() {
+        let rl = RateLimiter::new(100, 100, 10, 10);
+        let now = 1_700_000_000u64;
+        let ip = IpAddr::from([203, 0, 113, 10]);
+        let pk = "a".repeat(64);
+        assert!(rl.allow_delete_request_at(ip, &pk, now));
+        assert!(rl.allow_delete_request_at(ip, &pk, now + 1));
+        assert!(rl.allow_delete_request_at(ip, &pk, now + 2));
+        assert!(!rl.allow_delete_request_at(ip, &pk, now + 3));
+        assert!(rl.allow_delete_request_at(ip, &pk, now + DELETE_REQ_WINDOW_SECS));
     }
 }

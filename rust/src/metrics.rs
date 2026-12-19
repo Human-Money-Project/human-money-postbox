@@ -112,6 +112,7 @@ fn probe_disk_space_df(db_path: &Path) -> (Option<u64>, Option<u64>) {
     };
     let Ok(output) = std::process::Command::new("df")
         .arg("-kP")
+        .arg("--")
         .arg(target_path)
         .output()
     else {

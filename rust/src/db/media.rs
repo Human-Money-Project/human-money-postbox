@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use redb::ReadableTable;
 
 use super::maintenance::is_ttl_expired;
-use super::quota::{ensure_quota_with_media_eviction, is_owner_free_pool};
+use super::quota::{
+    ensure_quota_with_media_eviction, evict_media_single_pass, is_owner_free_pool, EvictCandidate,
+};
 use super::*;
 use crate::config::Config;
 use crate::crypto::sha256_hex;
@@ -86,76 +88,104 @@ impl SyncDb {
             }
 
             let mut evicted = 0usize;
-            // Evict user's own oldest media if per-user count or bytes exceeded
-            loop {
-                let mut user_media: Vec<MediaMetaRecord> = Vec::new();
-                let mut user_bytes = 0u64;
-                for entry in media_meta.iter()? {
-                    let (_, val) = entry?;
-                    let m: MediaMetaRecord = serde_json::from_slice(val.value())?;
-                    if m.owner_pubkey == pubkey && m.media_id != media_id {
-                        user_bytes = user_bytes.saturating_add(m.size as u64);
-                        user_media.push(m);
-                    }
+            // Single-pass scan for both per-user and media channel global caps (no O(E*N) loop).
+            let mut free_cache: BTreeMap<String, bool> = BTreeMap::new();
+            let mut user_media: Vec<EvictCandidate> = Vec::new();
+            let mut user_bytes = 0u64;
+            let mut all_media: Vec<EvictCandidate> = Vec::new();
+            let mut total_media_bytes = 0u64;
+            for entry in media_meta.iter()? {
+                let (_, val) = entry?;
+                let m: MediaMetaRecord = serde_json::from_slice(val.value())?;
+                if m.media_id == media_id {
+                    continue;
                 }
-                let need_count = user_media.len() >= max_user_count;
-                let need_bytes = user_bytes.saturating_add(data.len() as u64) > max_user_bytes;
-                if !need_count && !need_bytes {
-                    break;
+                let sz = m.size as u64;
+                total_media_bytes = total_media_bytes.saturating_add(sz);
+                let is_user = m.owner_pubkey == pubkey;
+                if is_user {
+                    user_bytes = user_bytes.saturating_add(sz);
+                    user_media.push(EvictCandidate {
+                        priority: false,
+                        last_access_at: m.last_access_at,
+                        created_at: m.created_at,
+                        media_id: m.media_id.clone(),
+                        size: sz,
+                    });
                 }
-                user_media.sort_by_key(|m| (m.last_access_at, m.created_at, m.media_id.clone()));
-                if let Some(victim) = user_media.first() {
-                    media_meta.remove(victim.media_id.as_str())?;
-                    media_data.remove(victim.media_id.as_str())?;
-                    evicted += 1;
-                } else {
-                    return Err(DbError::http(507, "Media user quota exceeded"));
+                let is_free = is_owner_free_pool(
+                    cfg,
+                    &admin_table,
+                    &reg_table,
+                    &mut free_cache,
+                    &m.owner_pubkey,
+                    now_secs,
+                )?;
+                if !access.profile.is_free_pool || is_free {
+                    all_media.push(EvictCandidate {
+                        priority: !is_free,
+                        last_access_at: m.last_access_at,
+                        created_at: m.created_at,
+                        media_id: m.media_id,
+                        size: sz,
+                    });
                 }
             }
 
-            // Enforce media channel global cap
-            let mut free_cache: BTreeMap<String, bool> = BTreeMap::new();
-            loop {
-                let mut all_media: Vec<(MediaMetaRecord, bool)> = Vec::new();
-                let mut total_media_bytes = 0u64;
-                for entry in media_meta.iter()? {
-                    let (_, val) = entry?;
-                    let m: MediaMetaRecord = serde_json::from_slice(val.value())?;
-                    if m.media_id != media_id {
-                        total_media_bytes = total_media_bytes.saturating_add(m.size as u64);
-                        let is_free = is_owner_free_pool(
-                            cfg,
-                            &admin_table,
-                            &reg_table,
-                            &mut free_cache,
-                            &m.owner_pubkey,
-                            now_secs,
-                        )?;
-                        all_media.push((m, is_free));
-                    }
+            let incoming_bytes = data.len() as u64;
+            let needed_user_count = (user_media.len() + 1).saturating_sub(max_user_count);
+            let needed_user_bytes = user_bytes
+                .saturating_add(incoming_bytes)
+                .saturating_sub(max_user_bytes);
+            if needed_user_count > 0 || needed_user_bytes > 0 {
+                let mut user_removed = BTreeMap::<String, u64>::new();
+                // Pre-check & evict user's own oldest media first, tracking evicted bytes/ids.
+                if user_media.len() < needed_user_count
+                    || user_media
+                        .iter()
+                        .fold(0u64, |acc, c| acc.saturating_add(c.size))
+                        < needed_user_bytes
+                {
+                    return Err(DbError::http(507, "Media user quota exceeded"));
                 }
-                if total_media_bytes.saturating_add(data.len() as u64) <= max_channel_bytes {
-                    break;
-                }
-                all_media.sort_by_key(|(m, is_free)| {
-                    (
-                        !*is_free,
-                        m.last_access_at,
-                        m.created_at,
-                        m.media_id.clone(),
-                    )
+                user_media.sort_by(|a, b| {
+                    (a.last_access_at, a.created_at, a.media_id.as_str()).cmp(&(
+                        b.last_access_at,
+                        b.created_at,
+                        b.media_id.as_str(),
+                    ))
                 });
-                if let Some((victim, victim_free)) = all_media.first() {
-                    if access.profile.is_free_pool && !*victim_free {
-                        return Err(DbError::http(507, "Free media pool exhausted"));
+                let mut freed_user = 0u64;
+                for v in user_media {
+                    if freed_user >= needed_user_bytes && user_removed.len() >= needed_user_count {
+                        break;
                     }
-                    media_meta.remove(victim.media_id.as_str())?;
-                    media_data.remove(victim.media_id.as_str())?;
-                    evicted += 1;
-                } else {
-                    return Err(DbError::http(507, "Media channel quota exceeded"));
+                    media_meta.remove(v.media_id.as_str())?;
+                    media_data.remove(v.media_id.as_str())?;
+                    freed_user = freed_user.saturating_add(v.size);
+                    user_removed.insert(v.media_id, v.size);
                 }
+                evicted += user_removed.len();
+                total_media_bytes = total_media_bytes.saturating_sub(freed_user);
+                all_media.retain(|c| !user_removed.contains_key(&c.media_id));
             }
+
+            let needed_global = total_media_bytes
+                .saturating_add(incoming_bytes)
+                .saturating_sub(max_channel_bytes);
+            let global_err = if access.profile.is_free_pool {
+                "Free media pool exhausted"
+            } else {
+                "Media channel quota exceeded"
+            };
+            evicted += evict_media_single_pass(
+                all_media,
+                needed_global,
+                0,
+                &mut media_meta,
+                &mut media_data,
+                global_err,
+            )?;
 
             let old_size = existing.as_ref().map(|m| m.size).unwrap_or(0);
             if data.len() > old_size {
@@ -318,7 +348,7 @@ impl SyncDb {
 
     pub fn touch_media_access(&self, media_id: &str, now_secs: u64) -> Result<(), DbError> {
         let write_txn = self.db.begin_write()?;
-        {
+        let changed = {
             let mut media_meta = write_txn.open_table(MEDIA_META)?;
             let updated = if let Some(g) = media_meta.get(media_id)? {
                 let mut m: MediaMetaRecord = serde_json::from_slice(g.value())?;
@@ -333,9 +363,14 @@ impl SyncDb {
             };
             if let Some(bytes) = updated {
                 media_meta.insert(media_id, bytes.as_slice())?;
+                true
+            } else {
+                false
             }
+        };
+        if changed {
+            write_txn.commit()?;
         }
-        write_txn.commit()?;
         Ok(())
     }
 }

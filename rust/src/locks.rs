@@ -195,6 +195,7 @@ enum LockBatchTxOutcome {
     Frozen {
         status_code: u16,
         body: serde_json::Value,
+        newly_frozen: bool,
     },
     OutputBranchClaimed {
         parent_slot: String,
@@ -298,18 +299,20 @@ pub(crate) fn file_index_key(quarter_str: &str, bucket_hex: &str, file_hex: &str
 pub(crate) fn remove_keys_with_prefix(
     table: &mut redb::Table<'_, &str, &[u8]>,
     prefix: &str,
-) -> Result<Vec<(String, Vec<u8>)>, DbError> {
+) -> Result<usize, DbError> {
     let mut matched = Vec::new();
-    for entry in table.iter()? {
-        let (k, v) = entry?;
-        if k.value().starts_with(prefix) {
-            matched.push((k.value().to_string(), v.value().to_vec()));
+    for entry in table.range(prefix..)? {
+        let (k, _) = entry?;
+        if !k.value().starts_with(prefix) {
+            break;
         }
+        matched.push(k.value().to_string());
     }
-    for (k, _) in &matched {
+    let count = matched.len();
+    for k in matched {
         let _ = table.remove(k.as_str())?;
     }
-    Ok(matched)
+    Ok(count)
 }
 
 impl SyncDb {
@@ -864,6 +867,18 @@ impl SyncDb {
         req: LockBatchRequest,
         now_secs: u64,
     ) -> Result<(u16, serde_json::Value), DbError> {
+        let (code, body, _) = self.process_lock_batch_with_flags(cfg, req, now_secs)?;
+        Ok((code, body))
+    }
+
+    /// Like `process_lock_batch`, but also returns `newly_frozen` (`true` strictly on the
+    /// `Active -> SelfFrozen` transition or new rollback tombstone creation).
+    pub fn process_lock_batch_with_flags(
+        &self,
+        cfg: &Config,
+        req: LockBatchRequest,
+        now_secs: u64,
+    ) -> Result<(u16, serde_json::Value, bool), DbError> {
         if !cfg.lock.enabled {
             return Err(DbError::http(404, "Lock channel is disabled"));
         }
@@ -922,9 +937,13 @@ impl SyncDb {
         )?;
 
         match outcome {
-            LockBatchTxOutcome::Frozen { status_code, body } => {
+            LockBatchTxOutcome::Frozen {
+                status_code,
+                body,
+                newly_frozen,
+            } => {
                 write_txn.commit()?;
-                Ok((status_code, body))
+                Ok((status_code, body, newly_frozen))
             }
             LockBatchTxOutcome::OutputBranchClaimed {
                 parent_slot,
@@ -938,6 +957,7 @@ impl SyncDb {
                         "parent_slot": parent_slot,
                         "output_branch": output_branch,
                     }),
+                    false,
                 ))
             }
             LockBatchTxOutcome::BucketEntryLimitReached => {
@@ -947,6 +967,7 @@ impl SyncDb {
                     serde_json::json!({
                         "error": humoco_proto::LOCK_ERR_BUCKET_ENTRY_LIMIT_REACHED,
                     }),
+                    false,
                 ))
             }
             LockBatchTxOutcome::MissingParent => {
@@ -957,6 +978,7 @@ impl SyncDb {
                         "error": humoco_proto::LOCK_ERR_MISSING_PARENT,
                         "detail": "Missing causal parent lock entry for spend depth >= 1",
                     }),
+                    false,
                 ))
             }
             LockBatchTxOutcome::ServerDraining => {
@@ -966,6 +988,7 @@ impl SyncDb {
                     serde_json::json!({
                         "error": "server_draining",
                     }),
+                    false,
                 ))
             }
             LockBatchTxOutcome::Committed {
@@ -1021,7 +1044,7 @@ impl SyncDb {
                     receipts: signed_receipts,
                     conflict: conflict_dto,
                 };
-                Ok((200, serde_json::to_value(resp)?))
+                Ok((200, serde_json::to_value(resp)?, false))
             }
         }
     }
@@ -1053,6 +1076,7 @@ impl SyncDb {
                         "error": "This sync service has been revoked",
                         "revocation": notice,
                     }),
+                    newly_frozen: false,
                 });
             }
             is_draining = true;
@@ -1071,6 +1095,7 @@ impl SyncDb {
                     body: serde_json::json!({
                         "error": humoco_proto::LOCK_ERR_RETENTION_EXPIRED,
                     }),
+                    newly_frozen: false,
                 });
             }
             match existing_bucket {
@@ -1101,9 +1126,11 @@ impl SyncDb {
                             "error": "bucket_self_frozen",
                             "bucket": bucket_hex,
                         }),
+                        newly_frozen: true,
                     });
                 }
                 Some(ref mut b) => {
+                    let was_frozen = matches!(b.freeze_state, BucketFreezeState::SelfFrozen { .. });
                     if kr.write_seq > b.write_seq
                         || (kr.write_seq == b.write_seq && kr.bucket_head != b.bucket_head)
                     {
@@ -1120,6 +1147,7 @@ impl SyncDb {
                                 "error": "bucket_self_frozen",
                                 "bucket": bucket_hex,
                             }),
+                            newly_frozen: !was_frozen,
                         });
                     }
                 }
@@ -1135,6 +1163,7 @@ impl SyncDb {
                         body: serde_json::json!({
                             "error": humoco_proto::LOCK_ERR_RETENTION_EXPIRED,
                         }),
+                        newly_frozen: false,
                     });
                 }
                 match &b.freeze_state {
@@ -1145,6 +1174,7 @@ impl SyncDb {
                                 "error": "bucket_self_frozen",
                                 "bucket": bucket_hex,
                             }),
+                            newly_frozen: false,
                         });
                     }
                     BucketFreezeState::Active => {
@@ -1190,6 +1220,7 @@ impl SyncDb {
                         body: serde_json::json!({
                             "error": humoco_proto::LOCK_ERR_RETENTION_EXPIRED,
                         }),
+                        newly_frozen: false,
                     });
                 }
                 if manifest.retain_until_quarter
@@ -1540,8 +1571,8 @@ impl SyncDb {
 
             for (q_key, quarter, bucket_hex) in expired {
                 let prefix = bucket_entry_prefix(&bucket_hex);
-                let deleted_slots = remove_keys_with_prefix(&mut entries_tbl, &prefix)?;
-                let total_removed_inodes = deleted_slots.len() as u64;
+                let total_removed_inodes =
+                    remove_keys_with_prefix(&mut entries_tbl, &prefix)? as u64;
                 removed_entries = removed_entries.saturating_add(total_removed_inodes);
                 let _ = remove_keys_with_prefix(&mut claims_tbl, &prefix)?;
 

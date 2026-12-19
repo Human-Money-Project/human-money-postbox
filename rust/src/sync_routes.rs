@@ -843,6 +843,20 @@ async fn handle_put_slot(state: &AppState, headers: &HeaderMap, body: Body) -> R
         return json_error(StatusCode::TOO_MANY_REQUESTS, "Pubkey rate limit exceeded");
     }
 
+    // Read-only ownership/auth pre-check before consuming nonce so random non-members
+    // cannot force NONCES write txns/fsyncs (ex-members owning leftover data stay allowed).
+    match state.db.can_attempt_delete(
+        &state.config,
+        &pubkey,
+        &channel,
+        media_id_opt.as_deref(),
+        now,
+    ) {
+        Ok(true) => {}
+        Ok(false) => return json_error(StatusCode::FORBIDDEN, "Not authorized"),
+        Err(e) => return db_err_to_response(e),
+    }
+
     match state.db.check_and_consume_nonce(&nonce, now) {
         Ok(true) => {}
         Ok(false) => return json_error(StatusCode::CONFLICT, "Nonce already used"),
@@ -958,6 +972,20 @@ async fn handle_delete_slot(state: &AppState, headers: &HeaderMap, body: Body) -
         return json_error(StatusCode::TOO_MANY_REQUESTS, "Pubkey rate limit exceeded");
     }
 
+    // Read-only ownership/auth pre-check before consuming nonce so random non-members
+    // cannot force NONCES write txns/fsyncs (ex-members owning leftover data stay allowed).
+    match state.db.can_attempt_delete(
+        &state.config,
+        &pubkey,
+        &channel,
+        media_id_opt.as_deref(),
+        now,
+    ) {
+        Ok(true) => {}
+        Ok(false) => return json_error(StatusCode::FORBIDDEN, "Not authorized"),
+        Err(e) => return db_err_to_response(e),
+    }
+
     match state.db.check_and_consume_nonce(&nonce, now) {
         Ok(true) => {}
         Ok(false) => return json_error(StatusCode::CONFLICT, "Nonce already used"),
@@ -1025,6 +1053,24 @@ async fn handle_delete_account(state: &AppState, headers: &HeaderMap, body: Body
     }
     if !state.rate_limiter.allow_pubkey(&pubkey) {
         return json_error(StatusCode::TOO_MANY_REQUESTS, "Pubkey rate limit exceeded");
+    }
+
+    // Skip nonce + write-txn fsyncs for unknown keys with zero footprint (preserves 200 no-op).
+    match state.db.has_pubkey_footprint(&pubkey) {
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "ok",
+                    "deleted_account": pubkey,
+                    "deleted_slots": 0,
+                    "deleted_media": 0,
+                })),
+            )
+                .into_response();
+        }
+        Err(e) => return db_err_to_response(e),
     }
 
     match state.db.check_and_consume_nonce(&nonce, now) {
@@ -1170,6 +1216,14 @@ async fn handle_post_admin_test_mail(
         return json_error(
             StatusCode::BAD_REQUEST,
             "Notifications are disabled in configuration",
+        );
+    }
+    if state.config.notifications.admin_email.trim().is_empty()
+        && state.config.notifications.webhook_url.trim().is_empty()
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "No notification target configured (set notifications.admin_email and/or notifications.webhook_url)",
         );
     }
     match crate::notifier::send_test_notification(state).await {
@@ -1361,12 +1415,15 @@ async fn handle_post_lock(state: &AppState, body: Body) -> Response {
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid lock batch request JSON"),
     };
 
-    match state.db.process_lock_batch(&state.config, req, unix_now()) {
-        Ok((code, body)) => {
+    match state
+        .db
+        .process_lock_batch_with_flags(&state.config, req, unix_now())
+    {
+        Ok((code, body, newly_frozen)) => {
             if body.get("status").and_then(|v| v.as_str()) == Some("conflict") {
                 state.metrics.inc_lock_conflict();
             }
-            if body.get("error").and_then(|v| v.as_str()) == Some("bucket_self_frozen") {
+            if newly_frozen {
                 state.alert_notify.notify_one();
             }
             let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -1486,7 +1543,7 @@ async fn handle_static_data(
                 if if_none_match_matches(&headers, &meta.etag) {
                     return not_modified_with_etag(&meta.etag, "public, max-age=60");
                 }
-                if method == Method::GET {
+                if method == Method::GET && now.saturating_sub(meta.last_access_at) >= 60 {
                     let _ = state.db.touch_media_access(&media_id, now);
                 }
                 binary_or_json_response(
@@ -1747,6 +1804,19 @@ async fn verify_member_drop_request(
             StatusCode::TOO_MANY_REQUESTS,
             "Pubkey rate limit exceeded",
         ));
+    }
+    match state
+        .db
+        .can_access_post_channel(&state.config, &pubkey, allow_during_revocation, now)
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "Pubkey not authorized for post channel",
+            ));
+        }
+        Err(e) => return Err(db_err_to_response(e)),
     }
     match state.db.check_and_consume_nonce(&nonce, now) {
         Ok(true) => Ok((pubkey, bytes, now)),

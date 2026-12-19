@@ -322,23 +322,29 @@ async fn admin_dashboard(
     );
 
     match tab {
-        "overview" => crate::admin_ui_overview::render_overview_tab(
-            &state,
-            &admin_base,
-            &csrf,
-            now,
-            &mut body,
-        ),
+        "overview" => {
+            crate::admin_ui_overview::render_overview_tab(
+                &state,
+                &admin_base,
+                &csrf,
+                now,
+                &mut body,
+            )
+            .await
+        }
         "users" => render_users_tab(&state, &admin_base, &csrf, &q, now, &mut body),
         "codes" => render_codes_tab(&state, &admin_base, &csrf, &q, now, &mut body),
         "audit" => render_audit_tab(&state, &mut body),
-        _ => crate::admin_ui_overview::render_overview_tab(
-            &state,
-            &admin_base,
-            &csrf,
-            now,
-            &mut body,
-        ),
+        _ => {
+            crate::admin_ui_overview::render_overview_tab(
+                &state,
+                &admin_base,
+                &csrf,
+                now,
+                &mut body,
+            )
+            .await
+        }
     }
 
     let label_salt = state.db.admin_label_salt().unwrap_or_default();

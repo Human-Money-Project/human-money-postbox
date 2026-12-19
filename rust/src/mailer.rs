@@ -91,11 +91,11 @@ impl Mailer {
             return Err("Invalid configured sender email address".to_string());
         }
         let msg = format!(
-            "From: {} <{}>\r\nTo: {}\r\nSubject: {}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n{}\r\n",
-            sanitize_header(&self.cfg.from_name),
+            "From: {} <{}>\r\nTo: {}\r\nSubject: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n{}\r\n",
+            encode_rfc2047_utf8(&sanitize_header(&self.cfg.from_name)),
             from_addr,
             to,
-            subject,
+            encode_rfc2047_utf8(&sanitize_header(subject)),
             dot_stuff_body(body)
         );
         let mut child = tokio::process::Command::new(&self.cfg.sendmail_path)
@@ -224,10 +224,10 @@ impl Mailer {
         let escaped_body = dot_stuff_body(body);
         let payload = format!(
             "From: {} <{}>\r\nTo: {}\r\nSubject: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n{}\r\n.\r\n",
-            sanitize_header(&self.cfg.from_name),
+            encode_rfc2047_utf8(&sanitize_header(&self.cfg.from_name)),
             from_addr,
             to,
-            subject,
+            encode_rfc2047_utf8(&sanitize_header(subject)),
             escaped_body
         );
         reader
@@ -245,6 +245,15 @@ impl Mailer {
         let _ = write_smtp_line(&mut reader, "QUIT").await;
         Ok(())
     }
+}
+
+pub(crate) fn encode_rfc2047_utf8(s: &str) -> String {
+    if s.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        return s.to_string();
+    }
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
+    format!("=?UTF-8?B?{}?=", b64)
 }
 
 pub(crate) fn build_tls_connector() -> TlsConnector {

@@ -352,6 +352,8 @@ pub struct MaintenanceReport {
     pub pruned_post_inboxes: usize,
     pub pruned_inactive_free: usize,
     pub pruned_redeem_codes: usize,
+    #[serde(default)]
+    pub pruned_ticket_quotas: usize,
     pub purged_lock_buckets: usize,
     pub purged_lock_entries: u64,
 }
@@ -367,6 +369,7 @@ impl MaintenanceReport {
             || self.pruned_post_inboxes > 0
             || self.pruned_inactive_free > 0
             || self.pruned_redeem_codes > 0
+            || self.pruned_ticket_quotas > 0
     }
 
     pub fn changed(&self) -> bool {

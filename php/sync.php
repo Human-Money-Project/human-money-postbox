@@ -21,7 +21,7 @@ if (!function_exists('sodium_crypto_sign_verify_detached') || !in_array('sha3-25
 }
 
 define('HUMOCO_SYNC_PROTOCOL_VERSION', 1);
-define('HUMOCO_SYNC_SERVER_VERSION', '0.4.3');
+define('HUMOCO_SYNC_SERVER_VERSION', '0.4.4');
 define('HUMOCO_SYNC_ADMIN_MEMBER_CHANNELS', ['card', 'wot', 'backup', 'post', 'media', 'lock']);
 define('HUMOCO_SYNC_INDEX_CHANNELS', ['card', 'card_delta', 'wot']);
 
@@ -84,6 +84,14 @@ function notify_cfg(array $config): array {
     ];
 }
 
+function notify_encode_header_utf8(string $s): string {
+    $clean = notify_sanitize_header($s);
+    if ($clean === '' || preg_match('/[^\x20-\x7E]/', $clean) !== 1) {
+        return $clean;
+    }
+    return '=?UTF-8?B?' . base64_encode($clean) . '?=';
+}
+
 function notify_send_mail(array $ncfg, string $subject, string $body, ?string &$errOut = null): bool {
     if (!function_exists('mail')) {
         $errOut = 'PHP mail() function is disabled by this hoster';
@@ -94,8 +102,8 @@ function notify_send_mail(array $ncfg, string $subject, string $body, ?string &$
         $errOut = 'Invalid or missing notifications.admin_email';
         return false;
     }
-    $cleanSubj = notify_sanitize_header($subject);
-    $headers = "Content-Type: text/plain; charset=UTF-8\r\n";
+    $cleanSubj = notify_encode_header_utf8($subject);
+    $headers = "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n";
     if (!empty($ncfg['from_address'])) {
         $cleanFrom = notify_sanitize_header((string)$ncfg['from_address']);
         if ($cleanFrom !== '' && filter_var($cleanFrom, FILTER_VALIDATE_EMAIL) !== false) {
@@ -189,6 +197,21 @@ function notify_collect_pending(array $ncfg, array $status, array &$notifyState,
 
     $frozen = (int)($status['lock_frozen_buckets'] ?? 0);
     if ($frozen > 0) {
+        // Dedup against lock_handler.php's shutdown Self-Freeze alert timestamp.
+        $lockAlertTs = 0;
+        if (!empty($ncfg['data_dir'])) {
+            $af = $ncfg['data_dir'] . '/.locks_meta/.alert_state.json';
+            if (is_file($af)) {
+                $ad = @json_decode((string)@file_get_contents($af), true);
+                if (is_array($ad) && isset($ad['lock_self_frozen'])) {
+                    $lockAlertTs = (int)$ad['lock_self_frozen'];
+                }
+            }
+        }
+        $prevSelf = isset($notifyState['alerts']['lock_self_frozen']) ? (int)$notifyState['alerts']['lock_self_frozen'] : 0;
+        if ($lockAlertTs > $prevSelf) {
+            $notifyState['alerts']['lock_self_frozen'] = $lockAlertTs;
+        }
         $maybePush(
             'lock_self_frozen',
             $isDe ? "[KRITISCH] Postbox — {$frozen} Lock-Bucket(s) eingefroren" : "[CRITICAL] Postbox — {$frozen} lock bucket(s) self-frozen",
@@ -245,6 +268,7 @@ function notify_collect_pending(array $ncfg, array $status, array &$notifyState,
 
 function notify_maybe_schedule_shutdown(array $config, string $dataDir, array $channels, array &$state, int $maxTotalBytes, int $softLimitBytes, int $maxMembers, int $maxUserBytesLimit, int $now): bool {
     $ncfg = notify_cfg($config);
+    $ncfg['data_dir'] = $dataDir;
     if (!$ncfg['enabled'] || $ncfg['admin_email'] === '') {
         return false;
     }
@@ -396,7 +420,7 @@ if (!is_dir($dataDir)) {
     }
 }
 
-function sync_atomic_write(string $path, string $bytes): bool {
+function sync_atomic_write(string $path, string $bytes, int $mode = 0644): bool {
     $dir = dirname($path);
     if (!is_dir($dir) && !mkdir($dir, 0755, true) && !is_dir($dir)) {
         return false;
@@ -409,6 +433,9 @@ function sync_atomic_write(string $path, string $bytes): bool {
     $written = fwrite($fp, $bytes);
     $ok = ($written === strlen($bytes)) && fflush($fp) && fsync($fp);
     fclose($fp);
+    if ($ok) {
+        @chmod($tmp, $mode);
+    }
     if (!$ok || !@rename($tmp, $path)) {
         @unlink($tmp);
         return false;
@@ -1065,7 +1092,7 @@ function save_state($stateFile, array $state): bool {
     if ($encoded === false) {
         return false;
     }
-    return sync_atomic_write($stateFile, "<?php __halt_compiler(); ?>\n" . $encoded);
+    return sync_atomic_write($stateFile, "<?php __halt_compiler(); ?>\n" . $encoded, 0600);
 }
 
 function sync_save_and_respond($statusCode, $lockFp, $stateFile, array $state, $message = null, array $headers = []): never {
@@ -1073,6 +1100,7 @@ function sync_save_and_respond($statusCode, $lockFp, $stateFile, array $state, $
     if (isset($config, $dataDir, $channels, $maxTotalBytes, $softLimitBytes, $maxMembers, $maxUserBytesLimit, $now) && is_array($config) && is_array($channels)) {
         notify_maybe_schedule_shutdown($config, $dataDir, $channels, $state, $maxTotalBytes, $softLimitBytes, $maxMembers, $maxUserBytesLimit, (int)$now);
     }
+    notify_maybe_schedule_shutdown($config, $dataDir, $channels, $state, $maxTotalBytes, $softLimitBytes, $maxMembers, $maxUserBytesLimit, (int)$now);
     if (!save_state($stateFile, $state)) {
         sync_respond(500, $lockFp, 'Internal Server Error: Failed to persist state', []);
     }
@@ -1132,6 +1160,7 @@ if (!$disableRateLimit) {
     if ($rlFp === false) {
         sync_respond(500, $lockFp, 'Internal Server Error: Rate limit store failure');
     }
+    @chmod($rlFile, 0600);
     $rlSize = fstat($rlFp)['size'];
     if ($rlSize < 65564) {
         fseek($rlFp, 0);
@@ -1431,7 +1460,7 @@ function lazy_prune_slots($dataDir, array $channels, array &$state, $now) {
                         $state['used_bytes'] = max(0, $state['used_bytes'] - $oldSz);
                     } else {
                         $newRaw = sync_encode_post_db($entries);
-                        if (sync_atomic_write($file, $newRaw)) {
+                        if (sync_atomic_write($file, $newRaw, 0600)) {
                             $state['used_bytes'] = max(0, $state['used_bytes'] + (strlen($newRaw) - $oldSz));
                         }
                     }
@@ -1737,9 +1766,14 @@ $commonHeaders = [];
 
 // Load members for a channel
 function load_channel_members($configFile, $channel) {
+    global $config;
     if ($channel === 'seal') {
         $union = [];
+        $lockEnabled = is_array($config ?? null) && !empty($config['lock']['enabled']);
         foreach (HUMOCO_SYNC_ADMIN_MEMBER_CHANNELS as $baseCh) {
+            if ($baseCh === 'lock' && !$lockEnabled) {
+                continue;
+            }
             foreach (load_channel_members($configFile, $baseCh) as $pk) {
                 $union[$pk] = true;
             }
@@ -2069,7 +2103,7 @@ if ($method === 'PUT' && isset($_GET['members']) && empty(array_diff(array_keys(
 
     $membersFile = dirname($configFile) . DIRECTORY_SEPARATOR . 'members.' . $channel . '.php';
     $membersJson = json_encode(['pubkeys' => $newMemberPubkeys], JSON_UNESCAPED_SLASHES);
-    if ($membersJson === false || !sync_atomic_write($membersFile, "<?php __halt_compiler(); ?>\n" . $membersJson)) {
+    if ($membersJson === false || !sync_atomic_write($membersFile, "<?php __halt_compiler(); ?>\n" . $membersJson, 0600)) {
         sync_save_and_respond(500, $lockFp, $stateFile, $state, 'Internal Server Error: Failed to write members file', $commonHeaders);
     }
 
@@ -2470,16 +2504,31 @@ if ($method === 'POST' && isset($_GET['admin_test_mail']) && count($_GET) === 1)
     if (!$ncfg['enabled']) {
         sync_respond_json_error(400, $lockFp, $stateFile, $state, 'Notifications are disabled in configuration', $commonHeaders);
     }
+    if ($ncfg['admin_email'] === '') {
+        sync_respond_json_error(400, $lockFp, $stateFile, $state, 'Invalid or missing notifications.admin_email', $commonHeaders);
+    }
     $statusData = build_admin_status_payload($dataDir, $channels, $state, $maxTotalBytes, $softLimitBytes, $maxMembers, $maxUserBytesLimit, $config);
     [, $body] = notify_build_report($ncfg, $statusData, 'TEST', $now);
     $subj = ($ncfg['language'] === 'de')
         ? '[TEST] Human Money Postbox — Benachrichtigungstest erfolgreich'
         : '[TEST] Human Money Postbox — notification test succeeded';
+    // Persist consumed nonce and release global .lock before synchronous mail().
+    if (!save_state($stateFile, $state)) {
+        sync_respond_json_error(500, $lockFp, $stateFile, $state, 'Internal Server Error: Failed to persist state', $commonHeaders);
+    }
+    if ($lockFp !== null && is_resource($lockFp)) {
+        flock($lockFp, LOCK_UN);
+        fclose($lockFp);
+        $lockFp = null;
+    }
     $mailErr = null;
     if (!notify_send_mail($ncfg, $subj, $body, $mailErr)) {
-        sync_respond_json_error(502, $lockFp, $stateFile, $state, $mailErr ?? 'Failed to send test email', $commonHeaders);
+        sync_respond(502, null, json_encode(['error' => $mailErr ?? 'Failed to send test email'], JSON_UNESCAPED_SLASHES) . "\n", array_merge($commonHeaders, [
+            'Content-Type'  => 'application/json; charset=utf-8',
+            'Cache-Control' => 'no-store',
+        ]));
     }
-    sync_save_and_respond(200, $lockFp, $stateFile, $state, json_encode([
+    sync_respond(200, null, json_encode([
         'status' => 'ok',
         'detail' => 'Sent via PHP mail()',
     ], JSON_UNESCAPED_SLASHES), array_merge($commonHeaders, [
@@ -2771,6 +2820,7 @@ if ($method === 'PUT' && empty($_GET)) {
             'mtime' => $now,
         ];
         $state['used_bytes'] = max(0, $state['used_bytes'] + $delta);
+        notify_maybe_schedule_shutdown($config, $dataDir, $channels, $state, $maxTotalBytes, $softLimitBytes, $maxMembers, $maxUserBytesLimit, (int)$now);
         if (!save_state($stateFile, $state)) {
             sync_respond(500, $lockFp, 'Internal Server Error: Failed to persist state', $commonHeaders);
         }
@@ -2892,6 +2942,7 @@ if ($method === 'PUT' && empty($_GET)) {
 
     $state['used_bytes'] = max(0, $state['used_bytes'] + ($newSize - $oldSize - $actualCompanionReclaimed));
     rebuild_index($dataDir, $channels);
+    notify_maybe_schedule_shutdown($config, $dataDir, $channels, $state, $maxTotalBytes, $softLimitBytes, $maxMembers, $maxUserBytesLimit, (int)$now);
     if (!save_state($stateFile, $state)) {
         sync_respond(500, $lockFp, 'Internal Server Error: Failed to persist state', $commonHeaders);
     }
@@ -3303,7 +3354,7 @@ if ($method === 'PUT' && isset($_GET['post_acl']) && count($_GET) === 1) {
         }
     }
 
-    if (!sync_atomic_write($aclPath, $aclFileContent)) {
+    if (!sync_atomic_write($aclPath, $aclFileContent, 0600)) {
         sync_respond_json_error(500, $lockFp, $stateFile, $state, 'Failed to persist post_acl', $commonHeaders);
     }
     $state['used_bytes'] = max(0, $state['used_bytes'] + $deltaAcl);
@@ -3475,7 +3526,7 @@ if ($method === 'POST' && isset($_GET['post_deposit'], $_GET['slot']) && count($
                         $state['used_bytes'] = max(0, $state['used_bytes'] - $oldFileBytes);
                     } else {
                         $enc = sync_encode_post_db($entries);
-                        if (sync_atomic_write($inboxFile, $enc)) {
+                        if (sync_atomic_write($inboxFile, $enc, 0600)) {
                             $state['used_bytes'] = max(0, $state['used_bytes'] + (strlen($enc) - $oldFileBytes));
                         }
                     }
@@ -3552,7 +3603,7 @@ if ($method === 'POST' && isset($_GET['post_deposit'], $_GET['slot']) && count($
             }
         }
 
-        if (!sync_atomic_write($inboxFile, $encoded)) {
+        if (!sync_atomic_write($inboxFile, $encoded, 0600)) {
             return ['status' => 500, 'error' => 'Failed to persist post inbox'];
         }
         $state['used_bytes'] = max(0, $state['used_bytes'] + $deltaBytes);
@@ -3640,6 +3691,7 @@ if ($method === 'GET' && isset($_GET['post_inbox']) && count($_GET) === 1) {
         }
     }
 
+    notify_maybe_schedule_shutdown($config, $dataDir, $channels, $state, $maxTotalBytes, $softLimitBytes, $maxMembers, $maxUserBytesLimit, (int)$now);
     if (!save_state($stateFile, $state)) {
         sync_respond(500, $lockFp, 'Internal Server Error: Failed to persist state', []);
     }
@@ -3737,7 +3789,7 @@ if ($method === 'POST' && isset($_GET['post_ack']) && count($_GET) === 1) {
             $state['used_bytes'] = max(0, $state['used_bytes'] - $oldBytes);
         } elseif ($acked > 0 || $pruned) {
             $encoded = sync_encode_post_db($kept);
-            if (!sync_atomic_write($inboxFile, $encoded)) {
+            if (!sync_atomic_write($inboxFile, $encoded, 0600)) {
                 return ['status' => 500, 'error' => 'Failed to persist post inbox'];
             }
             $state['used_bytes'] = max(0, $state['used_bytes'] + (strlen($encoded) - $oldBytes));

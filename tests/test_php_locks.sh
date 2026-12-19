@@ -790,6 +790,52 @@ assert_contains "$(cat "$TMP_DIR/h2_batch3_r.json")" 'Lock inode budget exhauste
 php -r '$a=json_decode(file_get_contents($argv[1]),true); $b=json_decode(file_get_contents($argv[2]),true); $a["entries"]=array_merge($a["entries"],$b["entries"]); file_put_contents($argv[3],json_encode($a));' "$TMP_DIR/h2_seq0.json" "$TMP_DIR/h2_c1.json" "$TMP_DIR/h2_batch2.json"
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/h2_batch2.json" "${H2_URL}/sync.php?lock")" "200" "PHP batch of 2 entries succeeds at exact max_inodes=2 boundary"
 
+# 4. Private PHP-internal files are chmod 0600 while public static lock files remain 0644
+assert_eq "$(stat -c '%a' "${H2_DOC}/postbox_data/.lock_key.php")" "600" "PHP .lock_key.php is 0600"
+assert_eq "$(stat -c '%a' "${H2_DOC}/.state.php")" "600" "PHP .state.php is 0600"
+LOCK_FILE_MODE="$(find "${H2_DOC}/postbox_data/locks" -name '*.lock' -print -quit | xargs stat -c '%a')"
+assert_eq "$LOCK_FILE_MODE" "644" "Public static .lock files stay 0644"
+
+# 5. Crash-orphan .lock adoption on ConflictSeen updates bucket metadata & write_seq
+ORPH_BKT="$(python3 -c "import json; print(json.load(open('${TMP_DIR}/h2_seq0.json'))['bucket'])")"
+ORPH_META="${H2_DOC}/postbox_data/.locks_meta/buckets/${ORPH_BKT}.json"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$H2_LP" --admin-pub "$H2_ADMIN_PK" --admin-sk "$H2_ADMIN_SK" --quarter "$H2_MAX_Q" --ticket-json "$TMP_DIR/h2_tkt_ok.json" --anchor-tag "h-inodes" --variant "race:0" > "$TMP_DIR/h2_r0.json"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$H2_LP" --admin-pub "$H2_ADMIN_PK" --admin-sk "$H2_ADMIN_SK" --quarter "$H2_MAX_Q" --ticket-json "$TMP_DIR/h2_tkt_ok.json" --anchor-tag "h-inodes" --variant "race:1" > "$TMP_DIR/h2_r1.json"
+# Reset used_inodes.txt BEFORE race:0 so max_inodes=2 allows setting up the crash-orphan entry cleanly
+# (simulate a fresh bucket where race:0 .lock exists on disk while bucket JSON & used_inodes.txt were not updated).
+printf '0' > "${H2_DOC}/postbox_data/.locks_meta/used_inodes.txt"
+rm -f "${H2_DOC}/postbox_data/locks"/*/"${ORPH_BKT}"/*.lock
+python3 -c "
+import json, hashlib, struct
+p = '${ORPH_META}'
+b = json.load(open(p))
+b['write_seq'] = 0
+b['slots'] = {}
+b['output_claims'] = {}
+q = int(b['retain_until_quarter'])
+b['bucket_head'] = hashlib.sha256(b'HUMOCO_BUCKET_INIT_V1' + bytes.fromhex('${ORPH_BKT}') + struct.pack('<H', q)).hexdigest()
+json.dump(b, open(p, 'w'))
+"
+H2_R0_CODE="$(curl -sS -o "$TMP_DIR/h2_r0_resp.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/h2_r0.json" "${H2_URL}/sync.php?lock")"
+assert_eq "$H2_R0_CODE" "200" "Setup race:0 committed before simulated crash"
+printf '0' > "${H2_DOC}/postbox_data/.locks_meta/used_inodes.txt"
+python3 -c "
+import json, hashlib, struct
+p = '${ORPH_META}'
+b = json.load(open(p))
+b['write_seq'] = 0
+b['slots'] = {}
+b['output_claims'] = {}
+q = int(b['retain_until_quarter'])
+b['bucket_head'] = hashlib.sha256(b'HUMOCO_BUCKET_INIT_V1' + bytes.fromhex('${ORPH_BKT}') + struct.pack('<H', q)).hexdigest()
+json.dump(b, open(p, 'w'))
+"
+ORPH_RESP="$(curl -sS -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/h2_r1.json" "${H2_URL}/sync.php?lock")"
+assert_contains "$ORPH_RESP" '"status":"conflict"' "Competing entry against crash-orphan .lock returns ConflictSeen"
+assert_contains "$ORPH_RESP" '"write_seq":1' "ConflictSeen adopts crash-orphan .lock at write_seq=1"
+ORPH_META_SEQ="$(python3 -c "import json; b=json.load(open('${ORPH_META}')); print(b['write_seq'], len(b['slots']))")"
+assert_eq "$ORPH_META_SEQ" "1 1" "Bucket JSON persists adopted crash-orphan .lock after ConflictSeen"
+
 stop_php_server
 
 echo ""

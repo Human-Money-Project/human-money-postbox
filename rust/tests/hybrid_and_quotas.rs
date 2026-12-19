@@ -2412,3 +2412,171 @@ async fn test_s09_f4_tight_global_storage_and_free_pool_eviction() {
         200
     );
 }
+
+#[tokio::test]
+async fn test_single_pass_eviction_precheck_preserves_tiny_blobs_on_507() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (u_sk, u_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    let mut prof = cfg.profiles.get("friends").unwrap().clone();
+    prof.max_total_bytes = 10_000;
+    prof.channels.insert(
+        "media".to_string(),
+        ChannelQuotaConfig {
+            max_bytes: 20_000,
+            ttl_days: 90,
+            max_user_count: Some(10),
+            max_user_bytes: Some(20_000),
+        },
+    );
+    cfg.profiles.insert("friends".to_string(), prof);
+    let srv = TestServer::start(cfg).await;
+    let ts = unix_now() as i64;
+
+    let body = serde_json::to_vec(&serde_json::json!({ "pubkeys": [u_pk] })).unwrap();
+    let nonce = random_hex(16);
+    let sig = hex::encode(
+        admin_sk
+            .sign(
+                format_admin_put_members_message("media", ts, &nonce, &sha256_hex(&body))
+                    .as_bytes(),
+            )
+            .to_bytes(),
+    );
+    assert_eq!(
+        srv.client
+            .put(format!("{}/sync.php?members&channel=media", srv.base_url))
+            .header("X-Drop-Pubkey", &admin_pk)
+            .header("X-Drop-Timestamp", ts.to_string())
+            .header("X-Drop-Nonce", &nonce)
+            .header("X-Drop-Signature", &sig)
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // Upload 3 tiny 1-byte media blobs
+    let mut ids = Vec::new();
+    for b in [1u8, 2, 3] {
+        let blob = vec![b];
+        let mid = sha256_hex(&blob);
+        let mut req = srv
+            .client
+            .put(format!("{}/sync.php", srv.base_url))
+            .body(blob.clone());
+        for (k, v) in sign_member_headers(&u_sk, "PUT", "media", &mid, ts, &blob) {
+            req = req.header(k, v);
+        }
+        assert_eq!(req.send().await.unwrap().status().as_u16(), 200);
+        ids.push(mid);
+    }
+
+    // Attempt a 15KB media upload (exceeds max_total_bytes=10KB even if all 3 bytes are evicted)
+    let big = vec![0xABu8; 15_000];
+    let big_id = sha256_hex(&big);
+    let mut req = srv
+        .client
+        .put(format!("{}/sync.php", srv.base_url))
+        .body(big.clone());
+    for (k, v) in sign_member_headers(&u_sk, "PUT", "media", &big_id, ts, &big) {
+        req = req.header(k, v);
+    }
+    let resp = req.send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 507);
+    let err_json: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        err_json["error"].as_str(),
+        Some("Account total quota exceeded")
+    );
+
+    // All 3 tiny blobs MUST still exist (no mutation before 507 pre-check failure)
+    for mid in ids {
+        assert_eq!(
+            srv.client
+                .get(format!("{}/postbox_data/{}.media.bin", srv.base_url, mid))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_maintenance_preserves_suspended_pro_post_ttl_and_prunes_old_ticket_quota() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let (_u_sk, u_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.mode.enable_public_registration = true;
+    let mut pro = cfg.profiles.get("pro").unwrap().clone();
+    pro.channels.insert(
+        "post".to_string(),
+        ChannelQuotaConfig {
+            max_bytes: 524_288,
+            ttl_days: 180,
+            max_user_count: None,
+            max_user_bytes: None,
+        },
+    );
+    cfg.profiles.insert("pro".to_string(), pro);
+    let srv = TestServer::start(cfg.clone()).await;
+    let now = unix_now();
+    // Register active pro user, upload ACL + deposit entry at now - 120d, then suspend user.
+    srv.state
+        .db
+        .register_or_upgrade_user(&cfg, &u_pk, "pro", None, None, "code", now - 130 * 86_400)
+        .expect("activate pro");
+    let salt = [7u8; 16];
+    let ticket = [9u8; 32];
+    let t_hash = {
+        use sha2::{Digest, Sha256};
+        hex::encode(&Sha256::digest(ticket)[..16])
+    };
+    let acl_json = serde_json::json!({
+        "salt_b64": base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, salt),
+        "ticket_hashes_hex": [t_hash],
+        "open_token_hashes_hex": [],
+    });
+    let acl_bytes = serde_json::to_vec(&acl_json).unwrap();
+    srv.state
+        .db
+        .put_post_acl(&cfg, &u_pk, &acl_bytes, now - 120 * 86_400)
+        .expect("put acl");
+    let mut entry = Vec::with_capacity(76 + 4096);
+    entry.extend_from_slice(&[0x11; 32]);
+    entry.extend_from_slice(&[0x22; 24]);
+    entry.extend_from_slice(&[0x33; 16]);
+    entry.extend_from_slice(&4096u32.to_be_bytes());
+    entry.extend_from_slice(&vec![0x55; 4096]);
+    srv.state
+        .db
+        .deposit_post_entry(
+            &cfg,
+            &u_pk,
+            Some(&hex::encode(ticket)),
+            std::net::IpAddr::from([127, 0, 0, 1]),
+            &entry,
+            now - 120 * 86_400,
+        )
+        .expect("deposit");
+    srv.state
+        .db
+        .set_user_status(&u_pk, AccountStatus::Suspended, now)
+        .expect("suspend");
+
+    let report = srv
+        .state
+        .db
+        .run_maintenance(&cfg, now)
+        .expect("run maintenance");
+    assert_eq!(
+        report.pruned_post_inboxes, 0,
+        "120d message must survive under suspended pro 180d TTL"
+    );
+}

@@ -435,22 +435,36 @@ async fn register_page(State(state): State<AppState>, Query(q): Query<RegisterQu
 
     let key_for_forms = clean_key.as_deref().unwrap_or("");
     let esc_key = escape_html(key_for_forms);
-
-    // Email Double-Opt-In Card
-    if state.config.gate_enabled("email") {
-        let store_contact = state
-            .config
-            .profiles
-            .get(&state.config.mode.default_public_profile)
-            .is_some_and(|p| p.store_contact_email);
-        let pii_note = if store_contact {
-            "Email is stored encrypted for account management."
+    let revocation_opt = state.db.get_revocation().ok().flatten();
+    if let Some(ref rev) = revocation_opt {
+        let status_label = if now >= rev.effective_at {
+            "Service Retired"
         } else {
-            "Zero-PII GDPR Privacy: your email address is NOT saved on disk. Only a keyed HMAC-SHA256 hash is kept to prevent duplicate free registrations and verify self-deletion."
+            "Service Draining"
         };
         let _ = write!(
             body,
-            r#"<div class="card">
+            r#"<div class="alert warn"><strong>{status_label}:</strong> New registrations are closed. Effective <code>{}</code>. Existing accounts may still check status or request GDPR deletion below.</div>"#,
+            escape_html(&format_utc_timestamp(rev.effective_at)),
+        );
+    }
+
+    if revocation_opt.is_none() {
+        // Email Double-Opt-In Card
+        if state.config.gate_enabled("email") {
+            let store_contact = state
+                .config
+                .profiles
+                .get(&state.config.mode.default_public_profile)
+                .is_some_and(|p| p.store_contact_email);
+            let pii_note = if store_contact {
+                "Email is stored encrypted for account management."
+            } else {
+                "Zero-PII GDPR Privacy: your email address is NOT saved on disk. Only a keyed HMAC-SHA256 hash is kept to prevent duplicate free registrations and verify self-deletion."
+            };
+            let _ = write!(
+                body,
+                r#"<div class="card">
             <h2>Activate Free Tier via Email Verification</h2>
             <p class="muted">{pii_note}</p>
             <form method="POST" action="{reg_base}/email">
@@ -460,17 +474,17 @@ async fn register_page(State(state): State<AppState>, Query(q): Query<RegisterQu
               <input type="email" name="email" placeholder="you@example.org" required>
               <button type="submit">Send Confirmation Link</button>
             </form></div>"#,
-            pii_note = pii_note,
-            reg_base = escape_html(&reg_base),
-            esc_key = esc_key
-        );
-    }
+                pii_note = pii_note,
+                reg_base = escape_html(&reg_base),
+                esc_key = esc_key
+            );
+        }
 
-    // Redeem Code Card (Invite or Paid Upgrade)
-    if state.config.gate_enabled("code") {
-        let _ = write!(
-            body,
-            r#"<div class="card">
+        // Redeem Code Card (Invite or Paid Upgrade)
+        if state.config.gate_enabled("code") {
+            let _ = write!(
+                body,
+                r#"<div class="card">
             <h2>Activate or Upgrade with Redeem Code</h2>
             <p class="muted">Enter an Invite Code or Supporter Pro Upgrade Code.</p>
             <form method="POST" action="{reg_base}/redeem">
@@ -480,18 +494,18 @@ async fn register_page(State(state): State<AppState>, Query(q): Query<RegisterQu
               <input name="code" placeholder="PRO-XXXXXX-XXXXXX" required>
               <button type="submit">Redeem Code</button>
             </form></div>"#,
-            reg_base = escape_html(&reg_base),
-            esc_key = esc_key
-        );
-    }
+                reg_base = escape_html(&reg_base),
+                esc_key = esc_key
+            );
+        }
 
-    // PoW Gate Card
-    if state.config.gate_enabled("pow") && !key_for_forms.is_empty() {
-        let difficulty = state.config.security.pow_difficulty_bits;
-        let challenge = create_pow_challenge(state.db.pepper(), key_for_forms, difficulty, now);
-        let _ = write!(
-            body,
-            r#"<div class="card">
+        // PoW Gate Card
+        if state.config.gate_enabled("pow") && !key_for_forms.is_empty() {
+            let difficulty = state.config.security.pow_difficulty_bits;
+            let challenge = create_pow_challenge(state.db.pepper(), key_for_forms, difficulty, now);
+            let _ = write!(
+                body,
+                r#"<div class="card">
             <h2>Activate via Browser Proof-of-Work ({difficulty} bits)</h2>
             <p class="muted">Spam protection without sharing an email address.</p>
             <form id="powForm" method="POST" action="{reg_base}/pow">
@@ -535,18 +549,18 @@ async fn register_page(State(state): State<AppState>, Query(q): Query<RegisterQu
               }});
             }})();
             </script></div>"#,
-            difficulty = difficulty,
-            reg_base = escape_html(&reg_base),
-            esc_key = esc_key,
-            challenge = escape_html(&challenge)
-        );
-    }
+                difficulty = difficulty,
+                reg_base = escape_html(&reg_base),
+                esc_key = esc_key,
+                challenge = escape_html(&challenge)
+            );
+        }
 
-    // Open Registration Card
-    if state.config.gate_enabled("open") {
-        let _ = write!(
-            body,
-            r#"<div class="card">
+        // Open Registration Card
+        if state.config.gate_enabled("open") {
+            let _ = write!(
+                body,
+                r#"<div class="card">
             <h2>Instant Activation (Open Registration)</h2>
             <p class="muted">Subject to daily subnet rate limits.</p>
             <form method="POST" action="{reg_base}/open">
@@ -554,10 +568,11 @@ async fn register_page(State(state): State<AppState>, Query(q): Query<RegisterQu
               <input name="pubkey" value="{esc_key}" placeholder="64-hex pubkey" required>
               <button type="submit">Activate Key Now</button>
             </form></div>"#,
-            reg_base = escape_html(&reg_base),
-            esc_key = esc_key
-        );
-    }
+                reg_base = escape_html(&reg_base),
+                esc_key = esc_key
+            );
+        }
+    } // end if revocation_opt.is_none()
 
     // Verified Self-Deletion Card (GDPR Art. 17)
     let _ = write!(
@@ -730,6 +745,9 @@ async fn register_confirm(State(state): State<AppState>, Query(q): Query<TokenQu
     if !state.config.mode.enable_public_registration {
         return Redirect::to(&root_path).into_response();
     }
+    if let Some(resp) = reject_if_revoked_registration(&state, false) {
+        return resp;
+    }
     if !state.config.gate_enabled("email") {
         return Redirect::to(&format!("{}?err=Email+registration+disabled", reg_base))
             .into_response();
@@ -796,6 +814,9 @@ async fn register_confirm_post(
     };
     if !state.config.mode.enable_public_registration {
         return Redirect::to(&root_path).into_response();
+    }
+    if let Some(resp) = reject_if_revoked_registration(&state, false) {
+        return resp;
     }
     if !state.config.gate_enabled("email") {
         return Redirect::to(&format!("{}?err=Email+registration+disabled", reg_base))
@@ -1206,6 +1227,8 @@ struct DeleteRequestForm {
 
 async fn register_delete_request(
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     Form(form): Form<DeleteRequestForm>,
 ) -> Response {
     let reg_base = register_path_with_prefix(&state.config);
@@ -1219,6 +1242,21 @@ async fn register_delete_request(
         ))
         .into_response();
     };
+
+    let client_ip = extract_client_ip(
+        peer.map(|ConnectInfo(s)| s),
+        &headers,
+        state.config.server.trusted_proxy_hops,
+    );
+    if !state.rate_limiter.allow_delete_request(client_ip, &pubkey) {
+        return Redirect::to(&format!(
+            "{}?key={}&err={}",
+            reg_base,
+            pubkey,
+            url_encode("Too many deletion requests. Please wait a few minutes and try again.")
+        ))
+        .into_response();
+    }
 
     let candidate_hmac = hmac_email(state.db.pepper(), &canon_email);
     if let Ok(Some(rec)) = state.db.get_registered_user(&pubkey) {
@@ -1242,16 +1280,18 @@ async fn register_delete_request(
                 "Hello,\n\nSomeone requested permanent deletion of your Human Money Postbox account and encrypted blobs for key:\n{}\n\nClick to permanently delete:\n{}\n\nIf you did not request this, ignore this email.\n",
                 pubkey, del_link
             );
-            let _ = state
-                .send_mail_tracked(
-                    form.email.trim(),
-                    &format!(
-                        "{} — Confirm Account Deletion",
-                        state.config.mode.service_name
-                    ),
-                    &mail_body,
-                )
-                .await;
+            let subject = format!(
+                "{} — Confirm Account Deletion",
+                state.config.mode.service_name
+            );
+            let recipient = form.email.trim().to_string();
+            let state_bg = state.clone();
+            // Dispatch asynchronously so response timing never reveals email<->pubkey matches.
+            tokio::spawn(async move {
+                let _ = state_bg
+                    .send_mail_tracked(&recipient, &subject, &mail_body)
+                    .await;
+            });
         }
     }
 

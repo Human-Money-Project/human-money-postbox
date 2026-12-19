@@ -754,16 +754,17 @@ pub async fn send_webhook(
     let port = url
         .port_or_known_default()
         .unwrap_or(if use_tls { 443 } else { 80 });
+    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
     let host_header = if (use_tls && port == 443) || (!use_tls && port == 80) {
-        if host.contains(':') {
-            format!("[{}]", host)
+        if clean_host.contains(':') {
+            format!("[{}]", clean_host)
         } else {
-            host.to_string()
+            clean_host.to_string()
         }
-    } else if host.contains(':') {
-        format!("[{}]:{}", host, port)
+    } else if clean_host.contains(':') {
+        format!("[{}]:{}", clean_host, port)
     } else {
-        format!("{}:{}", host, port)
+        format!("{}:{}", clean_host, port)
     };
     let mut path_and_query = url.path().to_string();
     if path_and_query.is_empty() {
@@ -784,7 +785,10 @@ pub async fn send_webhook(
     );
     if let Some(t) = payload.extra_title.as_deref() {
         if !t.is_empty() {
-            req.push_str(&format!("Title: {}\r\n", t));
+            req.push_str(&format!(
+                "Title: {}\r\n",
+                crate::mailer::encode_rfc2047_utf8(t)
+            ));
         }
     }
     let token = bearer_token.trim();
@@ -797,7 +801,6 @@ pub async fn send_webhook(
     req.push_str("\r\n");
     req.push_str(&payload.body);
 
-    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
     let connect_addr = if clean_host.contains(':') {
         format!("[{}]:{}", clean_host, port)
     } else {
@@ -892,26 +895,34 @@ fn parse_http_status_code(raw: &[u8]) -> Result<(), String> {
     }
 }
 
+struct DispatchOutcome {
+    sent_via: Vec<String>,
+    errors: Vec<String>,
+}
+
 async fn dispatch_to_channels(
     state: &AppState,
     subject: &str,
     body: &str,
     now_secs: u64,
-) -> Result<Vec<String>, String> {
+) -> DispatchOutcome {
     let ncfg = &state.config.notifications;
     let admin_email = ncfg.admin_email.trim();
     let webhook_url = ncfg.webhook_url.trim();
     if admin_email.is_empty() && webhook_url.is_empty() {
-        return Err("No notification target configured (set notifications.admin_email and/or notifications.webhook_url)".to_string());
+        return DispatchOutcome {
+            sent_via: Vec::new(),
+            errors: vec!["No notification target configured (set notifications.admin_email and/or notifications.webhook_url)".to_string()],
+        };
     }
 
     let mut sent_via = Vec::new();
-    let mut errs = Vec::new();
+    let mut errors = Vec::new();
 
     if !admin_email.is_empty() {
         match state.send_mail_tracked(admin_email, subject, body).await {
             Ok(()) => sent_via.push("email".to_string()),
-            Err(e) => errs.push(format!("email: {}", e)),
+            Err(e) => errors.push(format!("email: {}", e)),
         }
     }
     if !webhook_url.is_empty() {
@@ -929,16 +940,12 @@ async fn dispatch_to_channels(
             Ok(()) => sent_via.push(format!("webhook({})", ncfg.webhook_format)),
             Err(e) => {
                 state.metrics.inc_mail_failure();
-                errs.push(format!("webhook: {}", e));
+                errors.push(format!("webhook: {}", e));
             }
         }
     }
 
-    if errs.is_empty() {
-        Ok(sent_via)
-    } else {
-        Err(errs.join("; "))
-    }
+    DispatchOutcome { sent_via, errors }
 }
 
 /// Evaluates and sends any due operator alerts or periodic reports.
@@ -946,7 +953,7 @@ pub async fn run_notification_pass(state: &AppState, now_secs: u64) {
     if !state.config.notifications.enabled {
         return;
     }
-    let snapshot = match state.collect_ops_snapshot(now_secs) {
+    let snapshot = match state.collect_ops_snapshot_async(now_secs).await {
         Ok(s) => s,
         Err(e) => {
             warn!(error = %e, "Failed to collect status snapshot for notifications");
@@ -969,37 +976,44 @@ pub async fn run_notification_pass(state: &AppState, now_secs: u64) {
     let mut dirty = eval.state_changed;
 
     for notif in eval.notifications {
-        match dispatch_to_channels(state, &notif.subject, &notif.body, now_secs).await {
-            Ok(via) => {
-                info!(via = %via.join(","), subject = %notif.subject, "Operator notification sent");
-                nstate.last_sent_at = Some(now_secs);
+        let out = dispatch_to_channels(state, &notif.subject, &notif.body, now_secs).await;
+        if !out.sent_via.is_empty() {
+            // Advance cooldown/period as soon as >= 1 channel succeeded so a broken secondary
+            // channel cannot spam the healthy channel every 6h; still surface partial errors.
+            info!(via = %out.sent_via.join(","), subject = %notif.subject, "Operator notification sent");
+            nstate.last_sent_at = Some(now_secs);
+            if out.errors.is_empty() {
                 nstate.last_error = None;
-                match notif.kind {
-                    NotificationKind::Alert { key, .. } => {
-                        nstate.last_alert_sent.insert(key.clone(), now_secs);
-                        nstate.last_alert_failed.remove(&key);
-                    }
-                    NotificationKind::Report { period } => {
-                        nstate.last_report_period = Some(period);
-                        nstate.last_report_sent_at = Some(now_secs);
-                        nstate.last_report_failed_at = None;
-                    }
-                }
-                dirty = true;
+            } else {
+                let err_msg = out.errors.join("; ");
+                warn!(error = %err_msg, subject = %notif.subject, "Partial operator notification failure");
+                nstate.last_error = Some(err_msg);
             }
-            Err(err) => {
-                warn!(error = %err, subject = %notif.subject, "Operator notification delivery failed");
-                nstate.last_error = Some(err);
-                match notif.kind {
-                    NotificationKind::Alert { key, .. } => {
-                        nstate.last_alert_failed.insert(key, now_secs);
-                    }
-                    NotificationKind::Report { .. } => {
-                        nstate.last_report_failed_at = Some(now_secs);
-                    }
+            match notif.kind {
+                NotificationKind::Alert { key, .. } => {
+                    nstate.last_alert_sent.insert(key.clone(), now_secs);
+                    nstate.last_alert_failed.remove(&key);
                 }
-                dirty = true;
+                NotificationKind::Report { period } => {
+                    nstate.last_report_period = Some(period);
+                    nstate.last_report_sent_at = Some(now_secs);
+                    nstate.last_report_failed_at = None;
+                }
             }
+            dirty = true;
+        } else {
+            let err_msg = out.errors.join("; ");
+            warn!(error = %err_msg, subject = %notif.subject, "Operator notification delivery failed");
+            nstate.last_error = Some(err_msg);
+            match notif.kind {
+                NotificationKind::Alert { key, .. } => {
+                    nstate.last_alert_failed.insert(key, now_secs);
+                }
+                NotificationKind::Report { .. } => {
+                    nstate.last_report_failed_at = Some(now_secs);
+                }
+            }
+            dirty = true;
         }
     }
 
@@ -1014,7 +1028,8 @@ pub async fn run_notification_pass(state: &AppState, now_secs: u64) {
 pub async fn send_test_notification(state: &AppState) -> Result<String, String> {
     let now = unix_now();
     let snapshot = state
-        .collect_ops_snapshot(now)
+        .collect_ops_snapshot_async(now)
+        .await
         .map_err(|e| format!("Failed to collect stats: {}", e))?;
     let ops = snapshot
         .ops
@@ -1032,20 +1047,24 @@ pub async fn send_test_notification(state: &AppState) -> Result<String, String> 
             state.config.mode.service_name
         )
     };
-    let via = dispatch_to_channels(state, &subj, &report_body, now).await;
+    let out = dispatch_to_channels(state, &subj, &report_body, now).await;
     if let Ok(mut nstate) = state.db.load_notification_state() {
-        match &via {
-            Ok(_) => {
+        if out.errors.is_empty() {
+            nstate.last_sent_at = Some(now);
+            nstate.last_error = None;
+        } else {
+            if !out.sent_via.is_empty() {
                 nstate.last_sent_at = Some(now);
-                nstate.last_error = None;
             }
-            Err(e) => {
-                nstate.last_error = Some(e.clone());
-            }
+            nstate.last_error = Some(out.errors.join("; "));
         }
         let _ = state.db.save_notification_state(&nstate);
     }
-    via.map(|v| format!("Sent via {}", v.join(", ")))
+    if out.errors.is_empty() {
+        Ok(format!("Sent via {}", out.sent_via.join(", ")))
+    } else {
+        Err(out.errors.join("; "))
+    }
 }
 
 #[cfg(test)]
