@@ -1,6 +1,6 @@
 [package]
 name = "human-money-postbox"
-version = "0.4.6"
+version = "0.4.7"
 edition = "2021"
 license = "Apache-2.0"
 description = "High-performance Hybrid Rust Postbox Server for Human Money (wire-compatible with human-money-postbox PHP)"

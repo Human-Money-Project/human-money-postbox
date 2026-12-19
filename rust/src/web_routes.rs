@@ -177,17 +177,46 @@ pub(crate) fn layout_html_with_width(
     body: &str,
     max_width_px: u32,
 ) -> String {
+    layout_html_with_lang(
+        title,
+        service_name,
+        operator_contact,
+        body,
+        max_width_px,
+        false,
+    )
+}
+
+pub(crate) fn layout_html_with_lang(
+    title: &str,
+    service_name: &str,
+    operator_contact: &str,
+    body: &str,
+    max_width_px: u32,
+    is_de: bool,
+) -> String {
     let contact_html = if operator_contact.trim().is_empty() {
         String::new()
+    } else if is_de {
+        format!(
+            " | Kontakt: <code>{}</code>",
+            escape_html(operator_contact.trim())
+        )
     } else {
         format!(
             " | Contact: <code>{}</code>",
             escape_html(operator_contact.trim())
         )
     };
+    let html_lang = if is_de { "de" } else { "en" };
+    let footer_tagline = if is_de {
+        "Human Money Postbox &mdash; Verschlüsseltes Zero-Knowledge-Postfach"
+    } else {
+        "Human Money Postbox &mdash; Encrypted Zero-Knowledge Relay"
+    };
     format!(
         r#"<!doctype html>
-<html lang="en">
+<html lang="{html_lang}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -239,13 +268,15 @@ pub(crate) fn layout_html_with_width(
 <div class="wrap">
   <header><h1>{svc}</h1></header>
   <main>{body}</main>
-  <footer class="footer">Human Money Postbox &mdash; Encrypted Zero-Knowledge Relay{contact_html}</footer>
+  <footer class="footer">{footer_tagline}{contact_html}</footer>
 </div>
 </body>
 </html>"#,
+        html_lang = html_lang,
         title = escape_html(title),
         svc = escape_html(service_name),
         body = body,
+        footer_tagline = footer_tagline,
         contact_html = contact_html,
         max_width_px = max_width_px
     )
@@ -387,11 +418,13 @@ async fn register_page(
         } else {
             r#"<div class="card"><span class="badge warn">Private Host</span><p class="muted" style="margin-top:.75rem;">Public self-registration is disabled on this server.</p></div>"#
         };
-        let html = layout_html(
+        let html = layout_html_with_lang(
             title,
             &state.config.mode.service_name,
             &state.config.mode.operator_contact,
             body,
+            860,
+            is_de,
         );
         return html_response(StatusCode::FORBIDDEN, html);
     }
@@ -411,9 +444,9 @@ async fn register_page(
         r#"<div style="text-align:right;margin-bottom:.75rem;font-size:.9rem;"><a href="{reg_base}?{key_qs}lang=de" style="color:{de_col};font-weight:{de_w};text-decoration:none;">DE</a> &nbsp;|&nbsp; <a href="{reg_base}?{key_qs}lang=en" style="color:{en_col};font-weight:{en_w};text-decoration:none;">EN</a></div>"#,
         reg_base = escape_html(&reg_base),
         key_qs = key_qs,
-        de_col = if is_de { "#111827" } else { "#6b7280" },
+        de_col = if is_de { "var(--text)" } else { "var(--muted)" },
         de_w = if is_de { "700" } else { "400" },
-        en_col = if is_de { "#6b7280" } else { "#111827" },
+        en_col = if is_de { "var(--muted)" } else { "var(--text)" },
         en_w = if is_de { "400" } else { "700" },
     );
 
@@ -1070,7 +1103,7 @@ async fn register_page(
 
     html_response(
         StatusCode::OK,
-        layout_html(
+        layout_html_with_lang(
             if is_de {
                 "Registrierung"
             } else {
@@ -1079,6 +1112,8 @@ async fn register_page(
             &state.config.mode.service_name,
             &state.config.mode.operator_contact,
             &body,
+            860,
+            is_de,
         ),
     )
 }

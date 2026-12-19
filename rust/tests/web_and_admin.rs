@@ -2618,6 +2618,7 @@ async fn register_page_de_en_and_always_visible_pow_card_keep_strict_csp() {
     let (_admin_sk, admin_pk) = gen_keypair();
     let mut cfg = base_hybrid_config(&admin_pk);
     cfg.mode.registration_gates = vec!["email".to_string(), "pow".to_string()];
+    cfg.mode.operator_contact = "ops@example.org".to_string();
     cfg.email.enabled = true;
     cfg.email.transport = "log".to_string();
     cfg.security.pow_difficulty_bits = 24;
@@ -2644,6 +2645,13 @@ async fn register_page_de_en_and_always_visible_pow_card_keep_strict_csp() {
         "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
     );
     let de_html = de_resp.text().await.unwrap();
+    assert!(de_html.contains("<html lang=\"de\">"));
+    assert!(!de_html.contains("#111827"));
+    assert!(!de_html.contains("#6b7280"));
+    assert!(de_html.contains("lang=de\" style=\"color:var(--text);font-weight:700;text-decoration:none;\">DE</a>"));
+    assert!(de_html.contains("lang=en\" style=\"color:var(--muted);font-weight:400;text-decoration:none;\">EN</a>"));
+    assert!(de_html.contains("Verschlüsseltes Zero-Knowledge-Postfach"));
+    assert!(de_html.contains("Kontakt:"));
     assert!(de_html.contains("Reiner Spam-Schutz gegen Bots"));
     assert!(de_html.contains("Schnell per E-Mail-Bestätigung aktivieren"));
     assert!(de_html.contains("Ohne E-Mail aktivieren (Rechenaufgabe / Proof-of-Work)"));
@@ -2662,6 +2670,13 @@ async fn register_page_de_en_and_always_visible_pow_card_keep_strict_csp() {
         .unwrap();
     assert_eq!(en_resp.status().as_u16(), 200);
     let en_html = en_resp.text().await.unwrap();
+    assert!(en_html.contains("<html lang=\"en\">"));
+    assert!(!en_html.contains("#111827"));
+    assert!(!en_html.contains("#6b7280"));
+    assert!(en_html.contains("lang=de\" style=\"color:var(--muted);font-weight:400;text-decoration:none;\">DE</a>"));
+    assert!(en_html.contains("lang=en\" style=\"color:var(--text);font-weight:700;text-decoration:none;\">EN</a>"));
+    assert!(en_html.contains("Encrypted Zero-Knowledge Relay"));
+    assert!(en_html.contains("Contact:"));
     assert!(en_html.contains("Spam protection only:"));
     assert!(en_html.contains("Activate via Browser Proof-of-Work (24 bits)"));
     assert!(en_html.contains("id=\"powCancelBtn\""));

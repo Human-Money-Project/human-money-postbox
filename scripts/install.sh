@@ -345,6 +345,7 @@ if ports_busy; then
   echo "Ports 80/443 are already in use — keeping your existing web server untouched."
   echo "Add this reverse-proxy block for automatic HTTPS:"
   echo "  ${DOMAIN:-sync.yourdomain.org} {"
+  echo '      header Strict-Transport-Security "max-age=31536000"'
   echo "      reverse_proxy 127.0.0.1:8080"
   echo "  }"
 elif is_public_domain "$DOMAIN"; then
@@ -392,14 +393,15 @@ elif is_public_domain "$DOMAIN"; then
     apt-get update
     apt-get install -y caddy
     mkdir -p "$(dirname "$CADDY_FILE")"
-    printf '%s {\n    reverse_proxy 127.0.0.1:8080\n}\n' "$DOMAIN" > "$CADDY_FILE"
+    printf '%s {\n    header Strict-Transport-Security "max-age=31536000"\n    reverse_proxy 127.0.0.1:8080\n}\n' "$DOMAIN" > "$CADDY_FILE"
     systemctl enable --now caddy
     systemctl reload caddy || systemctl restart caddy
     echo "Caddy + Let's Encrypt HTTPS configured for https://${DOMAIN}"
   else
     echo
-    echo "Caddy HTTPS example (3 lines in /etc/caddy/Caddyfile):"
+    echo "Caddy HTTPS example (4 lines in /etc/caddy/Caddyfile):"
     echo "  ${DOMAIN} {"
+    echo '      header Strict-Transport-Security "max-age=31536000"'
     echo "      reverse_proxy 127.0.0.1:8080"
     echo "  }"
   fi
