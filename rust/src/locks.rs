@@ -33,7 +33,7 @@ use crate::db::{
 
 pub(crate) const LOCK_KEY_META: &str = "lock_key";
 const LOCK_DELEGATION_META: &str = "lock_delegation";
-const LOCK_SELFTEST_META: &str = "lock_selftest";
+pub(crate) const LOCK_SELFTEST_META: &str = "lock_selftest";
 pub(crate) const LOCK_USED_INODES_META: &str = "lock_used_inodes";
 const LOCK_SELFTEST_PROBE_META: &str = "lock_selftest_probe";
 const TICKET_POW_WINDOW_SECS: u64 = 300;
@@ -1572,6 +1572,15 @@ impl SyncDb {
             count += 1;
         }
         Ok((count, read_used_inodes(&meta)?))
+    }
+
+    pub fn get_lock_selftest_cached(&self) -> Result<Option<SelftestReport>, DbError> {
+        let read_txn = self.raw_db().begin_read()?;
+        let meta = read_txn.open_table(SERVER_META)?;
+        match meta.get(LOCK_SELFTEST_META)? {
+            Some(g) => Ok(Some(serde_json::from_slice::<SelftestReport>(g.value())?)),
+            None => Ok(None),
+        }
     }
 
     /// Lists active slot wire hexes for diagnostics/testing without exposing private storage internals.

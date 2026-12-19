@@ -735,7 +735,7 @@ function lock_admit_bucket_manifest_and_ticket(array $keys, array $req, string $
     return [$m, $q, $tBrsHex];
 }
 
-function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): never {
+function lock_handle_batch(array $fullConfig, array $cfg, array $keys, string $dataDir, int $now): never {
     $isDraining = lock_check_revoked($dataDir, $now);
     $p = lock_paths($dataDir); $raw = lock_read_bounded_body(262144, 'Lock payload too large');
     $req = lock_json_decode_strict($raw, $reqOk);
@@ -761,7 +761,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
     $bHex = bin2hex($b32); $aHex = bin2hex($a32);
     $bFile = $p['meta'] . "/buckets/{$bHex}.json";
 
-    $result = lock_with_lock($p['meta'] . "/buckets/{$bHex}.lockdir", static function () use ($cfg, $keys, $dataDir, $p, $req, $entries, $kr, $a32, $b32, $aHex, $bHex, $bFile, $now, $isDraining): array {
+    $result = lock_with_lock($p['meta'] . "/buckets/{$bHex}.lockdir", static function () use ($fullConfig, $cfg, $keys, $dataDir, $p, $req, $entries, $kr, $a32, $b32, $aHex, $bHex, $bFile, $now, $isDraining): array {
         $lockAcquiredAt = microtime(true);
         // Re-check revocation inside the bucket lock to prevent TOCTOU across body read / lock wait.
         $isDraining = lock_check_revoked($dataDir, time()) || $isDraining;
@@ -777,11 +777,13 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                     @unlink($bFile);
                     throw $t;
                 }
+                lock_schedule_self_freeze_alert($fullConfig, $dataDir, $bHex, $now);
                 return ['code' => 409, 'body' => ['error' => 'bucket_self_frozen', 'bucket' => $bHex]];
             }
             if ((int)$kr['write_seq'] > (int)$b['write_seq'] || ((int)$kr['write_seq'] === (int)$b['write_seq'] && $kr['bucket_head'] !== $b['bucket_head'])) {
                 $b['freeze_state'] = ['self_frozen' => ['frozen_at' => $now, 'reason' => 'Rollback detected against known_head_receipt']];
                 lock_write_json($bFile, $b);
+                lock_schedule_self_freeze_alert($fullConfig, $dataDir, $bHex, $now);
                 return ['code' => 409, 'body' => ['error' => 'bucket_self_frozen', 'bucket' => $bHex]];
             }
         }
@@ -906,6 +908,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                 $freezeTarget = $curB ?? $b;
                 $freezeTarget['freeze_state'] = ['self_frozen' => ['frozen_at' => $now, 'reason' => 'Branched bucket hash-chain detected (self-freeze)']];
                 lock_write_json($bFile, $freezeTarget);
+                lock_schedule_self_freeze_alert($fullConfig, $dataDir, $bHex, $now);
                 return ['code' => 409, 'body' => ['error' => 'bucket_self_frozen', 'bucket' => $bHex]];
             }
         }
@@ -941,6 +944,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
             if ($rb === null || (int)$rb['write_seq'] !== (int)$b['write_seq'] || $rb['bucket_head'] !== $b['bucket_head']) {
                 $b['freeze_state'] = ['self_frozen' => ['frozen_at' => $now, 'reason' => 'Bucket metadata read-back divergence (self-freeze)']];
                 lock_write_json($bFile, $b);
+                lock_schedule_self_freeze_alert($fullConfig, $dataDir, $bHex, $now);
                 return ['code' => 409, 'body' => ['error' => 'bucket_self_frozen', 'bucket' => $bHex]];
             }
             if ($addedInodes > 0) lock_used_inodes_add($p, $addedInodes);
@@ -957,6 +961,84 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
         $confDto = ['entry_index' => $ci, 'slot' => $cSlotHex, 'receipt' => lock_sign_receipt($keys['sk64'], $keys['pk32'], $b32, $result['retain'], $rn32, $cPend), 'competing_entry' => $cWire];
     }
     lock_ok(200, ['status' => $confDto ? 'conflict' : 'ok', 'bucket' => $bHex, 'retain_until_quarter' => $result['retain'], 'receipts' => $receipts, 'conflict' => $confDto]);
+}
+
+function lock_collect_status_metrics(string $dataDir, array $config): array {
+    $cfg = lock_cfg($config);
+    $p = lock_paths($dataDir);
+    $usedInodes = is_file($p['meta'] . '/used_inodes.txt') ? lock_used_inodes_get($p) : 0;
+    $usedBuckets = 0;
+    $frozenBuckets = 0;
+    foreach (glob($p['meta'] . '/buckets/*.json') ?: [] as $bf) {
+        $usedBuckets++;
+        $b = lock_read_json($bf);
+        if (is_array($b) && isset($b['freeze_state']) && is_array($b['freeze_state']) && isset($b['freeze_state']['self_frozen'])) {
+            $frozenBuckets++;
+        }
+    }
+    $selftestPassed = null;
+    if (!empty($cfg['enabled'])) {
+        $st = lock_read_json($p['meta'] . '/selftest.json');
+        if (is_array($st) && array_key_exists('all_passed', $st) && is_bool($st['all_passed'])) {
+            $selftestPassed = $st['all_passed'];
+        }
+    }
+    return [
+        'lock_used_inodes'     => $usedInodes,
+        'lock_max_inodes'      => (int)$cfg['max_inodes'],
+        'lock_used_buckets'    => $usedBuckets,
+        'lock_max_buckets'     => (int)$cfg['max_buckets'],
+        'lock_frozen_buckets'  => $frozenBuckets,
+        'lock_selftest_passed' => $selftestPassed,
+    ];
+}
+
+function lock_schedule_self_freeze_alert(array $config, string $dataDir, string $bucketHex, int $now): void {
+    $ncfg = (isset($config['notifications']) && is_array($config['notifications'])) ? $config['notifications'] : [];
+    if (empty($ncfg['enabled']) || !function_exists('mail')) return;
+    $to = trim((string)($ncfg['admin_email'] ?? ''));
+    if ($to === '' || preg_match('/[\r\n]/', $to) === 1 || filter_var($to, FILTER_VALIDATE_EMAIL) === false) return;
+    $cooldownHours = max(1, min(720, (int)($ncfg['alert_cooldown_hours'] ?? 24)));
+    $cooldownSecs = $cooldownHours * 3600;
+    $lang = strtolower(trim((string)($ncfg['language'] ?? 'en')));
+    $fromRaw = trim((string)($ncfg['from_address'] ?? ''));
+    $from = ($fromRaw !== '' && preg_match('/[\r\n]/', $fromRaw) === 0 && filter_var($fromRaw, FILTER_VALIDATE_EMAIL) !== false) ? $fromRaw : '';
+    $baseUrl = trim((string)($config['public_base_url'] ?? 'human-money-postbox'));
+
+    $p = lock_paths($dataDir);
+    $alertFile = $p['meta'] . '/.alert_state.json';
+    $shouldSend = false;
+    try {
+        lock_with_lock($p['meta'] . '/.alert.lockdir', static function () use ($alertFile, $now, $cooldownSecs, &$shouldSend): void {
+            $st = lock_read_json($alertFile) ?? [];
+            $last = isset($st['lock_self_frozen']) ? (int)$st['lock_self_frozen'] : 0;
+            if ($last === 0 || ($now - $last) >= $cooldownSecs) {
+                $st['lock_self_frozen'] = $now;
+                lock_write_json($alertFile, $st);
+                $shouldSend = true;
+            }
+        });
+    } catch (\Throwable) {
+        return;
+    }
+    if (!$shouldSend) return;
+
+    $isDe = ($lang === 'de');
+    $subject = $isDe
+        ? '[KRITISCH] Human Money Postbox — Lock-Bucket eingefroren'
+        : '[CRITICAL] Human Money Postbox — lock bucket self-frozen';
+    $body = $isDe
+        ? "Auf {$baseUrl} wurde ein Lock-Bucket wegen eines erkannten Rollbacks selbst eingefroren (Self-Freeze).\nBucket: {$bucketHex}\nBitte prüfe sofort die Hoster-Backups/Snapshots und OPERATOR_GUIDE.md.\n"
+        : "On {$baseUrl}, a lock bucket was self-frozen due to a detected rollback.\nBucket: {$bucketHex}\nPlease inspect host backups/snapshots immediately and review OPERATOR_GUIDE.md.\n";
+    $subject = str_replace(["\r", "\n"], '', $subject);
+    $headers = "Content-Type: text/plain; charset=UTF-8\r\n";
+    if ($from !== '') {
+        $headers .= "From: {$from}\r\n";
+    }
+    register_shutdown_function(static function () use ($to, $subject, $body, $headers): void {
+        if (function_exists('fastcgi_finish_request')) @fastcgi_finish_request();
+        @mail($to, $subject, $body, $headers);
+    });
 }
 
 function lock_run_gc(string $dataDir, int $now): array {
@@ -1112,7 +1194,7 @@ function lock_maybe_handle_request(array $config, string $configFile, string $da
             lock_ok(200, $cleanDel);
         }
         if ($method === 'POST' && isset($_GET['lock_ticket']) && $qCount === 1) lock_handle_ticket($cfg, $keys, $configFile, $dataDir, $adminPub, $now);
-        if ($method === 'POST' && isset($_GET['lock']) && $qCount === 1) lock_handle_batch($cfg, $keys, $dataDir, $now);
+        if ($method === 'POST' && isset($_GET['lock']) && $qCount === 1) lock_handle_batch($config, $cfg, $keys, $dataDir, $now);
         header('Allow: GET, HEAD, PUT, DELETE, POST');
         lock_fail(405, 'Method Not Allowed');
     } catch (LockAbort $e) {

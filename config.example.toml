@@ -84,6 +84,24 @@ from_name = "Human Money Postbox"
 token_ttl_minutes = 30
 sendmail_path = "/usr/sbin/sendmail"
 
+[notifications]
+# Optional operator alerts & periodic Zero-PII reports (email via [email] SMTP/sendmail and/or webhook)
+enabled = false
+# "en" | "de"
+language = "en"
+# Recipient for operator alerts & reports (uses [email] transport above: smtp or sendmail)
+admin_email = ""
+# Optional single-URL push webhook (e.g. ntfy.sh, Gotify, Slack, Discord) — no SMTP needed!
+webhook_url = ""
+# "ntfy" | "slack" | "discord" | "gotify" | "json"
+webhook_format = "ntfy"
+webhook_bearer_token = ""
+alert_cooldown_hours = 24
+storage_warn_percent = 80
+disk_warn_percent = 90
+# "off" | "weekly" | "monthly"
+report_schedule = "off"
+
 [profiles.free]
 display_name = "Community Free"
 max_total_bytes = 1572864

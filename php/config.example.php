@@ -46,4 +46,17 @@ return [
         'allow_pow_tickets'            => false,
         'ticket_pow_bits'              => 16,
     ],
+
+    // Optional operator alerts & monthly Zero-PII report via PHP mail() (no SMTP password required).
+    // Note: some shared hosters disable mail() or filter unaligned senders; test with
+    // `php sync.php --test-mail` or the signed admin endpoint `POST ?admin_test_mail`.
+    'notifications' => [
+        'enabled'              => false,
+        'language'             => 'en',   // 'en' | 'de'
+        'admin_email'          => '',     // recipient email address
+        'from_address'         => '',     // optional From header (defaults to noreply@<host>)
+        'monthly_report'       => false,
+        'alert_cooldown_hours' => 24,
+        'storage_warn_percent' => 80,
+    ],
 ];

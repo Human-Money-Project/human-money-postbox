@@ -247,7 +247,7 @@ impl Mailer {
     }
 }
 
-fn build_tls_connector() -> TlsConnector {
+pub(crate) fn build_tls_connector() -> TlsConnector {
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config = rustls::ClientConfig::builder()

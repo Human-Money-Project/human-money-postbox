@@ -21,7 +21,7 @@ if (!function_exists('sodium_crypto_sign_verify_detached') || !in_array('sha3-25
 }
 
 define('HUMOCO_SYNC_PROTOCOL_VERSION', 1);
-define('HUMOCO_SYNC_SERVER_VERSION', '0.4.2');
+define('HUMOCO_SYNC_SERVER_VERSION', '0.4.3');
 define('HUMOCO_SYNC_ADMIN_MEMBER_CHANNELS', ['card', 'wot', 'backup', 'post', 'media', 'lock']);
 define('HUMOCO_SYNC_INDEX_CHANNELS', ['card', 'card_delta', 'wot']);
 
@@ -51,6 +51,266 @@ if (PHP_SAPI === 'cli-server') {
     $envConfig = getenv('HUMOCO_SYNC_CONFIG');
     if ($envConfig !== false && $envConfig !== '') {
         $configFile = $envConfig;
+    }
+}
+
+function notify_sanitize_header(string $raw): string {
+    return trim(str_replace(["\r", "\n", "\0"], '', $raw));
+}
+
+function notify_cfg(array $config): array {
+    $raw = (isset($config['notifications']) && is_array($config['notifications'])) ? $config['notifications'] : [];
+    $to = notify_sanitize_header((string)($raw['admin_email'] ?? ''));
+    if ($to !== '' && filter_var($to, FILTER_VALIDATE_EMAIL) === false) {
+        $to = '';
+    }
+    $from = notify_sanitize_header((string)($raw['from_address'] ?? ''));
+    if ($from !== '' && filter_var($from, FILTER_VALIDATE_EMAIL) === false) {
+        $from = '';
+    }
+    $lang = strtolower(trim((string)($raw['language'] ?? 'en')));
+    if ($lang !== 'de') {
+        $lang = 'en';
+    }
+    return [
+        'enabled'              => !empty($raw['enabled']),
+        'language'             => $lang,
+        'admin_email'          => $to,
+        'from_address'         => $from,
+        'monthly_report'       => !empty($raw['monthly_report']),
+        'alert_cooldown_hours' => max(1, min(720, (int)($raw['alert_cooldown_hours'] ?? 24))),
+        'storage_warn_percent' => max(1, min(99, (int)($raw['storage_warn_percent'] ?? 80))),
+        'public_base_url'      => trim((string)($config['public_base_url'] ?? 'human-money-postbox')),
+    ];
+}
+
+function notify_send_mail(array $ncfg, string $subject, string $body, ?string &$errOut = null): bool {
+    if (!function_exists('mail')) {
+        $errOut = 'PHP mail() function is disabled by this hoster';
+        return false;
+    }
+    $to = notify_sanitize_header((string)$ncfg['admin_email']);
+    if ($to === '' || filter_var($to, FILTER_VALIDATE_EMAIL) === false) {
+        $errOut = 'Invalid or missing notifications.admin_email';
+        return false;
+    }
+    $cleanSubj = notify_sanitize_header($subject);
+    $headers = "Content-Type: text/plain; charset=UTF-8\r\n";
+    if (!empty($ncfg['from_address'])) {
+        $cleanFrom = notify_sanitize_header((string)$ncfg['from_address']);
+        if ($cleanFrom !== '' && filter_var($cleanFrom, FILTER_VALIDATE_EMAIL) !== false) {
+            $headers .= "From: {$cleanFrom}\r\n";
+        }
+    }
+    $ok = @mail($to, $cleanSubj, $body, $headers);
+    if (!$ok) {
+        $errOut = 'PHP mail() returned false';
+    }
+    return $ok;
+}
+
+function notify_fmt_bytes(int $b): string {
+    if ($b >= 1073741824) return sprintf('%.2f GiB', $b / 1073741824);
+    if ($b >= 1048576) return sprintf('%.2f MiB', $b / 1048576);
+    if ($b >= 1024) return sprintf('%.1f KiB', $b / 1024);
+    return $b . ' B';
+}
+
+function notify_build_report(array $ncfg, array $status, string $period, int $now): array {
+    $isDe = ($ncfg['language'] === 'de');
+    $base = $ncfg['public_base_url'];
+    $used = (int)($status['used_bytes'] ?? 0);
+    $max = (int)($status['max_bytes'] ?? 0);
+    $pct = $max > 0 ? (int)floor(($used * 100) / $max) : 0;
+    $date = gmdate('Y-m-d', $now) . ' UTC';
+    $chCounts = (array)($status['channel_counts'] ?? []);
+    $chBytes = (array)($status['channel_bytes'] ?? []);
+    $chLines = '';
+    foreach ($chCounts as $ch => $cnt) {
+        $b = (int)($chBytes[$ch] ?? 0);
+        $chLines .= "  - {$ch}: {$cnt} (" . notify_fmt_bytes($b) . ")\n";
+    }
+    if ($chLines === '') {
+        $chLines = "  - (none)\n";
+    }
+    $lInodes = (int)($status['lock_used_inodes'] ?? 0);
+    $lMaxInodes = (int)($status['lock_max_inodes'] ?? 0);
+    $lBuckets = (int)($status['lock_used_buckets'] ?? 0);
+    $lMaxBuckets = (int)($status['lock_max_buckets'] ?? 0);
+    $lFrozen = (int)($status['lock_frozen_buckets'] ?? 0);
+    $stVal = $status['lock_selftest_passed'] ?? null;
+    $stTxt = $stVal === true ? 'PASS' : ($stVal === false ? 'FAIL' : '-');
+
+    if ($isDe) {
+        $subj = "[Bericht {$period}] Human Money Postbox — Statusübersicht";
+        $body = "{$base}\nDatum: {$date}\nZeitraum: {$period}\n\n"
+            . "Speicher: " . notify_fmt_bytes($used) . " / " . notify_fmt_bytes($max) . " ({$pct}%)\n"
+            . "Kanäle:\n{$chLines}\n"
+            . "Sync-Locks:\n"
+            . "  - Buckets: {$lBuckets} / {$lMaxBuckets}\n"
+            . "  - Inodes: {$lInodes} / {$lMaxInodes}\n"
+            . "  - Eingefroren (Self-Freeze): {$lFrozen}\n"
+            . "  - Selftest: {$stTxt}\n\n"
+            . "Alle Angaben sind strikt Zero-Knowledge (keine Inhalte, Beträge, Nutzer-E-Mails oder IPs).\n";
+    } else {
+        $subj = "[Report {$period}] Human Money Postbox — Status Summary";
+        $body = "{$base}\nDate: {$date}\nPeriod: {$period}\n\n"
+            . "Storage: " . notify_fmt_bytes($used) . " / " . notify_fmt_bytes($max) . " ({$pct}%)\n"
+            . "Channels:\n{$chLines}\n"
+            . "Sync Locks:\n"
+            . "  - Buckets: {$lBuckets} / {$lMaxBuckets}\n"
+            . "  - Inodes: {$lInodes} / {$lMaxInodes}\n"
+            . "  - Self-frozen: {$lFrozen}\n"
+            . "  - Selftest: {$stTxt}\n\n"
+            . "All metrics are strictly zero-knowledge (no contents, amounts, user emails, or IPs).\n";
+    }
+    return [$subj, $body];
+}
+
+function notify_collect_pending(array $ncfg, array $status, array &$notifyState, int $now): array {
+    $pending = [];
+    if (!$ncfg['enabled'] || $ncfg['admin_email'] === '') {
+        return $pending;
+    }
+    $isDe = ($ncfg['language'] === 'de');
+    $base = $ncfg['public_base_url'];
+    $cooldownSecs = $ncfg['alert_cooldown_hours'] * 3600;
+    $warnPct = $ncfg['storage_warn_percent'];
+    if (!isset($notifyState['alerts']) || !is_array($notifyState['alerts'])) {
+        $notifyState['alerts'] = [];
+    }
+    $maybePush = static function (string $key, string $subj, string $body) use (&$notifyState, &$pending, $now, $cooldownSecs): void {
+        $last = isset($notifyState['alerts'][$key]) ? (int)$notifyState['alerts'][$key] : 0;
+        if ($last === 0 || ($now - $last) >= $cooldownSecs) {
+            $notifyState['alerts'][$key] = $now;
+            $pending[] = [$subj, $body];
+        }
+    };
+
+    $frozen = (int)($status['lock_frozen_buckets'] ?? 0);
+    if ($frozen > 0) {
+        $maybePush(
+            'lock_self_frozen',
+            $isDe ? "[KRITISCH] Postbox — {$frozen} Lock-Bucket(s) eingefroren" : "[CRITICAL] Postbox — {$frozen} lock bucket(s) self-frozen",
+            $isDe ? "Auf {$base} wurden {$frozen} Lock-Bucket(s) wegen eines Rollbacks eingefroren.\n" : "On {$base}, {$frozen} lock bucket(s) are self-frozen due to a rollback.\n"
+        );
+    }
+    if (($status['lock_selftest_passed'] ?? null) === false) {
+        $maybePush(
+            'lock_selftest_failed',
+            $isDe ? '[KRITISCH] Postbox — Lock-Selftest fehlgeschlagen' : '[CRITICAL] Postbox — lock selftest failed',
+            $isDe ? "Der letzte Lock-Selftest auf {$base} ist fehlgeschlagen.\n" : "The latest lock selftest on {$base} failed.\n"
+        );
+    }
+    $used = (int)($status['used_bytes'] ?? 0);
+    $max = (int)($status['max_bytes'] ?? 0);
+    if ($max > 0) {
+        $pct = (int)floor(($used * 100) / $max);
+        if ($pct >= $warnPct) {
+            $maybePush(
+                'storage_high',
+                $isDe ? "[WARNUNG] Postbox — Speicher zu {$pct}% belegt" : "[WARNING] Postbox — storage {$pct}% full",
+                $isDe
+                    ? "Speicher auf {$base}: " . notify_fmt_bytes($used) . " / " . notify_fmt_bytes($max) . " ({$pct}%, Grenze {$warnPct}%).\n"
+                    : "Storage on {$base}: " . notify_fmt_bytes($used) . " / " . notify_fmt_bytes($max) . " ({$pct}%, threshold {$warnPct}%).\n"
+            );
+        }
+    }
+    $lUsed = (int)($status['lock_used_inodes'] ?? 0);
+    $lMax = (int)($status['lock_max_inodes'] ?? 0);
+    if ($lMax > 0) {
+        $lPct = (int)floor(($lUsed * 100) / $lMax);
+        if ($lPct >= $warnPct) {
+            $maybePush(
+                'lock_inodes_high',
+                $isDe ? "[WARNUNG] Postbox — Lock-Inodes zu {$lPct}% belegt" : "[WARNING] Postbox — lock inodes {$lPct}% full",
+                $isDe
+                    ? "Lock-Inodes auf {$base}: {$lUsed} / {$lMax} ({$lPct}%, Grenze {$warnPct}%).\n"
+                    : "Lock inodes on {$base}: {$lUsed} / {$lMax} ({$lPct}%, threshold {$warnPct}%).\n"
+            );
+        }
+    }
+    if ($ncfg['monthly_report']) {
+        $curMonth = gmdate('Y-m', $now);
+        if (!isset($notifyState['last_report_month']) || !is_string($notifyState['last_report_month']) || $notifyState['last_report_month'] === '') {
+            // Initialize baseline month on first run (no empty day-1 report).
+            $notifyState['last_report_month'] = $curMonth;
+        } elseif ($notifyState['last_report_month'] !== $curMonth) {
+            $notifyState['last_report_month'] = $curMonth;
+            $pending[] = notify_build_report($ncfg, $status, $curMonth, $now);
+        }
+    }
+    return $pending;
+}
+
+function notify_maybe_schedule_shutdown(array $config, string $dataDir, array $channels, array &$state, int $maxTotalBytes, int $softLimitBytes, int $maxMembers, int $maxUserBytesLimit, int $now): bool {
+    $ncfg = notify_cfg($config);
+    if (!$ncfg['enabled'] || $ncfg['admin_email'] === '') {
+        return false;
+    }
+    if (!isset($state['notify_state']) || !is_array($state['notify_state'])) {
+        $state['notify_state'] = [];
+    }
+    $lastCheck = isset($state['notify_state']['last_check_at']) ? (int)$state['notify_state']['last_check_at'] : 0;
+    if ($lastCheck !== 0 && ($now - $lastCheck) < 3600) {
+        return false;
+    }
+    $state['notify_state']['last_check_at'] = $now;
+    $status = build_admin_status_payload($dataDir, $channels, $state, $maxTotalBytes, $softLimitBytes, $maxMembers, $maxUserBytesLimit, $config);
+    $pending = notify_collect_pending($ncfg, $status, $state['notify_state'], $now);
+    if (!empty($pending)) {
+        register_shutdown_function(static function () use ($ncfg, $pending): void {
+            if (function_exists('fastcgi_finish_request')) @fastcgi_finish_request();
+            foreach ($pending as [$subj, $body]) {
+                $err = null;
+                notify_send_mail($ncfg, $subj, $body, $err);
+            }
+        });
+    }
+    return true;
+}
+
+// CLI-only helper: `php sync.php --test-mail [--config /path/config.php]`
+// Guarded strictly by PHP_SAPI === 'cli' so cli-server/FPM/Apache never hit this branch.
+if (PHP_SAPI === 'cli' && realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
+    $cliOpts = getopt('', ['test-mail', 'config:']);
+    if (isset($cliOpts['test-mail'])) {
+        $cliCfgFile = isset($cliOpts['config']) && is_string($cliOpts['config']) && $cliOpts['config'] !== ''
+            ? $cliOpts['config']
+            : $configFile;
+        if (!is_file($cliCfgFile)) {
+            fwrite(STDERR, "Config file not found: {$cliCfgFile}\n");
+            exit(1);
+        }
+        $cliCfg = require $cliCfgFile;
+        if (!is_array($cliCfg)) {
+            fwrite(STDERR, "Invalid configuration format.\n");
+            exit(1);
+        }
+        $err = null;
+        $ncfg = notify_cfg($cliCfg);
+        if (!$ncfg['enabled']) {
+            fwrite(STDERR, "Notifications are disabled (set notifications.enabled = true in config.php).\n");
+            exit(1);
+        }
+        if ($ncfg['admin_email'] === '') {
+            fwrite(STDERR, "Invalid or missing notifications.admin_email in config.php.\n");
+            exit(1);
+        }
+        $isDe = ($ncfg['language'] === 'de');
+        $subj = $isDe
+            ? '[TEST] Human Money Postbox — E-Mail-Test erfolgreich'
+            : '[TEST] Human Money Postbox — email test succeeded';
+        $baseUrl = trim((string)($cliCfg['public_base_url'] ?? 'human-money-postbox'));
+        $body = $isDe
+            ? "Dies ist eine Test-Benachrichtigung von {$baseUrl} (PHP mail()).\nDatum: " . gmdate('Y-m-d H:i:s') . " UTC\n"
+            : "This is a test notification from {$baseUrl} (PHP mail()).\nDate: " . gmdate('Y-m-d H:i:s') . " UTC\n";
+        if (notify_send_mail($ncfg, $subj, $body, $err)) {
+            echo "OK: test email handed off to PHP mail() for {$ncfg['admin_email']}\n";
+            exit(0);
+        }
+        fwrite(STDERR, "ERROR: " . ($err ?? 'mail() failed') . "\n");
+        exit(1);
     }
 }
 
@@ -197,6 +457,8 @@ if ($preReadMethod === 'POST' && isset($_GET['post_deposit'])) {
     $preReadLimit = HUMOCO_POST_INBOX_MAX_ENTRY_BYTES;
 } elseif ($preReadMethod === 'POST' && isset($_GET['post_ack'])) {
     $preReadLimit = 16 * 1024;
+} elseif ($preReadMethod === 'POST' && isset($_GET['admin_test_mail'])) {
+    $preReadLimit = 4096;
 } elseif ($preReadMethod === 'PUT' && isset($_GET['members'])) {
     $preReadLimit = 8 * 1024 * 1024;
 } elseif ($preReadMethod === 'PUT' && isset($_GET['revoke'])) {
@@ -807,6 +1069,10 @@ function save_state($stateFile, array $state): bool {
 }
 
 function sync_save_and_respond($statusCode, $lockFp, $stateFile, array $state, $message = null, array $headers = []): never {
+    global $config, $dataDir, $channels, $maxTotalBytes, $softLimitBytes, $maxMembers, $maxUserBytesLimit, $now;
+    if (isset($config, $dataDir, $channels, $maxTotalBytes, $softLimitBytes, $maxMembers, $maxUserBytesLimit, $now) && is_array($config) && is_array($channels)) {
+        notify_maybe_schedule_shutdown($config, $dataDir, $channels, $state, $maxTotalBytes, $softLimitBytes, $maxMembers, $maxUserBytesLimit, (int)$now);
+    }
     if (!save_state($stateFile, $state)) {
         sync_respond(500, $lockFp, 'Internal Server Error: Failed to persist state', []);
     }
@@ -1353,12 +1619,19 @@ function ensure_user_quota_with_media_eviction($dataDir, array &$state, $pubkey,
 }
 
 // Helper: build admin status JSON payload
-function build_admin_status_payload($dataDir, array $channels, array $state, $maxTotalBytes, $softLimitBytes, $maxMembers, $maxUserBytesLimit) {
+function build_admin_status_payload($dataDir, array $channels, array $state, $maxTotalBytes, $softLimitBytes, $maxMembers, $maxUserBytesLimit, ?array $fullConfig = null) {
     $slotCounts = [];
+    $channelBytes = [];
     $totalSlotCount = 0;
     foreach (array_keys($channels) as $ch) {
+        $b = 0;
         if ($ch === 'media') {
             $c = isset($state['media_blobs']) && is_array($state['media_blobs']) ? count($state['media_blobs']) : 0;
+            if (isset($state['media_blobs']) && is_array($state['media_blobs'])) {
+                foreach ($state['media_blobs'] as $meta) {
+                    $b += isset($meta['size']) ? (int)$meta['size'] : 0;
+                }
+            }
         } else {
             $files = glob($dataDir . DIRECTORY_SEPARATOR . '*.' . $ch . '.bin');
             $c = 0;
@@ -1367,11 +1640,26 @@ function build_admin_status_payload($dataDir, array $channels, array $state, $ma
                     $p = parse_slot_filename(basename($f));
                     if ($p !== null && $p['channel'] === $ch) {
                         $c++;
+                        $sz = @filesize($f);
+                        if ($sz !== false) {
+                            $b += (int)$sz;
+                        }
+                    }
+                }
+            }
+            if ($ch === 'post') {
+                foreach (glob($dataDir . DIRECTORY_SEPARATOR . '*.post_acl.php') ?: [] as $af) {
+                    $sz = @filesize($af);
+                    if ($sz !== false) {
+                        $b += (int)$sz;
                     }
                 }
             }
         }
         $slotCounts[$ch] = $c;
+        if ($b > 0) {
+            $channelBytes[$ch] = $b;
+        }
         $totalSlotCount += $c;
     }
 
@@ -1416,13 +1704,25 @@ function build_admin_status_payload($dataDir, array $channels, array $state, $ma
         }
     }
 
-    return [
+    $lockMetrics = function_exists('lock_collect_status_metrics')
+        ? lock_collect_status_metrics($dataDir, $fullConfig ?? [])
+        : [
+            'lock_used_inodes'     => 0,
+            'lock_max_inodes'      => 0,
+            'lock_used_buckets'    => 0,
+            'lock_max_buckets'     => 0,
+            'lock_frozen_buckets'  => 0,
+            'lock_selftest_passed' => null,
+        ];
+
+    return array_merge([
         'used_bytes'              => $state['used_bytes'],
         'max_bytes'               => $maxTotalBytes,
         'soft_limit_bytes'        => $softLimitBytes,
         'soft_warning'            => ($state['used_bytes'] >= $softLimitBytes),
         'slot_count'              => $totalSlotCount,
         'channel_counts'          => (object)$slotCounts,
+        'channel_bytes'           => (object)$channelBytes,
         'admin_pubkey'            => $state['admin_pubkey'],
         'max_members'             => $maxMembers,
         'max_user_bytes'          => $maxUserBytesLimit,
@@ -1430,7 +1730,7 @@ function build_admin_status_payload($dataDir, array $channels, array $state, $ma
         'server_version'          => HUMOCO_SYNC_SERVER_VERSION,
         'runtime'                 => 'php',
         'max_active_lock_quarter' => $maxActiveLockQuarter,
-    ];
+    ], $lockMetrics);
 }
 
 $commonHeaders = [];
@@ -2127,8 +2427,62 @@ if ($method === 'PUT' && isset($_GET['admin_config']) && count($_GET) === 1) {
 
     lazy_prune_slots($dataDir, $channels, $state, $now);
 
-    $statusData = build_admin_status_payload($dataDir, $channels, $state, $maxTotalBytes, $softLimitBytes, $maxMembers, $maxUserBytesLimit);
+    $statusData = build_admin_status_payload($dataDir, $channels, $state, $maxTotalBytes, $softLimitBytes, $maxMembers, $maxUserBytesLimit, $config);
     sync_save_and_respond(200, $lockFp, $stateFile, $state, json_encode($statusData, JSON_UNESCAPED_SLASHES), array_merge($commonHeaders, [
+        'Content-Type'  => 'application/json; charset=utf-8',
+        'Cache-Control' => 'no-store',
+    ]));
+}
+
+// =========================================================================
+// ROUTE 4b: POST sync.php?admin_test_mail (Signed Admin Notification Test)
+// =========================================================================
+if ($method === 'POST' && isset($_GET['admin_test_mail']) && count($_GET) === 1) {
+    $adminPub = isset($_SERVER['HTTP_X_DROP_PUBKEY']) ? strtolower(trim((string)$_SERVER['HTTP_X_DROP_PUBKEY'])) : '';
+    $timestampRaw = isset($_SERVER['HTTP_X_DROP_TIMESTAMP']) ? trim((string)$_SERVER['HTTP_X_DROP_TIMESTAMP']) : '';
+    $nonce = isset($_SERVER['HTTP_X_DROP_NONCE']) ? strtolower(trim((string)$_SERVER['HTTP_X_DROP_NONCE'])) : '';
+    $signature = isset($_SERVER['HTTP_X_DROP_SIGNATURE']) ? strtolower(trim((string)$_SERVER['HTTP_X_DROP_SIGNATURE'])) : '';
+
+    if ($adminPub === '' || !sync_is_int_timestamp($timestampRaw) || !preg_match('/\A[0-9a-f]{64}\z/', $adminPub) || !preg_match('/\A[0-9a-f]{32}\z/', $nonce) || !preg_match('/\A[0-9a-f]{128}\z/', $signature)) {
+        sync_fail_ip_and_respond(400, $lockFp, 'Bad Request: Invalid headers', $commonHeaders);
+    }
+    $timestamp = (int)$timestampRaw;
+    if (!hash_equals($state['admin_pubkey'], $adminPub)) {
+        sync_fail_ip_and_respond(403, $lockFp, 'Forbidden: Unauthorized admin pubkey', $commonHeaders);
+    }
+    if (abs($now - $timestamp) > 60) {
+        sync_fail_ip_and_respond(401, $lockFp, 'Unauthorized: Timestamp outside allowed window', $commonHeaders);
+    }
+    if ($syncPreReadOverflow) {
+        sync_respond(413, $lockFp, 'Payload Too Large', $commonHeaders);
+    }
+    $rawBody = is_string($syncPreReadBody) ? $syncPreReadBody : '';
+    $canonicalMsg = "HUMOCO-DROP-ADMIN-V1\nPOST_ADMIN_TEST_MAIL\n{$timestamp}\n{$nonce}\n" . hash('sha256', $rawBody);
+    if (!verify_ed25519_detached($signature, $canonicalMsg, $adminPub)) {
+        sync_fail_ip_and_respond(401, $lockFp, 'Unauthorized: Invalid admin signature', $commonHeaders);
+    }
+    if (isset($state['nonces'][$nonce])) {
+        sync_respond(409, $lockFp, 'Conflict: Replay detected', $commonHeaders);
+    }
+    $state['nonces'][$nonce] = $now;
+
+    $ncfg = notify_cfg($config);
+    if (!$ncfg['enabled']) {
+        sync_respond_json_error(400, $lockFp, $stateFile, $state, 'Notifications are disabled in configuration', $commonHeaders);
+    }
+    $statusData = build_admin_status_payload($dataDir, $channels, $state, $maxTotalBytes, $softLimitBytes, $maxMembers, $maxUserBytesLimit, $config);
+    [, $body] = notify_build_report($ncfg, $statusData, 'TEST', $now);
+    $subj = ($ncfg['language'] === 'de')
+        ? '[TEST] Human Money Postbox — Benachrichtigungstest erfolgreich'
+        : '[TEST] Human Money Postbox — notification test succeeded';
+    $mailErr = null;
+    if (!notify_send_mail($ncfg, $subj, $body, $mailErr)) {
+        sync_respond_json_error(502, $lockFp, $stateFile, $state, $mailErr ?? 'Failed to send test email', $commonHeaders);
+    }
+    sync_save_and_respond(200, $lockFp, $stateFile, $state, json_encode([
+        'status' => 'ok',
+        'detail' => 'Sent via PHP mail()',
+    ], JSON_UNESCAPED_SLASHES), array_merge($commonHeaders, [
         'Content-Type'  => 'application/json; charset=utf-8',
         'Cache-Control' => 'no-store',
     ]));
@@ -2167,7 +2521,7 @@ if ($method === 'GET' && isset($_GET['status']) && count($_GET) === 1) {
 
     lazy_prune_slots($dataDir, $channels, $state, $now);
 
-    $statusData = build_admin_status_payload($dataDir, $channels, $state, $maxTotalBytes, $softLimitBytes, $maxMembers, $maxUserBytesLimit);
+    $statusData = build_admin_status_payload($dataDir, $channels, $state, $maxTotalBytes, $softLimitBytes, $maxMembers, $maxUserBytesLimit, $config);
 
     sync_save_and_respond(200, $lockFp, $stateFile, $state, json_encode($statusData, JSON_UNESCAPED_SLASHES), array_merge($commonHeaders, [
         'Content-Type'  => 'application/json; charset=utf-8',

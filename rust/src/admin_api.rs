@@ -47,6 +47,11 @@ pub fn admin_api_router() -> Router<AppState> {
         .route("/api/v1/admin/lock", get(api_get_lock_info))
         .route("/api/v1/admin/lock/selftest", post(api_run_lock_selftest))
         .route("/api/v1/admin/lock/gc", post(api_run_lock_gc))
+        .route("/api/v1/admin/maintenance/run", post(api_run_maintenance))
+        .route(
+            "/api/v1/admin/notifications/test",
+            post(api_test_notifications),
+        )
         .route("/api/v1/admin/audit", get(api_list_audit))
         .layer(map_response(add_no_store))
 }
@@ -111,6 +116,7 @@ async fn authorize_admin_api(
         .await
     {
         state.rate_limiter.record_admin_auth_failure(ip);
+        state.metrics.inc_admin_auth_failure();
         tracing::warn!(%ip, "Rejected invalid admin API bearer token");
         return Some(json_error(StatusCode::FORBIDDEN, "Invalid Bearer token"));
     }
@@ -134,7 +140,7 @@ async fn api_stats(
         return resp;
     }
     let now = unix_now();
-    match state.db.admin_status(&state.config, now) {
+    match state.collect_ops_snapshot(now) {
         Ok(stats) => (StatusCode::OK, Json(stats)).into_response(),
         Err(e) => db_err_to_response(e),
     }
@@ -638,6 +644,67 @@ async fn api_run_lock_gc(
         }
         Ok(Err(e)) => db_err_to_response(e),
         Err(_) => db_err_to_response(DbError::Backend("Lock GC task failed".to_string())),
+    }
+}
+
+async fn api_run_maintenance(
+    State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = authorize_admin_api(&state, peer, &headers).await {
+        return resp;
+    }
+    let now = unix_now();
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || st.run_maintenance_tracked(now)).await;
+    match res {
+        Ok(Ok(report)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "changed": report.changed(),
+                "summary": report.summary(),
+                "report": report,
+            })),
+        )
+            .into_response(),
+        Ok(Err(e)) => db_err_to_response(e),
+        Err(_) => db_err_to_response(DbError::Backend("Maintenance task failed".to_string())),
+    }
+}
+
+async fn api_test_notifications(
+    State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = authorize_admin_api(&state, peer, &headers).await {
+        return resp;
+    }
+    if !state.config.notifications.enabled {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Notifications are disabled in configuration",
+        );
+    }
+    let now = unix_now();
+    match crate::notifier::send_test_notification(&state).await {
+        Ok(detail) => {
+            let _ = state.db.append_audit_log(
+                "admin_api",
+                "test_notification",
+                "notifications",
+                &detail,
+                now,
+            );
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "status": "ok", "detail": detail })),
+            )
+                .into_response()
+        }
+        Err(err) => json_error(StatusCode::BAD_GATEWAY, &err),
     }
 }
 

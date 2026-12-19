@@ -438,6 +438,27 @@ run_blackbox_protocol_suite() {
   assert_contains "$st_json" "\"runtime\":\"$label\"" "GET ?status includes runtime=$label"
   assert_contains "$st_json" "\"max_members\":" "GET ?status includes max_members"
   assert_contains "$st_json" "\"max_user_bytes\":" "GET ?status includes max_user_bytes"
+  assert_contains "$st_json" "\"channel_bytes\":" "GET ?status includes channel_bytes"
+  assert_contains "$st_json" "\"lock_used_inodes\":" "GET ?status includes lock_used_inodes"
+  assert_contains "$st_json" "\"lock_max_inodes\":" "GET ?status includes lock_max_inodes"
+  assert_contains "$st_json" "\"lock_used_buckets\":" "GET ?status includes lock_used_buckets"
+  assert_contains "$st_json" "\"lock_max_buckets\":" "GET ?status includes lock_max_buckets"
+  assert_contains "$st_json" "\"lock_frozen_buckets\":0" "GET ?status includes lock_frozen_buckets=0"
+  assert_contains "$st_json" "\"lock_selftest_passed\":" "GET ?status includes lock_selftest_passed"
+
+  local tm_ts tm_nonce tm_sig tm_code tm_body
+  tm_ts="$(date +%s)"
+  tm_nonce="$(rand_nonce)"
+  tm_sig="$("$helper_bin" sign-test sign-admin --sk "$admin_sk" --action POST_ADMIN_TEST_MAIL --ts "$tm_ts" --nonce "$tm_nonce")"
+  tm_body="$TMP_ROOT/admin_test_mail_${label}.json"
+  tm_code="$(curl -s -o "$tm_body" -w '%{http_code}' -X POST \
+    -H "X-Drop-Pubkey: $admin_pk" \
+    -H "X-Drop-Timestamp: $tm_ts" \
+    -H "X-Drop-Nonce: $tm_nonce" \
+    -H "X-Drop-Signature: $tm_sig" \
+    "${endpoint}?admin_test_mail")"
+  assert_eq "$tm_code" "400" "POST ?admin_test_mail returns 400 when notifications disabled ($label)"
+  assert_contains "$(cat "$tm_body")" "Notifications are disabled in configuration" "POST ?admin_test_mail explains disabled state ($label)"
 
   local cfg_ts cfg_nonce cfg_sig
   printf '{"max_total_storage_mb":512,"max_members":10,"max_user_storage_mb":5}' > "$TMP_ROOT/admin_cfg_bad.json"

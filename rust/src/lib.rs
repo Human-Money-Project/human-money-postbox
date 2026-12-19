@@ -2,11 +2,14 @@
 
 pub mod admin_api;
 pub mod admin_ui;
+pub mod admin_ui_overview;
 pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod locks;
 pub mod mailer;
+pub mod metrics;
+pub mod notifier;
 pub mod ratelimit;
 pub mod state;
 pub mod sync_routes;
@@ -16,16 +19,31 @@ use std::net::SocketAddr;
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
-use axum::http::Method;
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::Router;
+use axum::routing::get;
+use axum::{Json, Router};
 
 use crate::ratelimit::extract_client_ip;
 use crate::state::{json_error, AppState};
 
 pub const SYNC_PROTOCOL_VERSION: u32 = 1;
 const WEB_FORM_MAX_BODY_BYTES: usize = 64 * 1024;
+
+async fn health_handler(State(state): State<AppState>) -> Response {
+    let mut resp = match state.db.health_check() {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))).into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "status": "error" })),
+        )
+            .into_response(),
+    };
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
 
 async fn ip_rate_limit_middleware(
     State(state): State<AppState>,
@@ -54,6 +72,7 @@ async fn ip_rate_limit_middleware(
     if ip_allowed {
         return next.run(req).await;
     }
+    state.metrics.inc_rate_limited();
 
     let path = req.uri().path();
     let method = req.method().clone();
@@ -92,6 +111,7 @@ async fn ip_rate_limit_middleware(
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/health", get(health_handler))
         .merge(sync_routes::sync_router(&state.config))
         .merge(web_routes::web_router(&state.config))
         .merge(admin_ui::admin_ui_router(&state.config))

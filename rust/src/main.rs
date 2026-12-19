@@ -15,13 +15,15 @@ use human_money_postbox::build_router;
 use human_money_postbox::config::Config;
 use human_money_postbox::crypto::{
     canonical_revocation_message, format_admin_post_lock_selftest_message,
-    format_admin_put_config_message, format_admin_put_lock_delegate_message,
-    format_admin_put_members_message, format_admin_put_revoke_message, format_admin_status_message,
-    format_delete_account_message, format_lock_delegate_signature_message, hash_admin_token,
-    leading_zero_bits, parse_member_message, random_hex, sha256_hex, unix_now, RevocationNotice,
+    format_admin_post_test_mail_message, format_admin_put_config_message,
+    format_admin_put_lock_delegate_message, format_admin_put_members_message,
+    format_admin_put_revoke_message, format_admin_status_message, format_delete_account_message,
+    format_lock_delegate_signature_message, hash_admin_token, leading_zero_bits,
+    parse_member_message, random_hex, sha256_hex, unix_now, RevocationNotice,
     RevocationReplacementTarget,
 };
 use human_money_postbox::locks::LockDelegation;
+use human_money_postbox::notifier;
 use human_money_postbox::state::AppState;
 
 #[derive(Parser)]
@@ -258,17 +260,35 @@ async fn run_serve(config_opt: Option<PathBuf>, bind_override: Option<String>) -
 
     let maint_state = state.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        // Run one initial notification baseline/check shortly after startup so
+        // `last_report_period` is initialized and any already-frozen buckets alert immediately.
+        let init_state = maint_state.clone();
+        notifier::run_notification_pass(&init_state, unix_now()).await;
+
+        let mut interval = tokio::time::interval(Duration::from_secs(3600));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await; // consume immediate first tick; next tick fires in 1 hour
+
         loop {
-            interval.tick().await;
-            let st = maint_state.clone();
-            let res =
-                tokio::task::spawn_blocking(move || st.db.run_maintenance(&st.config, unix_now()))
+            tokio::select! {
+                _ = interval.tick() => {
+                    let st = maint_state.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        st.run_maintenance_tracked(unix_now())
+                    })
                     .await;
-            match res {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => error!(error = %e, "Background maintenance pass failed"),
-                Err(e) => error!(error = %e, "Background maintenance task panicked"),
+                    match res {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => error!(error = %e, "Background maintenance pass failed"),
+                        Err(e) => error!(error = %e, "Background maintenance task panicked"),
+                    }
+                    notifier::run_notification_pass(&maint_state, unix_now()).await;
+                }
+                _ = maint_state.alert_notify.notified() => {
+                    // Coalesce bursts of Self-Freeze events into a single notification pass.
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    notifier::run_notification_pass(&maint_state, unix_now()).await;
+                }
             }
         }
     });
@@ -522,6 +542,9 @@ fn run_sign_test(cmd: SignTestCmd) -> i32 {
                 }
                 "POST_LOCK_SELFTEST" => {
                     format_admin_post_lock_selftest_message(ts, &nonce, &body_hash)
+                }
+                "POST_ADMIN_TEST_MAIL" => {
+                    format_admin_post_test_mail_message(ts, &nonce, &body_hash)
                 }
                 other => {
                     eprintln!("Unsupported admin action '{}'", other);

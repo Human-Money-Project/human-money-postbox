@@ -163,6 +163,17 @@ pub fn format_admin_post_lock_selftest_message(
     )
 }
 
+pub fn format_admin_post_test_mail_message(
+    timestamp: i64,
+    nonce: &str,
+    body_sha256_hex: &str,
+) -> String {
+    format!(
+        "HUMOCO-DROP-ADMIN-V1\nPOST_ADMIN_TEST_MAIL\n{}\n{}\n{}",
+        timestamp, nonce, body_sha256_hex
+    )
+}
+
 pub fn is_valid_lock_delegation_url(url: &str) -> bool {
     humoco_proto::is_valid_locator_url(url)
 }

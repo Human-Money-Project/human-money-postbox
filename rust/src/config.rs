@@ -27,6 +27,9 @@ const RESERVED_DATA_DIRS: [&str; 4] = ["anchors", "sync", "admin", "api"];
 const RESERVED_ROUTE_PREFIXES: [&str; 5] = ["anchors", "sync", "sync.php", "admin", "api"];
 const ALLOWED_EMAIL_TRANSPORTS: [&str; 3] = ["log", "sendmail", "smtp"];
 const ALLOWED_SMTP_TLS_MODES: [&str; 3] = ["tls", "starttls", "plain"];
+const ALLOWED_NOTIFICATION_LANGS: [&str; 2] = ["en", "de"];
+const ALLOWED_WEBHOOK_FORMATS: [&str; 5] = ["ntfy", "slack", "discord", "gotify", "json"];
+const ALLOWED_REPORT_SCHEDULES: [&str; 3] = ["off", "weekly", "monthly"];
 const MAX_TOTAL_STORAGE_MB: u64 = 10_485_760;
 const MAX_ADMIN_MEMBERS_CAP: usize = 100_000;
 
@@ -67,6 +70,8 @@ pub struct Config {
     #[serde(default)]
     pub email: EmailConfig,
     #[serde(default)]
+    pub notifications: NotificationsConfig,
+    #[serde(default)]
     pub lock: LockConfig,
     #[serde(default = "default_profiles")]
     pub profiles: BTreeMap<String, ProfileConfig>,
@@ -81,6 +86,7 @@ impl Default for Config {
             media: MediaConfig::default(),
             security: SecurityConfig::default(),
             email: EmailConfig::default(),
+            notifications: NotificationsConfig::default(),
             lock: LockConfig::default(),
             profiles: default_profiles(),
         }
@@ -379,6 +385,58 @@ impl Default for EmailConfig {
             from_name: "Human Money Postbox".to_string(),
             token_ttl_minutes: 30,
             sendmail_path: "/usr/sbin/sendmail".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationsConfig {
+    pub enabled: bool,
+    pub language: String,
+    pub admin_email: String,
+    pub webhook_url: String,
+    pub webhook_format: String,
+    pub webhook_bearer_token: String,
+    pub alert_cooldown_hours: u32,
+    pub storage_warn_percent: u8,
+    pub disk_warn_percent: u8,
+    pub report_schedule: String,
+}
+
+impl fmt::Debug for NotificationsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NotificationsConfig")
+            .field("enabled", &self.enabled)
+            .field("language", &self.language)
+            .field("admin_email", &self.admin_email)
+            .field("webhook_url", &self.webhook_url)
+            .field("webhook_format", &self.webhook_format)
+            .field(
+                "webhook_bearer_token",
+                &redacted_marker(&self.webhook_bearer_token),
+            )
+            .field("alert_cooldown_hours", &self.alert_cooldown_hours)
+            .field("storage_warn_percent", &self.storage_warn_percent)
+            .field("disk_warn_percent", &self.disk_warn_percent)
+            .field("report_schedule", &self.report_schedule)
+            .finish()
+    }
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            language: "en".to_string(),
+            admin_email: String::new(),
+            webhook_url: String::new(),
+            webhook_format: "ntfy".to_string(),
+            webhook_bearer_token: String::new(),
+            alert_cooldown_hours: 24,
+            storage_warn_percent: 80,
+            disk_warn_percent: 90,
+            report_schedule: "off".to_string(),
         }
     }
 }
@@ -709,6 +767,19 @@ impl Config {
         }
         self.email.transport = self.email.transport.trim().to_ascii_lowercase();
         self.email.smtp_tls_mode = self.email.smtp_tls_mode.trim().to_ascii_lowercase();
+        self.notifications.language = self.notifications.language.trim().to_ascii_lowercase();
+        self.notifications.admin_email = self.notifications.admin_email.trim().to_string();
+        self.notifications.webhook_url = self.notifications.webhook_url.trim().to_string();
+        self.notifications.webhook_format = self
+            .notifications
+            .webhook_format
+            .trim()
+            .to_ascii_lowercase();
+        self.notifications.report_schedule = self
+            .notifications
+            .report_schedule
+            .trim()
+            .to_ascii_lowercase();
         for prof in self.profiles.values_mut() {
             if let Some(card) = prof.channels.get("card").cloned() {
                 prof.channels
@@ -993,6 +1064,53 @@ impl Config {
             return Err(ConfigError::Validation(
                 "lock.max_entries_per_bound_bucket must be >= 1".to_string(),
             ));
+        }
+
+        if !ALLOWED_NOTIFICATION_LANGS.contains(&self.notifications.language.as_str()) {
+            return Err(ConfigError::Validation(format!(
+                "notifications.language '{}' must be one of: en, de",
+                self.notifications.language
+            )));
+        }
+        if !ALLOWED_WEBHOOK_FORMATS.contains(&self.notifications.webhook_format.as_str()) {
+            return Err(ConfigError::Validation(format!(
+                "notifications.webhook_format '{}' must be one of: ntfy, slack, discord, gotify, json",
+                self.notifications.webhook_format
+            )));
+        }
+        if !ALLOWED_REPORT_SCHEDULES.contains(&self.notifications.report_schedule.as_str()) {
+            return Err(ConfigError::Validation(format!(
+                "notifications.report_schedule '{}' must be one of: off, weekly, monthly",
+                self.notifications.report_schedule
+            )));
+        }
+        if !(1..=720).contains(&self.notifications.alert_cooldown_hours) {
+            return Err(ConfigError::Validation(
+                "notifications.alert_cooldown_hours must be between 1 and 720".to_string(),
+            ));
+        }
+        if !(1..=99).contains(&self.notifications.storage_warn_percent) {
+            return Err(ConfigError::Validation(
+                "notifications.storage_warn_percent must be between 1 and 99".to_string(),
+            ));
+        }
+        if !(1..=99).contains(&self.notifications.disk_warn_percent) {
+            return Err(ConfigError::Validation(
+                "notifications.disk_warn_percent must be between 1 and 99".to_string(),
+            ));
+        }
+        if self.notifications.enabled
+            && !self.notifications.admin_email.is_empty()
+            && !is_safe_email_addr(&self.notifications.admin_email)
+        {
+            return Err(ConfigError::Validation(
+                "notifications.admin_email must be a valid email address without control chars"
+                    .to_string(),
+            ));
+        }
+        if self.notifications.enabled && !self.notifications.webhook_url.is_empty() {
+            crate::notifier::validate_webhook_url(&self.notifications.webhook_url)
+                .map_err(ConfigError::Validation)?;
         }
 
         Ok(())

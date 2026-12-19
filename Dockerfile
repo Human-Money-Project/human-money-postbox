@@ -28,7 +28,7 @@ RUN mkdir -p /var/lib/human-money-postbox/data \
 USER humoco
 
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD curl -sf http://127.0.0.1:8080/sync.php?info >/dev/null || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD curl -sf http://127.0.0.1:8080/health >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/human-money-postbox"]
 CMD ["serve", "--config", "/etc/human-money-postbox/config.toml", "--bind", "0.0.0.0:8080"]

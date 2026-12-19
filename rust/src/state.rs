@@ -6,9 +6,10 @@ use axum::Json;
 use serde::Serialize;
 
 use crate::config::Config;
-use crate::crypto::TokenVerifierCache;
-use crate::db::{DbError, SyncDb};
+use crate::crypto::{unix_now, TokenVerifierCache};
+use crate::db::{AdminStatusResponse, DbError, RustOpsStats, SyncDb};
 use crate::mailer::Mailer;
+use crate::metrics::{probe_db_and_disk_bytes, RuntimeMetrics};
 use crate::ratelimit::RateLimiter;
 
 #[derive(Clone)]
@@ -18,6 +19,8 @@ pub struct AppState {
     pub rate_limiter: Arc<RateLimiter>,
     pub token_verifier: Arc<TokenVerifierCache>,
     pub mailer: Arc<Mailer>,
+    pub metrics: Arc<RuntimeMetrics>,
+    pub alert_notify: Arc<tokio::sync::Notify>,
 }
 
 impl AppState {
@@ -27,7 +30,7 @@ impl AppState {
             &cfg.server.server_pepper_hex,
         )?);
         if cfg.lock.enabled {
-            let _ = db.get_or_run_lock_selftest(&cfg, crate::crypto::unix_now())?;
+            let _ = db.get_or_run_lock_selftest(&cfg, unix_now())?;
         }
         let rate_limiter = Arc::new(RateLimiter::new_with_seal_limits(
             cfg.security.ip_requests_per_minute,
@@ -44,7 +47,80 @@ impl AppState {
             rate_limiter,
             token_verifier: Arc::new(TokenVerifierCache::default()),
             mailer,
+            metrics: Arc::new(RuntimeMetrics::new(unix_now())),
+            alert_notify: Arc::new(tokio::sync::Notify::new()),
         })
+    }
+
+    pub async fn send_mail_tracked(
+        &self,
+        to: &str,
+        subject: &str,
+        body: &str,
+    ) -> Result<(), String> {
+        let res = self.mailer.send_mail(to, subject, body).await;
+        if res.is_err() {
+            self.metrics.inc_mail_failure();
+        }
+        res
+    }
+
+    /// Single source of truth feeding `/admin`, `/api/v1/admin/stats`, and `notifier.rs`.
+    pub fn collect_ops_snapshot(&self, now_secs: u64) -> Result<AdminStatusResponse, DbError> {
+        let mut status = self.db.admin_status(&self.config, now_secs)?;
+        let users = self.db.user_pool_breakdown(&self.config, now_secs)?;
+        let disk = probe_db_and_disk_bytes(&self.config.server.db_path);
+        let counters = self.metrics.counters(now_secs);
+        let nstate = self.db.load_notification_state().unwrap_or_default();
+        let notifications =
+            crate::notifier::build_notification_summary(&self.config.notifications, &nstate);
+        status.ops = Some(RustOpsStats {
+            db_file_bytes: disk.db_file_bytes,
+            disk_free_bytes: disk.disk_free_bytes,
+            disk_total_bytes: disk.disk_total_bytes,
+            media_channel_max_bytes: self.config.media_channel_max_bytes(),
+            users,
+            uptime_secs: counters.uptime_secs,
+            rate_limited_requests: counters.rate_limited_requests,
+            admin_auth_failures: counters.admin_auth_failures,
+            mail_failures: counters.mail_failures,
+            lock_conflicts: counters.lock_conflicts,
+            last_maintenance: self.metrics.last_maintenance(),
+            notifications,
+        });
+        Ok(status)
+    }
+
+    /// Runs a maintenance pass synchronously and records the result in `RuntimeMetrics`.
+    pub fn run_maintenance_tracked(
+        &self,
+        now_secs: u64,
+    ) -> Result<crate::db::MaintenanceReport, DbError> {
+        match self.db.run_maintenance(&self.config, now_secs) {
+            Ok(report) => {
+                self.metrics
+                    .record_maintenance(crate::metrics::MaintenanceSnapshot {
+                        ran_at: now_secs,
+                        ok: true,
+                        changed: report.changed(),
+                        summary: report.summary(),
+                        error: None,
+                    });
+                Ok(report)
+            }
+            Err(e) => {
+                let err_str = e.to_string();
+                self.metrics
+                    .record_maintenance(crate::metrics::MaintenanceSnapshot {
+                        ran_at: now_secs,
+                        ok: false,
+                        changed: false,
+                        summary: "failed".to_string(),
+                        error: Some(err_str),
+                    });
+                Err(e)
+            }
+        }
     }
 }
 

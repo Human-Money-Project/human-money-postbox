@@ -91,7 +91,7 @@ Empty body SHA-256 hex digest: `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934c
    ```text
    HUMOCO-DROP-ADMIN-V1\nSTATUS\n\n<timestamp>\n<nonce>\n<sha256_hex('')>
    ```
-   Returns JSON with `used_bytes`, `max_bytes`, `soft_limit_bytes`, `soft_warning`, `slot_count`, `channel_counts`, `admin_pubkey`, `max_members`, `max_user_bytes`, `protocol_version`, `server_version`, `runtime` (`"php"` or `"rust"`), and `max_active_lock_quarter` (`u16 | null`, highest non-expired lock quarter or `null`). Note: `server_version` and `runtime` are exposed **only** in admin-signed `GET ?status`, never on public `GET ?info`.
+   Returns JSON with `used_bytes`, `max_bytes`, `soft_limit_bytes`, `soft_warning`, `slot_count`, `channel_counts`, `channel_bytes`, `admin_pubkey`, `max_members`, `max_user_bytes`, `protocol_version`, `server_version`, `runtime` (`"php"` or `"rust"`), `max_active_lock_quarter` (`u16 | null`, highest non-expired lock quarter or `null`), `lock_used_inodes`, `lock_max_inodes`, `lock_used_buckets`, `lock_max_buckets`, `lock_frozen_buckets`, and `lock_selftest_passed` (`bool | null`). Note: `server_version` and `runtime` are exposed **only** in admin-signed `GET ?status`, never on public `GET ?info`.
 3. **`PUT ?admin_config`:**
    ```text
    HUMOCO-DROP-ADMIN-V1\nPUT_ADMIN_CONFIG\n\n<timestamp>\n<nonce>\n<sha256_hex(raw_body)>
@@ -118,7 +118,12 @@ Empty body SHA-256 hex digest: `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934c
    ```text
    HUMOCO-DROP-ADMIN-V1\nPOST_LOCK_SELFTEST\n<timestamp>\n<nonce>\n<sha256_hex(raw_body)>
    ```
-7. **`POST ?lock_ticket` (when using Member / Registered / Admin Ed25519 auth):**
+7. **`POST ?admin_test_mail`:**
+   ```text
+   HUMOCO-DROP-ADMIN-V1\nPOST_ADMIN_TEST_MAIL\n<timestamp>\n<nonce>\n<sha256_hex(raw_body)>
+   ```
+   Immediately sends a Zero-PII test alert/summary to the configured admin notification target(s) (`200 {"status":"ok",...}` on success, `400` if notifications are disabled/unconfigured, `502` on delivery error).
+8. **`POST ?lock_ticket` (when using Member / Registered / Admin Ed25519 auth):**
    ```text
    HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n<timestamp>\n<nonce>\n<sha256_hex(raw_body)>
    ```

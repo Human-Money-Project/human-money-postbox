@@ -99,11 +99,12 @@ pub(crate) fn parse_json_strict<T: serde::de::DeserializeOwned>(
 use crate::config::Config;
 use crate::crypto::{
     check_timestamp_window, format_admin_post_lock_selftest_message,
-    format_admin_put_config_message, format_admin_put_lock_delegate_message,
-    format_admin_put_members_message, format_admin_put_revoke_message, format_admin_status_message,
-    format_delete_account_message, normalize_pubkey_hex, parse_member_message, sha256_hex,
-    unix_now, validate_admin_member_channel, validate_channel, validate_nonce_hex,
-    verify_ed25519_hex, verify_revocation_notice, RevocationNotice,
+    format_admin_post_test_mail_message, format_admin_put_config_message,
+    format_admin_put_lock_delegate_message, format_admin_put_members_message,
+    format_admin_put_revoke_message, format_admin_status_message, format_delete_account_message,
+    normalize_pubkey_hex, parse_member_message, sha256_hex, unix_now,
+    validate_admin_member_channel, validate_channel, validate_nonce_hex, verify_ed25519_hex,
+    verify_revocation_notice, RevocationNotice,
 };
 use crate::db::{
     channel_companion, normalize_etag, AdminConfigOverrides, CompanionPrecondition,
@@ -218,6 +219,8 @@ async fn handle_sync_endpoint(
                 handle_post_deposit(&state, &headers, slot, client_ip, body).await
             } else if query_params.contains_key("post_ack") && query_params.len() == 1 {
                 handle_post_ack(&state, &headers, body).await
+            } else if query_params.contains_key("admin_test_mail") && query_params.len() == 1 {
+                handle_post_admin_test_mail(&state, &headers, body).await
             } else {
                 method_not_allowed()
             }
@@ -474,15 +477,24 @@ async fn handle_put_members(
         .db
         .put_admin_members(&state.config, &channel, &clean_pks, now)
     {
-        Ok(count) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "status": "ok",
-                "channel": channel,
-                "members": count,
-            })),
-        )
-            .into_response(),
+        Ok(count) => {
+            let _ = state.db.append_audit_log(
+                "admin_app",
+                "put_members",
+                &channel,
+                &format!("members={}", count),
+                now,
+            );
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "ok",
+                    "channel": channel,
+                    "members": count,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => db_err_to_response(e),
     }
 }
@@ -538,6 +550,16 @@ async fn handle_put_admin_config(state: &AppState, headers: &HeaderMap, body: Bo
     if let Err(e) = state.db.set_admin_config_overrides(&ov) {
         return db_err_to_response(e);
     }
+    let _ = state.db.append_audit_log(
+        "admin_app",
+        "put_admin_config",
+        "config",
+        &format!(
+            "total_mb={}, max_members={}, user_mb={}",
+            ov.max_total_storage_mb, ov.max_members, ov.max_user_storage_mb
+        ),
+        now,
+    );
 
     match state.db.admin_status(&state.config, now) {
         Ok(status) => {
@@ -583,11 +605,20 @@ async fn handle_put_revoke(state: &AppState, headers: &HeaderMap, body: Body) ->
 
     if should_clear {
         return match state.db.set_revocation(None) {
-            Ok(()) => (
-                StatusCode::OK,
-                Json(serde_json::json!({ "status": "ok", "revoked": false })),
-            )
-                .into_response(),
+            Ok(()) => {
+                let _ = state.db.append_audit_log(
+                    "admin_app",
+                    "revoke_clear",
+                    "revocation",
+                    "cleared",
+                    unix_now(),
+                );
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "status": "ok", "revoked": false })),
+                )
+                    .into_response()
+            }
             Err(e) => db_err_to_response(e),
         };
     }
@@ -655,15 +686,28 @@ async fn handle_put_revoke(state: &AppState, headers: &HeaderMap, body: Body) ->
     }
 
     match state.db.set_revocation(Some(&notice)) {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "status": "ok",
-                "revoked": true,
-                "revocation": notice,
-            })),
-        )
-            .into_response(),
+        Ok(()) => {
+            let _ = state.db.append_audit_log(
+                "admin_app",
+                "revoke_set",
+                "revocation",
+                &format!(
+                    "effective_at={}, replacement={}",
+                    notice.effective_at,
+                    notice.replacement.is_some()
+                ),
+                unix_now(),
+            );
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "ok",
+                    "revoked": true,
+                    "revocation": notice,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => db_err_to_response(e),
     }
 }
@@ -1085,12 +1129,74 @@ async fn handle_post_lock_selftest(state: &AppState, headers: &HeaderMap, body: 
 
     match state.db.run_lock_selftest(&state.config, now) {
         Ok(report) => {
+            let _ = state.db.append_audit_log(
+                "admin_app",
+                "lock_selftest",
+                "lock",
+                &format!("all_passed={}", report.all_passed),
+                now,
+            );
             let mut resp = (StatusCode::OK, Json(report)).into_response();
             resp.headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             resp
         }
         Err(e) => db_err_to_response(e),
+    }
+}
+
+async fn handle_post_admin_test_mail(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: Body,
+) -> Response {
+    if !state.config.mode.enable_admin_app {
+        return json_error(StatusCode::FORBIDDEN, "Admin app management disabled");
+    }
+    let (_bytes, now) = match verify_admin_request_with_body(
+        state,
+        headers,
+        body,
+        4096,
+        format_admin_post_test_mail_message,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    if !state.config.notifications.enabled {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Notifications are disabled in configuration",
+        );
+    }
+    match crate::notifier::send_test_notification(state).await {
+        Ok(detail) => {
+            let _ = state.db.append_audit_log(
+                "admin_app",
+                "test_notification",
+                "notifications",
+                &detail,
+                now,
+            );
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "status": "ok", "detail": detail })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            let _ = state.db.append_audit_log(
+                "admin_app",
+                "test_notification_failed",
+                "notifications",
+                "delivery failed",
+                now,
+            );
+            json_error(StatusCode::BAD_GATEWAY, &err)
+        }
     }
 }
 
@@ -1117,7 +1223,16 @@ async fn handle_put_lock_delegate(state: &AppState, headers: &HeaderMap, body: B
     };
 
     match state.db.set_lock_delegation(&state.config, del, now) {
-        Ok(saved) => (StatusCode::OK, Json(saved)).into_response(),
+        Ok(saved) => {
+            let _ = state.db.append_audit_log(
+                "admin_app",
+                "lock_delegate",
+                "lock",
+                "delegation updated",
+                now,
+            );
+            (StatusCode::OK, Json(saved)).into_response()
+        }
         Err(e) => db_err_to_response(e),
     }
 }
@@ -1248,6 +1363,12 @@ async fn handle_post_lock(state: &AppState, body: Body) -> Response {
 
     match state.db.process_lock_batch(&state.config, req, unix_now()) {
         Ok((code, body)) => {
+            if body.get("status").and_then(|v| v.as_str()) == Some("conflict") {
+                state.metrics.inc_lock_conflict();
+            }
+            if body.get("error").and_then(|v| v.as_str()) == Some("bucket_self_frozen") {
+                state.alert_notify.notify_one();
+            }
             let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             (status, Json(body)).into_response()
         }

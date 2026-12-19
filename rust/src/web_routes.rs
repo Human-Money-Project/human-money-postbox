@@ -677,8 +677,7 @@ async fn register_email_submit(
         pubkey, confirm_link, state.config.email.token_ttl_minutes
     );
     if let Err(err) = state
-        .mailer
-        .send_mail(
+        .send_mail_tracked(
             form.email.trim(),
             &format!(
                 "{} — Confirm Sync Key Activation",
@@ -1244,8 +1243,7 @@ async fn register_delete_request(
                 pubkey, del_link
             );
             let _ = state
-                .mailer
-                .send_mail(
+                .send_mail_tracked(
                     form.email.trim(),
                     &format!(
                         "{} — Confirm Account Deletion",

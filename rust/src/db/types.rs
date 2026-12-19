@@ -179,6 +179,8 @@ pub struct AdminStatusResponse {
     pub soft_warning: bool,
     pub slot_count: usize,
     pub channel_counts: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub channel_bytes: BTreeMap<String, u64>,
     pub admin_pubkey: String,
     pub max_members: usize,
     pub max_user_bytes: u64,
@@ -191,6 +193,84 @@ pub struct AdminStatusResponse {
     pub runtime: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_active_lock_quarter: Option<u16>,
+    #[serde(default)]
+    pub lock_used_inodes: u64,
+    #[serde(default)]
+    pub lock_max_inodes: u64,
+    #[serde(default)]
+    pub lock_used_buckets: u64,
+    #[serde(default)]
+    pub lock_max_buckets: u64,
+    #[serde(default)]
+    pub lock_frozen_buckets: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_selftest_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ops: Option<RustOpsStats>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UserPoolBreakdown {
+    pub free_users_count: usize,
+    pub max_free_users: usize,
+    pub profile_counts: BTreeMap<String, usize>,
+    pub status_counts: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NotificationState {
+    #[serde(default)]
+    pub last_alert_sent: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub last_alert_failed: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_report_period: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_report_sent_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_report_failed_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sent_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NotificationSummary {
+    pub enabled: bool,
+    pub language: String,
+    pub email_configured: bool,
+    pub admin_email: String,
+    pub webhook_configured: bool,
+    pub webhook_host: String,
+    pub webhook_format: String,
+    pub report_schedule: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_report_period: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sent_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RustOpsStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_file_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_free_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_total_bytes: Option<u64>,
+    pub media_channel_max_bytes: u64,
+    pub users: UserPoolBreakdown,
+    pub uptime_secs: u64,
+    pub rate_limited_requests: u64,
+    pub admin_auth_failures: u64,
+    pub mail_failures: u64,
+    pub lock_conflicts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_maintenance: Option<crate::metrics::MaintenanceSnapshot>,
+    pub notifications: NotificationSummary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,10 +348,60 @@ pub struct MaintenanceReport {
     pub normalized_free_expiries: usize,
     pub pruned_slots: usize,
     pub pruned_media: usize,
+    #[serde(default)]
+    pub pruned_post_inboxes: usize,
     pub pruned_inactive_free: usize,
     pub pruned_redeem_codes: usize,
     pub purged_lock_buckets: usize,
     pub purged_lock_entries: u64,
+}
+
+impl MaintenanceReport {
+    pub fn db_changed(&self) -> bool {
+        self.pruned_nonces > 0
+            || self.pruned_jtis > 0
+            || self.finalized_downgrades > 0
+            || self.normalized_free_expiries > 0
+            || self.pruned_slots > 0
+            || self.pruned_media > 0
+            || self.pruned_post_inboxes > 0
+            || self.pruned_inactive_free > 0
+            || self.pruned_redeem_codes > 0
+    }
+
+    pub fn changed(&self) -> bool {
+        self.db_changed() || self.purged_lock_buckets > 0
+    }
+
+    pub fn has_audit_changes(&self) -> bool {
+        self.finalized_downgrades > 0
+            || self.normalized_free_expiries > 0
+            || self.pruned_slots > 0
+            || self.pruned_media > 0
+            || self.pruned_post_inboxes > 0
+            || self.pruned_inactive_free > 0
+            || self.pruned_redeem_codes > 0
+            || self.purged_lock_buckets > 0
+    }
+
+    pub fn summary(&self) -> String {
+        if !self.changed() {
+            return "no changes".to_string();
+        }
+        format!(
+            "downgrades={}, free_norm={}, slots={}, media={}, post={}, inactive_free={}, codes={}, nonces={}, jtis={}, lock_buckets={}",
+            self.finalized_downgrades,
+            self.normalized_free_expiries,
+            self.pruned_slots,
+            self.pruned_media,
+            self.pruned_post_inboxes,
+            self.pruned_inactive_free,
+            self.pruned_redeem_codes,
+            self.pruned_nonces,
+            self.pruned_jtis,
+            self.purged_lock_buckets
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

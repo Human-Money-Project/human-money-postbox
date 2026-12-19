@@ -40,6 +40,11 @@ pub fn admin_ui_router(cfg: &Config) -> Router<AppState> {
         .route("/admin/codes/delete", post(admin_delete_code_submit))
         .route("/admin/lock/selftest", post(admin_lock_selftest_submit))
         .route("/admin/lock/gc", post(admin_lock_gc_submit))
+        .route("/admin/maintenance/run", post(admin_maintenance_run_submit))
+        .route(
+            "/admin/notifications/test",
+            post(admin_notifications_test_submit),
+        )
 }
 
 #[derive(Deserialize, Default)]
@@ -51,9 +56,13 @@ struct AdminPageQuery {
     #[serde(default)]
     status: String,
     #[serde(default)]
+    sort: String,
+    #[serde(default)]
     code_filter: String,
     #[serde(default)]
     page: usize,
+    #[serde(default)]
+    friends_page: usize,
     #[serde(default)]
     e: String,
 }
@@ -313,11 +322,23 @@ async fn admin_dashboard(
     );
 
     match tab {
-        "overview" => render_overview_tab(&state, &admin_base, &csrf, now, &mut body),
+        "overview" => crate::admin_ui_overview::render_overview_tab(
+            &state,
+            &admin_base,
+            &csrf,
+            now,
+            &mut body,
+        ),
         "users" => render_users_tab(&state, &admin_base, &csrf, &q, now, &mut body),
         "codes" => render_codes_tab(&state, &admin_base, &csrf, &q, now, &mut body),
         "audit" => render_audit_tab(&state, &mut body),
-        _ => render_overview_tab(&state, &admin_base, &csrf, now, &mut body),
+        _ => crate::admin_ui_overview::render_overview_tab(
+            &state,
+            &admin_base,
+            &csrf,
+            now,
+            &mut body,
+        ),
     }
 
     let label_salt = state.db.admin_label_salt().unwrap_or_default();
@@ -605,244 +626,6 @@ async fn admin_dashboard(
     )
 }
 
-fn render_overview_tab(
-    state: &AppState,
-    admin_base: &str,
-    csrf: &str,
-    now: u64,
-    body: &mut String,
-) {
-    match state.db.get_revocation() {
-        Ok(Some(rev)) => {
-            let repl = rev
-                .replacement
-                .as_ref()
-                .map(|r| r.write_url.as_str())
-                .unwrap_or("none");
-            let _ = write!(
-                body,
-                r#"<div class="alert warn"><strong>Active Revocation Notice:</strong> Replacement URL <code>{}</code> (effective {}, issued {}).</div>"#,
-                escape_html(repl),
-                escape_html(&format_utc_timestamp(rev.effective_at)),
-                escape_html(&format_utc_timestamp(rev.issued_at))
-            );
-        }
-        Ok(None) => {}
-        Err(e) => {
-            let _ = write!(
-                body,
-                r#"<div class="alert err">Failed to read revocation state: {}</div>"#,
-                escape_html(&sanitize_db_err_for_ui(&e))
-            );
-        }
-    }
-
-    if !state.config.mode.enable_public_registration {
-        body.push_str(
-            r#"<div class="alert warn"><strong>Friends-Only Mode:</strong> <code>enable_public_registration</code> is <code>false</code>. Registered users &amp; redeem codes will not grant sync access unless public registration is enabled.</div>"#,
-        );
-    }
-    if state.config.gate_enabled("email") && state.config.email.transport != "smtp" {
-        let _ = write!(
-            body,
-            r#"<div class="alert warn"><strong>Mail Transport Notice:</strong> <code>email</code> registration gate is active, but <code>email.transport</code> is <code>{}</code> (emails are only logged, not delivered via SMTP).</div>"#,
-            escape_html(&state.config.email.transport)
-        );
-    }
-
-    match state.db.admin_status(&state.config, now) {
-        Ok(st) => {
-            if st.soft_warning {
-                let _ = write!(
-                    body,
-                    r#"<div class="alert warn"><strong>Storage Soft Warning:</strong> Used storage ({}) reached or exceeded soft warning threshold ({}).</div>"#,
-                    format_bytes(st.used_bytes),
-                    format_bytes(st.soft_limit_bytes)
-                );
-            }
-            let total_pct = pct(st.used_bytes, st.max_bytes);
-            let free_pct = pct(st.free_pool_used_bytes, st.free_pool_max_bytes);
-            let overrides_active = state
-                .db
-                .get_admin_config_overrides()
-                .ok()
-                .flatten()
-                .is_some();
-            let mut ch_list = String::new();
-            for (ch, cnt) in &st.channel_counts {
-                let _ = write!(
-                    ch_list,
-                    r#"<span class="badge info" style="margin:.15rem .25rem .15rem 0;">{}: {}</span>"#,
-                    escape_html(ch),
-                    cnt
-                );
-            }
-            if ch_list.is_empty() {
-                ch_list.push_str(r#"<span class="muted">No stored items yet</span>"#);
-            }
-            let gates = if state.config.mode.registration_gates.is_empty() {
-                "none".to_string()
-            } else {
-                state.config.mode.registration_gates.join(", ")
-            };
-            let _ = write!(
-                body,
-                r#"<div class="card">
-                <h2>Storage &amp; Server Overview</h2>
-                <div class="row">
-                  <div>
-                    <p><strong>Total Used:</strong> {used} / {max} ({total_pct}%)</p>
-                    <div class="progress {warn_cls}"><span style="width:{total_pct}%"></span></div>
-                    <p><strong>Free Pool:</strong> {free_used} / {free_max} ({free_pct}%)</p>
-                    <div class="progress"><span style="width:{free_pct}%"></span></div>
-                    <p class="muted">Stored items (slots + media): {slots}</p>
-                  </div>
-                  <div>
-                    <p><strong>Admin App Friends:</strong> {friends} / {max_friends} (max {user_cap}/user)</p>
-                    <p><strong>Registered Accounts:</strong> {reg_cnt}</p>
-                    <p><strong>Gates:</strong> <code>{gates}</code> | <strong>Admin App:</strong> {admin_app}</p>
-                    <p class="muted">Protocol v{proto} | Server v{sver} ({rt}){overrides_badge}</p>
-                  </div>
-                </div>
-                <div style="margin-top:.5rem;"><strong>Channel Counts:</strong> {ch_list}</div>
-                </div>"#,
-                used = format_bytes(st.used_bytes),
-                max = format_bytes(st.max_bytes),
-                total_pct = total_pct,
-                warn_cls = if st.soft_warning { "warn" } else { "" },
-                free_used = format_bytes(st.free_pool_used_bytes),
-                free_max = format_bytes(st.free_pool_max_bytes),
-                free_pct = free_pct,
-                slots = st.slot_count,
-                friends = st.admin_members_count,
-                max_friends = st.max_members,
-                user_cap = format_bytes(st.max_user_bytes),
-                reg_cnt = st.registered_users_count,
-                gates = escape_html(&gates),
-                admin_app = if state.config.mode.enable_admin_app {
-                    "enabled"
-                } else {
-                    "disabled"
-                },
-                proto = st.protocol_version,
-                sver = escape_html(&st.server_version),
-                rt = escape_html(&st.runtime),
-                overrides_badge = if overrides_active {
-                    r#" <span class="badge warn">Runtime PUT ?admin_config overrides active</span>"#
-                } else {
-                    ""
-                },
-                ch_list = ch_list
-            );
-        }
-        Err(e) => {
-            let _ = write!(
-                body,
-                r#"<div class="alert err">Failed to load storage status: {}</div>"#,
-                escape_html(&sanitize_db_err_for_ui(&e))
-            );
-        }
-    }
-
-    // Sync-Lock Card
-    if !state.config.lock.enabled {
-        body.push_str(r#"<div class="card"><h2>Sync-Lock Service</h2><span class="badge warn">Disabled</span><p class="muted">Enable <code>[lock] enabled = true</code> in <code>config.toml</code> to act as a Launch Blind Collision Lock node.</p></div>"#);
-        return;
-    }
-
-    let lock_info_res = state.db.get_lock_info_json(&state.config, now);
-    let counts_res = state.db.lock_bucket_count_and_inodes();
-    match (lock_info_res, counts_res) {
-        (Ok(info), Ok((used_buckets, used_inodes))) => {
-            let lock_pub = info.get("lock_pub").and_then(|v| v.as_str()).unwrap_or("");
-            let inode_warn = info
-                .get("inode_warning")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let selftest_ok = info
-                .get("selftest")
-                .and_then(|s| s.get("all_passed"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let selftest_ts = info
-                .get("selftest")
-                .and_then(|s| s.get("checked_at"))
-                .and_then(|v| v.as_u64());
-            let delegation_txt = match info.get("delegation").filter(|d| !d.is_null()) {
-                Some(d) => format!(
-                    "Delegated to <code>{}</code>",
-                    escape_html(d.get("write_url").and_then(|v| v.as_str()).unwrap_or("?"))
-                ),
-                None => "Active directly on this server (no delegation)".to_string(),
-            };
-            let inode_pct = pct(used_inodes, state.config.lock.max_inodes);
-            let bucket_pct = pct(used_buckets as u64, state.config.lock.max_buckets);
-            let _ = write!(
-                body,
-                r#"<div class="card">
-                <h2>Sync-Lock Service</h2>
-                <p><strong>Status:</strong> <span class="badge ok">Enabled</span> &nbsp; <strong>Selftest:</strong> <span class="badge {st_cls}">{st_lbl}</span> {st_ts}</p>
-                <p><strong>Lock Pubkey:</strong> <code>{lock_pub}</code> <button type="button" class="secondary sm" data-copy="{lock_pub}">Copy</button></p>
-                <p><strong>Delegation:</strong> {delegation}</p>
-                <div class="row">
-                  <div>
-                    <p><strong>Inodes:</strong> {u_inodes} / {m_inodes} ({inode_pct}%)</p>
-                    <div class="progress {inode_warn_cls}"><span style="width:{inode_pct}%"></span></div>
-                  </div>
-                  <div>
-                    <p><strong>Buckets:</strong> {u_buckets} / {m_buckets} ({bucket_pct}%)</p>
-                    <div class="progress"><span style="width:{bucket_pct}%"></span></div>
-                  </div>
-                </div>
-                <p class="muted">PoW base bits: {pow_base} | Public PoW tickets: {pow_tickets} ({ticket_bits} bits) | Note: Lock retention GC also runs automatically every 60s.</p>
-                <div class="actions-cell">
-                  <form method="POST" action="{admin_base}/lock/selftest" style="margin:0;">
-                    <input type="hidden" name="csrf" value="{csrf}">
-                    <button type="submit" class="secondary sm">Run Selftest Now</button>
-                  </form>
-                  <form method="POST" action="{admin_base}/lock/gc" style="margin:0;" data-confirm="Run quarterly lock retention garbage collection now?">
-                    <input type="hidden" name="csrf" value="{csrf}">
-                    <button type="submit" class="secondary sm">Run Lock GC Now</button>
-                  </form>
-                </div></div>"#,
-                st_cls = if selftest_ok { "ok" } else { "err" },
-                st_lbl = if selftest_ok { "PASS" } else { "FAIL" },
-                st_ts = selftest_ts
-                    .map(|t| format!(
-                        "<span class=\"muted\">({})</span>",
-                        escape_html(&format_utc_timestamp(t))
-                    ))
-                    .unwrap_or_default(),
-                lock_pub = escape_html(lock_pub),
-                delegation = delegation_txt,
-                u_inodes = used_inodes,
-                m_inodes = state.config.lock.max_inodes,
-                inode_pct = inode_pct,
-                inode_warn_cls = if inode_warn { "warn" } else { "" },
-                u_buckets = used_buckets,
-                m_buckets = state.config.lock.max_buckets,
-                bucket_pct = bucket_pct,
-                pow_base = state.config.lock.pow_base_bits,
-                pow_tickets = if state.config.lock.allow_pow_tickets {
-                    "on"
-                } else {
-                    "off"
-                },
-                ticket_bits = state.config.lock.ticket_pow_bits,
-                admin_base = escape_html(admin_base),
-                csrf = escape_html(csrf)
-            );
-        }
-        (Err(e), _) | (_, Err(e)) => {
-            let _ = write!(
-                body,
-                r#"<div class="alert err">Failed to load Sync-Lock info: {}</div>"#,
-                escape_html(&sanitize_db_err_for_ui(&e))
-            );
-        }
-    }
-}
-
 fn render_users_tab(
     state: &AppState,
     admin_base: &str,
@@ -945,6 +728,12 @@ fn render_users_tab(
                 <option value="grace" {s_grc}>Grace Period</option>
                 <option value="hybrid" {s_hyb}>Hybrid (App Friend + Registered)</option>
               </select>
+              <select id="userSortSelect" name="sort" aria-label="Sort users">
+                <option value="created" {so_cre}>Sort: Created</option>
+                <option value="bytes" {so_byt}>Sort: Storage Used</option>
+                <option value="activity" {so_act}>Sort: Last Activity</option>
+                <option value="expiry" {so_exp}>Sort: Expiry</option>
+              </select>
               <button type="submit" class="secondary sm" style="white-space:nowrap;">Apply</button>
             </div>
           </div>
@@ -966,12 +755,20 @@ fn render_users_tab(
         },
         s_grc = if q.status == "grace" { "selected" } else { "" },
         s_hyb = if q.status == "hybrid" { "selected" } else { "" },
+        so_cre = if q.sort.is_empty() || q.sort == "created" {
+            "selected"
+        } else {
+            ""
+        },
+        so_byt = if q.sort == "bytes" { "selected" } else { "" },
+        so_act = if q.sort == "activity" { "selected" } else { "" },
+        so_exp = if q.sort == "expiry" { "selected" } else { "" },
     );
 
     match state.db.list_admin_users(&state.config, now) {
         Ok(all_users) => {
             let needle = q.q.trim().to_ascii_lowercase();
-            let filtered: Vec<_> = all_users
+            let mut filtered: Vec<_> = all_users
                 .into_iter()
                 .filter(|u| match q.status.as_str() {
                     "active" => u.status == AccountStatus::Active,
@@ -990,6 +787,26 @@ fn render_users_tab(
                             .is_some_and(|e| e.to_ascii_lowercase().contains(&needle))
                 })
                 .collect();
+
+            match q.sort.as_str() {
+                "bytes" => filtered.sort_by(|a, b| {
+                    b.used_bytes
+                        .cmp(&a.used_bytes)
+                        .then_with(|| a.pubkey.cmp(&b.pubkey))
+                }),
+                "activity" => filtered.sort_by(|a, b| {
+                    b.last_activity_at
+                        .max(b.updated_at)
+                        .cmp(&a.last_activity_at.max(a.updated_at))
+                        .then_with(|| a.pubkey.cmp(&b.pubkey))
+                }),
+                "expiry" => filtered.sort_by(|a, b| {
+                    let ax = a.valid_until.unwrap_or(u64::MAX);
+                    let bx = b.valid_until.unwrap_or(u64::MAX);
+                    ax.cmp(&bx).then_with(|| a.pubkey.cmp(&b.pubkey))
+                }),
+                _ => {}
+            }
 
             let total = filtered.len();
             let page = q.page.max(1);
@@ -1111,9 +928,10 @@ fn render_users_tab(
                 body,
                 admin_base,
                 &format!(
-                    "tab=users&q={}&status={}",
+                    "tab=users&q={}&status={}&sort={}",
                     url_encode(&q.q),
-                    url_encode(&q.status)
+                    url_encode(&q.status),
+                    url_encode(&q.sort)
                 ),
                 clamped_page,
                 total_pages,
@@ -1135,11 +953,17 @@ fn render_users_tab(
         body.push_str(r#"<div class="card"><h2>App Friends (<code>ADMIN_MEMBERS</code> &mdash; Read-Only)</h2><p class="muted">Managed via the HuMoCo App Host Admin panel (<code>PUT ?members</code>). Note: Deleting a hybrid user above also clears their entries here, though the Admin App may re-push them on next sync if still trusted locally.</p>"#);
         match state.db.list_admin_members_summary() {
             Ok(members) => {
+                let m_total = members.len();
+                let m_page = q.friends_page.max(1);
+                let m_pages = m_total.div_ceil(PAGE_SIZE).max(1);
+                let m_clamped = m_page.min(m_pages);
+                let m_start = (m_clamped - 1) * PAGE_SIZE;
+
                 body.push_str(r#"<div class="table-wrap"><table><thead><tr><th>Stealth Pubkey</th><th>Channels</th><th>Usage</th><th>Flags</th></tr></thead><tbody>"#);
                 if members.is_empty() {
                     body.push_str(r#"<tr><td colspan="4" class="muted">No App Friends configured yet.</td></tr>"#);
                 }
-                for m in members.iter().take(100) {
+                for m in members.iter().skip(m_start).take(PAGE_SIZE) {
                     let short_pk = format_short_pubkey(&m.pubkey);
                     let mut flags = String::new();
                     if m.is_registered {
@@ -1164,6 +988,42 @@ fn render_users_tab(
                     );
                 }
                 body.push_str("</tbody></table></div>");
+                if m_pages > 1 {
+                    let _ = write!(
+                        body,
+                        r#"<div class="pager"><span class="muted">Showing {}–{} of {} App Friends (page {} / {})</span><div style="display:flex;gap:.5rem;">"#,
+                        m_start + 1,
+                        (m_start + PAGE_SIZE).min(m_total),
+                        m_total,
+                        m_clamped,
+                        m_pages
+                    );
+                    if m_clamped > 1 {
+                        let _ = write!(
+                            body,
+                            r#"<a class="btn secondary sm" href="{}?tab=users&q={}&status={}&sort={}&page={}&friends_page={}">Prev Friends</a>"#,
+                            escape_html(admin_base),
+                            url_encode(&q.q),
+                            url_encode(&q.status),
+                            url_encode(&q.sort),
+                            q.page.max(1),
+                            m_clamped - 1
+                        );
+                    }
+                    if m_clamped < m_pages {
+                        let _ = write!(
+                            body,
+                            r#"<a class="btn secondary sm" href="{}?tab=users&q={}&status={}&sort={}&page={}&friends_page={}">Next Friends</a>"#,
+                            escape_html(admin_base),
+                            url_encode(&q.q),
+                            url_encode(&q.status),
+                            url_encode(&q.sort),
+                            q.page.max(1),
+                            m_clamped + 1
+                        );
+                    }
+                    body.push_str("</div></div>");
+                }
             }
             Err(e) => {
                 let _ = write!(
@@ -1428,17 +1288,6 @@ fn render_pagination(
     body.push_str("</div></div>");
 }
 
-fn pct(part: u64, total: u64) -> u64 {
-    if total == 0 {
-        0
-    } else {
-        part.saturating_mul(100)
-            .checked_div(total)
-            .unwrap_or(100)
-            .min(100)
-    }
-}
-
 #[derive(Deserialize)]
 struct AdminLoginForm {
     token: String,
@@ -1468,6 +1317,7 @@ async fn admin_login_submit(
         .await;
     if !ok {
         state.rate_limiter.record_admin_auth_failure(ip);
+        state.metrics.inc_admin_auth_failure();
         tracing::warn!(%ip, "Rejected invalid admin UI login token");
         return admin_redirect(&format!("{}?e=invalid", base));
     }
@@ -2128,6 +1978,90 @@ async fn admin_lock_gc_submit(
                 &sid,
                 true,
                 "Lock GC task failed.".to_string(),
+                Vec::new(),
+            );
+        }
+    }
+    admin_tab_redirect(&state.config, "overview")
+}
+
+async fn admin_maintenance_run_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let base = admin_base_path(&state.config);
+    let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
+        return admin_redirect(&format!("{}?e=expired", base));
+    };
+    let now = unix_now();
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || st.run_maintenance_tracked(now)).await;
+    match res {
+        Ok(Ok(report)) => {
+            state.rate_limiter.set_admin_flash(
+                &sid,
+                false,
+                format!("Maintenance completed: {}.", report.summary()),
+                Vec::new(),
+            );
+        }
+        Ok(Err(e)) => {
+            state
+                .rate_limiter
+                .set_admin_flash(&sid, true, sanitize_db_err_for_ui(&e), Vec::new());
+        }
+        Err(_) => {
+            state.rate_limiter.set_admin_flash(
+                &sid,
+                true,
+                "Maintenance task failed.".to_string(),
+                Vec::new(),
+            );
+        }
+    }
+    admin_tab_redirect(&state.config, "overview")
+}
+
+async fn admin_notifications_test_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let base = admin_base_path(&state.config);
+    let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
+        return admin_redirect(&format!("{}?e=expired", base));
+    };
+    if !state.config.notifications.enabled {
+        state.rate_limiter.set_admin_flash(
+            &sid,
+            true,
+            "Notifications are disabled in config.toml.".to_string(),
+            Vec::new(),
+        );
+        return admin_tab_redirect(&state.config, "overview");
+    }
+    match crate::notifier::send_test_notification(&state).await {
+        Ok(detail) => {
+            let _ = state.db.append_audit_log(
+                "admin_ui",
+                "test_notification",
+                "notifications",
+                &detail,
+                unix_now(),
+            );
+            state.rate_limiter.set_admin_flash(
+                &sid,
+                false,
+                format!("Test notification: {}", detail),
+                Vec::new(),
+            );
+        }
+        Err(err) => {
+            state.rate_limiter.set_admin_flash(
+                &sid,
+                true,
+                format!("Test notification failed: {}", err),
                 Vec::new(),
             );
         }

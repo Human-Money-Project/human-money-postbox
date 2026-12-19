@@ -437,6 +437,8 @@ impl SyncDb {
         let post_acl = read_txn.open_table(POST_ACL)?;
         let post_inboxes = read_txn.open_table(POST_INBOXES)?;
         let quarter_idx = read_txn.open_table(LOCK_QUARTER_INDEX)?;
+        let lock_buckets = read_txn.open_table(LOCK_BUCKETS)?;
+        let lock_entries = read_txn.open_table(LOCK_ENTRIES)?;
 
         let mut admin_unique_pks = BTreeSet::new();
         for entry in admin_table.iter()? {
@@ -454,14 +456,21 @@ impl SyncDb {
         let mut free_pool_used_bytes = 0u64;
         let mut slot_count = 0usize;
         let mut channel_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut channel_bytes: BTreeMap<String, u64> = BTreeMap::new();
         let mut owner_free_cache: BTreeMap<String, bool> = BTreeMap::new();
 
         for entry in slot_meta.iter()? {
             let (_, v) = entry?;
             let meta: SlotMetaRecord = serde_json::from_slice(v.value())?;
+            let sz = meta.size as u64;
             slot_count += 1;
-            used_bytes = used_bytes.saturating_add(meta.size as u64);
+            used_bytes = used_bytes.saturating_add(sz);
             *channel_counts.entry(meta.channel.clone()).or_insert(0) += 1;
+            *channel_bytes.entry(meta.channel.clone()).or_insert(0) = channel_bytes
+                .get(&meta.channel)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(sz);
             if is_owner_free_pool(
                 cfg,
                 &admin_table,
@@ -470,16 +479,22 @@ impl SyncDb {
                 &meta.owner_pubkey,
                 now_secs,
             )? {
-                free_pool_used_bytes = free_pool_used_bytes.saturating_add(meta.size as u64);
+                free_pool_used_bytes = free_pool_used_bytes.saturating_add(sz);
             }
         }
 
         for entry in media_meta.iter()? {
             let (_, v) = entry?;
             let m: MediaMetaRecord = serde_json::from_slice(v.value())?;
+            let sz = m.size as u64;
             slot_count += 1;
-            used_bytes = used_bytes.saturating_add(m.size as u64);
+            used_bytes = used_bytes.saturating_add(sz);
             *channel_counts.entry("media".to_string()).or_insert(0) += 1;
+            *channel_bytes.entry("media".to_string()).or_insert(0) = channel_bytes
+                .get("media")
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(sz);
             if is_owner_free_pool(
                 cfg,
                 &admin_table,
@@ -488,13 +503,18 @@ impl SyncDb {
                 &m.owner_pubkey,
                 now_secs,
             )? {
-                free_pool_used_bytes = free_pool_used_bytes.saturating_add(m.size as u64);
+                free_pool_used_bytes = free_pool_used_bytes.saturating_add(sz);
             }
         }
         for entry in post_acl.iter()? {
             let (k, v) = entry?;
             let sz = v.value().len() as u64;
             used_bytes = used_bytes.saturating_add(sz);
+            *channel_bytes.entry("post".to_string()).or_insert(0) = channel_bytes
+                .get("post")
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(sz);
             if is_owner_free_pool(
                 cfg,
                 &admin_table,
@@ -512,6 +532,11 @@ impl SyncDb {
             used_bytes = used_bytes.saturating_add(sz);
             slot_count += 1;
             *channel_counts.entry("post".to_string()).or_insert(0) += 1;
+            *channel_bytes.entry("post".to_string()).or_insert(0) = channel_bytes
+                .get("post")
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(sz);
             if is_owner_free_pool(
                 cfg,
                 &admin_table,
@@ -542,6 +567,32 @@ impl SyncDb {
             })
             .filter(|&q| !crate::locks::is_quarter_retention_expired(q, now_secs));
 
+        let mut lock_used_buckets = 0u64;
+        let mut lock_frozen_buckets = 0u64;
+        for entry in lock_buckets.iter()? {
+            let (_, v) = entry?;
+            lock_used_buckets = lock_used_buckets.saturating_add(1);
+            if let Ok(rec) = serde_json::from_slice::<crate::locks::LockBucketRecord>(v.value()) {
+                if matches!(
+                    rec.freeze_state,
+                    crate::locks::BucketFreezeState::SelfFrozen { .. }
+                ) {
+                    lock_frozen_buckets = lock_frozen_buckets.saturating_add(1);
+                }
+            }
+        }
+        let lock_used_inodes = lock_entries.len()?;
+        let lock_selftest_passed = if cfg.lock.enabled {
+            server_meta
+                .get(crate::locks::LOCK_SELFTEST_META)?
+                .and_then(|g| {
+                    serde_json::from_slice::<crate::locks::SelftestReport>(g.value()).ok()
+                })
+                .map(|r| r.all_passed)
+        } else {
+            None
+        };
+
         Ok(AdminStatusResponse {
             used_bytes,
             max_bytes,
@@ -549,6 +600,7 @@ impl SyncDb {
             soft_warning: used_bytes >= soft_limit_bytes,
             slot_count,
             channel_counts,
+            channel_bytes,
             admin_pubkey: cfg.server.admin_pubkey.clone(),
             max_members: cfg.mode.max_admin_members,
             max_user_bytes,
@@ -560,7 +612,90 @@ impl SyncDb {
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             runtime: "rust".to_string(),
             max_active_lock_quarter,
+            lock_used_inodes,
+            lock_max_inodes: cfg.lock.max_inodes,
+            lock_used_buckets,
+            lock_max_buckets: cfg.lock.max_buckets,
+            lock_frozen_buckets,
+            lock_selftest_passed,
+            ops: None,
         })
+    }
+
+    pub fn user_pool_breakdown(
+        &self,
+        cfg: &Config,
+        now_secs: u64,
+    ) -> Result<UserPoolBreakdown, DbError> {
+        let read_txn = self.db.begin_read()?;
+        let server_meta = read_txn.open_table(SERVER_META)?;
+        let effective_cfg = Self::effective_config_in_txn(cfg, &server_meta)?;
+        let cfg = effective_cfg.as_ref();
+        let reg_table = read_txn.open_table(REGISTERED_USERS)?;
+        let grace_secs = (cfg.storage.downgrade_grace_days as u64).saturating_mul(86_400);
+
+        let mut free_users_count = 0usize;
+        let mut profile_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut status_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+        for entry in reg_table.iter()? {
+            let (_, v) = entry?;
+            let rec: RegisteredUserRecord = serde_json::from_slice(v.value())?;
+            let in_grace = rec
+                .valid_until
+                .is_some_and(|exp| now_secs > exp && now_secs <= exp.saturating_add(grace_secs));
+            let eff_profile = if rec
+                .valid_until
+                .is_some_and(|exp| now_secs > exp.saturating_add(grace_secs))
+            {
+                &cfg.mode.default_public_profile
+            } else {
+                &rec.profile
+            };
+            *profile_counts.entry(eff_profile.clone()).or_insert(0) += 1;
+            if rec.status == AccountStatus::Suspended {
+                *status_counts.entry("suspended".to_string()).or_insert(0) += 1;
+            } else if in_grace {
+                *status_counts.entry("grace".to_string()).or_insert(0) += 1;
+            } else {
+                *status_counts.entry("active".to_string()).or_insert(0) += 1;
+            }
+            if rec.status == AccountStatus::Active
+                && cfg
+                    .profiles
+                    .get(eff_profile)
+                    .is_some_and(|p| p.is_free_pool)
+            {
+                free_users_count += 1;
+            }
+        }
+
+        Ok(UserPoolBreakdown {
+            free_users_count,
+            max_free_users: cfg.storage.max_free_users,
+            profile_counts,
+            status_counts,
+        })
+    }
+
+    pub fn load_notification_state(&self) -> Result<NotificationState, DbError> {
+        let read_txn = self.db.begin_read()?;
+        let meta = read_txn.open_table(SERVER_META)?;
+        match meta.get(NOTIFICATIONS_STATE_META)? {
+            Some(g) => Ok(serde_json::from_slice(g.value())?),
+            None => Ok(NotificationState::default()),
+        }
+    }
+
+    pub fn save_notification_state(&self, state: &NotificationState) -> Result<(), DbError> {
+        let encoded = serde_json::to_vec(state)?;
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut meta = write_txn.open_table(SERVER_META)?;
+            meta.insert(NOTIFICATIONS_STATE_META, encoded.as_slice())?;
+        }
+        write_txn.commit()?;
+        Ok(())
     }
 
     pub fn list_admin_members_summary(&self) -> Result<Vec<AdminMemberSummary>, DbError> {

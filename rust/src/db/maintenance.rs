@@ -8,16 +8,28 @@ use crate::config::Config;
 const REDEEM_CODE_PRUNE_AGE_SECS: u64 = 30 * 86_400;
 
 impl SyncDb {
-    /// Background maintenance: prunes expired nonces, expired JTIs, expired TTL slots/media,
+    /// Lightweight read-only check used by `GET /health`.
+    pub fn health_check(&self) -> Result<(), DbError> {
+        let read_txn = self.db.begin_read()?;
+        let _ = read_txn.open_table(SERVER_META)?;
+        Ok(())
+    }
+
+    /// Background maintenance: prunes expired nonces, expired JTIs, expired TTL slots/media/post,
     /// completes overdue paid -> free downgrades past `downgrade_grace_days`, normalizes any
     /// legacy `valid_until` on the default public profile, prunes old expired/exhausted redeem
     /// codes, and purges inactive active free-pool accounts together with their remaining assets.
+    ///
+    /// Uses single-pass scans for `SLOT_META` and `MEDIA_META`, skips `write_txn.commit()` when
+    /// nothing changed (zero unnecessary SSD fsync), and skips `run_lock_gc()` unless the earliest
+    /// indexed quarter is actually retention-expired.
     pub fn run_maintenance(
         &self,
         cfg: &Config,
         now_secs: u64,
     ) -> Result<MaintenanceReport, DbError> {
         let mut report = MaintenanceReport::default();
+        let needs_lock_gc: bool;
         let write_txn = self.db.begin_write()?;
         {
             let server_meta = write_txn.open_table(SERVER_META)?;
@@ -35,6 +47,17 @@ impl SyncDb {
             let mut post_acl = write_txn.open_table(POST_ACL)?;
             let mut post_inboxes = write_txn.open_table(POST_INBOXES)?;
             let mut redeem_codes = write_txn.open_table(REDEEM_CODES)?;
+            let quarter_idx = write_txn.open_table(LOCK_QUARTER_INDEX)?;
+
+            needs_lock_gc = quarter_idx
+                .first()?
+                .and_then(|(k, _)| {
+                    k.value()
+                        .split(':')
+                        .next()
+                        .and_then(|q| q.parse::<u16>().ok())
+                })
+                .is_some_and(|q| crate::locks::is_quarter_retention_expired(q, now_secs));
 
             // 1. Expired nonces
             let mut expired_nonces = Vec::new();
@@ -104,7 +127,16 @@ impl SyncDb {
                 reg_table.insert(k.as_str(), v.as_slice())?;
             }
 
-            // 4. Prune expired slots & media by TTL
+            // 4. Single-pass scan for SLOT_META & MEDIA_META: TTL pruning + owner asset index
+            #[derive(Default)]
+            struct OwnerAssets {
+                slot_keys: Vec<String>,
+                media_ids: Vec<String>,
+                latest_write_ts: u64,
+            }
+            let track_inactive = cfg.storage.inactive_free_account_days > 0;
+            let mut owner_assets: HashMap<String, OwnerAssets> = HashMap::new();
+
             let mut exp_slots = Vec::new();
             for entry in slot_meta.iter()? {
                 let (k, v) = entry?;
@@ -119,6 +151,10 @@ impl SyncDb {
                 )?;
                 if is_ttl_expired(m.mtime, ttl_days, now_secs) {
                     exp_slots.push(k.value().to_string());
+                } else if track_inactive {
+                    let assets = owner_assets.entry(m.owner_pubkey).or_default();
+                    assets.slot_keys.push(k.value().to_string());
+                    assets.latest_write_ts = assets.latest_write_ts.max(m.mtime);
                 }
             }
             report.pruned_slots = exp_slots.len();
@@ -141,6 +177,11 @@ impl SyncDb {
                 )?;
                 if is_ttl_expired(m.created_at, ttl_days, now_secs) {
                     exp_media.push(k.value().to_string());
+                } else if track_inactive {
+                    let assets = owner_assets.entry(m.owner_pubkey).or_default();
+                    assets.media_ids.push(k.value().to_string());
+                    // Intentionally exclude last_access_at so foreign reads never keep dead accounts alive.
+                    assets.latest_write_ts = assets.latest_write_ts.max(m.created_at);
                 }
             }
             report.pruned_media = exp_media.len();
@@ -180,6 +221,7 @@ impl SyncDb {
                     }
                 }
             }
+            report.pruned_post_inboxes = post_updates.len();
             for (k, next_opt) in post_updates {
                 match next_opt {
                     Some(bytes) => {
@@ -193,32 +235,9 @@ impl SyncDb {
 
             // 5. Prune inactive active free-pool accounts (including remaining slots & media)
             //    after inactive_free_account_days
-            if cfg.storage.inactive_free_account_days > 0 {
+            if track_inactive {
                 let inactive_secs =
                     (cfg.storage.inactive_free_account_days as u64).saturating_mul(86_400);
-                #[derive(Default)]
-                struct OwnerAssets {
-                    slot_keys: Vec<String>,
-                    media_ids: Vec<String>,
-                    latest_write_ts: u64,
-                }
-                let mut owner_assets: HashMap<String, OwnerAssets> = HashMap::new();
-                for entry in slot_meta.iter()? {
-                    let (k, v) = entry?;
-                    let m: SlotMetaRecord = serde_json::from_slice(v.value())?;
-                    let assets = owner_assets.entry(m.owner_pubkey).or_default();
-                    assets.slot_keys.push(k.value().to_string());
-                    assets.latest_write_ts = assets.latest_write_ts.max(m.mtime);
-                }
-                for entry in media_meta.iter()? {
-                    let (k, v) = entry?;
-                    let m: MediaMetaRecord = serde_json::from_slice(v.value())?;
-                    let assets = owner_assets.entry(m.owner_pubkey).or_default();
-                    assets.media_ids.push(k.value().to_string());
-                    // Intentionally exclude last_access_at so foreign reads never keep dead accounts alive.
-                    assets.latest_write_ts = assets.latest_write_ts.max(m.created_at);
-                }
-
                 let mut to_remove: Vec<(String, Option<String>)> = Vec::new();
                 for entry in reg_table.iter()? {
                     let (_, v) = entry?;
@@ -296,29 +315,24 @@ impl SyncDb {
                 redeem_codes.remove(code.as_str())?;
             }
         }
-        write_txn.commit()?;
-        let (purged_buckets, purged_entries) = self.run_lock_gc(now_secs)?;
-        report.purged_lock_buckets = purged_buckets;
-        report.purged_lock_entries = purged_entries;
-        if report.finalized_downgrades > 0
-            || report.normalized_free_expiries > 0
-            || report.pruned_slots > 0
-            || report.pruned_media > 0
-            || report.pruned_inactive_free > 0
-            || report.pruned_redeem_codes > 0
-            || report.purged_lock_buckets > 0
-        {
-            let detail = format!(
-                "downgrades={}, free_norm={}, slots={}, media={}, inactive_free={}, codes={}, lock_buckets={}",
-                report.finalized_downgrades,
-                report.normalized_free_expiries,
-                report.pruned_slots,
-                report.pruned_media,
-                report.pruned_inactive_free,
-                report.pruned_redeem_codes,
-                report.purged_lock_buckets
+        if report.db_changed() {
+            write_txn.commit()?;
+        } else {
+            drop(write_txn);
+        }
+        if needs_lock_gc {
+            let (purged_buckets, purged_entries) = self.run_lock_gc(now_secs)?;
+            report.purged_lock_buckets = purged_buckets;
+            report.purged_lock_entries = purged_entries;
+        }
+        if report.has_audit_changes() {
+            let _ = self.append_audit_log(
+                "maintenance",
+                "cleanup",
+                "system",
+                &report.summary(),
+                now_secs,
             );
-            let _ = self.append_audit_log("maintenance", "cleanup", "system", &detail, now_secs);
         }
         Ok(report)
     }
