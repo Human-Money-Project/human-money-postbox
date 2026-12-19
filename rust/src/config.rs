@@ -1146,7 +1146,13 @@ impl Config {
     }
 
     pub fn register_url(&self) -> Option<String> {
-        if self.mode.enable_public_registration {
+        if self.mode.enable_public_registration
+            && self
+                .mode
+                .registration_gates
+                .iter()
+                .any(|g| self.gate_enabled(g))
+        {
             Some(format!(
                 "{}{}",
                 self.server.public_base_url, self.mode.register_path
@@ -1190,6 +1196,9 @@ impl Config {
 
     pub fn gate_enabled(&self, gate: &str) -> bool {
         if !self.mode.enable_public_registration {
+            return false;
+        }
+        if !self.mode.enable_builtin_ui && gate != "pow" {
             return false;
         }
         if gate == "email" && !self.email.enabled {
@@ -1467,6 +1476,38 @@ mod tests {
         ex.normalize();
         ex.validate().expect("config.example.toml must validate");
         assert_eq!(ex.email.max_accounts_per_email, 2);
+    }
+
+    #[test]
+    fn gate_enabled_disables_html_gates_when_builtin_ui_disabled() {
+        let mut cfg = valid_base_cfg();
+        cfg.mode.enable_public_registration = true;
+        cfg.email.enabled = true;
+        cfg.mode.registration_gates = vec![
+            "email".to_string(),
+            "code".to_string(),
+            "pow".to_string(),
+            "open".to_string(),
+        ];
+
+        // Positive baseline: with builtin UI enabled, all configured gates are active.
+        cfg.mode.enable_builtin_ui = true;
+        assert!(cfg.gate_enabled("email"));
+        assert!(cfg.gate_enabled("code"));
+        assert!(cfg.gate_enabled("pow"));
+        assert!(cfg.gate_enabled("open"));
+
+        // With builtin UI disabled, only the JSON PoW API remains mounted.
+        cfg.mode.enable_builtin_ui = false;
+        assert!(cfg.gate_enabled("pow"));
+        assert!(!cfg.gate_enabled("email"));
+        assert!(!cfg.gate_enabled("code"));
+        assert!(!cfg.gate_enabled("open"));
+        assert!(cfg.register_url().is_some());
+
+        // Without "pow" and without builtin UI, register_url must not be advertised.
+        cfg.mode.registration_gates = vec!["email".to_string(), "code".to_string()];
+        assert_eq!(cfg.register_url(), None);
     }
 
     #[test]
