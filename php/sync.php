@@ -21,7 +21,7 @@ if (!function_exists('sodium_crypto_sign_verify_detached') || !in_array('sha3-25
 }
 
 define('HUMOCO_SYNC_PROTOCOL_VERSION', 1);
-define('HUMOCO_SYNC_SERVER_VERSION', '0.4.5');
+define('HUMOCO_SYNC_SERVER_VERSION', '0.4.6');
 define('HUMOCO_SYNC_ADMIN_MEMBER_CHANNELS', ['card', 'wot', 'backup', 'post', 'media', 'lock']);
 define('HUMOCO_SYNC_INDEX_CHANNELS', ['card', 'card_delta', 'wot']);
 
@@ -32,7 +32,7 @@ define('HUMOCO_POST_INBOX_MAX_ENTRY_BYTES', 524288);
 define('HUMOCO_POST_INBOX_PERSONAL_MAX_ENTRIES', 4);
 define('HUMOCO_POST_INBOX_PERSONAL_MAX_BYTES', 524288);
 define('HUMOCO_POST_INBOX_OPEN_TOKEN_MAX_ENTRIES', 16);
-define('HUMOCO_POST_INBOX_OPEN_TOKEN_PER_IP_MAX_ENTRIES', 3);
+define('HUMOCO_POST_INBOX_OPEN_TOKEN_PER_IP_MAX_ENTRIES', 8);
 define('HUMOCO_POST_INBOX_OPEN_TOKEN_MAX_BYTES', 1048576);
 define('HUMOCO_POST_ACL_MAX_TICKET_HASHES', 2000);
 define('HUMOCO_POST_ACL_MAX_OPEN_TOKEN_HASHES', 2);
@@ -374,7 +374,7 @@ if (isset($channels['card']) && is_array($channels['card']) && !isset($channels[
 }
 if (isset($channels['backup']) && is_array($channels['backup']) && !isset($channels['backup_delta'])) {
     $channels['backup_delta'] = [
-        'max_bytes' => min(524288, (int)($channels['backup']['max_bytes'] ?? 524288)),
+        'max_bytes' => min(1048576, (int)($channels['backup']['max_bytes'] ?? 1048576)),
         'ttl_days'  => isset($channels['backup']['ttl_days']) ? (int)$channels['backup']['ttl_days'] : 180,
     ];
 }
@@ -3611,7 +3611,11 @@ if ($method === 'POST' && isset($_GET['post_deposit'], $_GET['slot']) && count($
     });
 
     if ($depositResult['status'] !== 200) {
-        sync_respond_json_error($depositResult['status'], $lockFp, $stateFile, $state, $depositResult['error'], $commonHeaders);
+        $errHeaders = $commonHeaders;
+        if ($depositResult['status'] === 429 && $depositResult['error'] === 'open_token_ip_quota_exceeded') {
+            $errHeaders['Retry-After'] = '15';
+        }
+        sync_respond_json_error($depositResult['status'], $lockFp, $stateFile, $state, $depositResult['error'], $errHeaders);
     }
     sync_save_and_respond(200, $lockFp, $stateFile, $state, json_encode([
         'status'     => 'ok',

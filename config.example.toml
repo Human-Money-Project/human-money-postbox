@@ -106,7 +106,7 @@ report_schedule = "off"
 
 [profiles.free]
 display_name = "Community Free"
-max_total_bytes = 1572864
+max_total_bytes = 4194304
 is_free_pool = true
 # Zero-PII GDPR default: store ONLY HMAC-SHA256(email, pepper), never the email address
 store_contact_email = false
@@ -124,11 +124,11 @@ max_bytes = 131072
 ttl_days = 90
 
 [profiles.free.channels.backup]
-max_bytes = 524288
+max_bytes = 2097152
 ttl_days = 90
 
 [profiles.free.channels.backup_delta]
-max_bytes = 262144
+max_bytes = 524288
 ttl_days = 90
 
 [profiles.free.channels.seal]
@@ -148,7 +148,7 @@ max_user_bytes = 1048576
 
 [profiles.friends]
 display_name = "Friends & Host Circle"
-max_total_bytes = 20971520
+max_total_bytes = 26214400
 is_free_pool = false
 store_contact_email = false
 
@@ -165,11 +165,11 @@ max_bytes = 262144
 ttl_days = 0
 
 [profiles.friends.channels.backup]
-max_bytes = 4194304
+max_bytes = 8388608
 ttl_days = 0
 
 [profiles.friends.channels.backup_delta]
-max_bytes = 524288
+max_bytes = 1048576
 ttl_days = 0
 
 [profiles.friends.channels.post]

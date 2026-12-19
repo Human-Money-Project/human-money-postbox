@@ -475,7 +475,7 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
         "free".to_string(),
         ProfileConfig {
             display_name: "Community Free".to_string(),
-            max_total_bytes: 1_572_864, // 1.5 MiB
+            max_total_bytes: 4_194_304, // 4 MiB
             is_free_pool: true,
             store_contact_email: false,
             channels: BTreeMap::from([
@@ -509,7 +509,7 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                 (
                     "backup".to_string(),
                     ChannelQuotaConfig {
-                        max_bytes: 524_288,
+                        max_bytes: 2_097_152,
                         ttl_days: 90,
                         max_user_count: None,
                         max_user_bytes: None,
@@ -518,7 +518,7 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                 (
                     "backup_delta".to_string(),
                     ChannelQuotaConfig {
-                        max_bytes: 262_144,
+                        max_bytes: 524_288,
                         ttl_days: 90,
                         max_user_count: None,
                         max_user_bytes: None,
@@ -593,7 +593,7 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                 (
                     "backup".to_string(),
                     ChannelQuotaConfig {
-                        max_bytes: 4_194_304,
+                        max_bytes: 8_388_608,
                         ttl_days: 0,
                         max_user_count: None,
                         max_user_bytes: None,
@@ -602,7 +602,7 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                 (
                     "backup_delta".to_string(),
                     ChannelQuotaConfig {
-                        max_bytes: 524_288,
+                        max_bytes: 1_048_576,
                         ttl_days: 0,
                         max_user_count: None,
                         max_user_bytes: None,
@@ -800,7 +800,7 @@ impl Config {
                 prof.channels
                     .entry("backup_delta".to_string())
                     .or_insert(ChannelQuotaConfig {
-                        max_bytes: 524_288.min(backup.max_bytes),
+                        max_bytes: 1_048_576.min(backup.max_bytes),
                         ttl_days: backup.ttl_days,
                         max_user_count: None,
                         max_user_bytes: None,
@@ -1601,7 +1601,7 @@ ttl_days = 240
         assert_eq!(friends_cd.max_bytes, 131_072);
         assert_eq!(friends_cd.ttl_days, 0);
         let friends_bd = friends.channels.get("backup_delta").unwrap();
-        assert_eq!(friends_bd.max_bytes, 524_288);
+        assert_eq!(friends_bd.max_bytes, 1_048_576);
         assert_eq!(friends_bd.ttl_days, 180);
 
         let free = cfg.profiles.get("free").unwrap();

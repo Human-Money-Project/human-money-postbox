@@ -16,8 +16,8 @@ return [
         'card'         => ['max_bytes' => 524288,  'ttl_days' => 30],
         'card_delta'   => ['max_bytes' => 131072,  'ttl_days' => 30],
         'wot'          => ['max_bytes' => 524288,  'ttl_days' => 30],
-        'backup'       => ['max_bytes' => 5242880, 'ttl_days' => 180],
-        'backup_delta' => ['max_bytes' => 524288,  'ttl_days' => 180],
+        'backup'       => ['max_bytes' => 8388608, 'ttl_days' => 180],
+        'backup_delta' => ['max_bytes' => 1048576, 'ttl_days' => 180],
         'seal'         => ['max_bytes' => 16384,   'ttl_days' => 365],
         'post'         => ['max_bytes' => 524288,  'ttl_days' => 90], // increase e.g. to 120+ if members stay offline longer between server moves
         'media'        => [

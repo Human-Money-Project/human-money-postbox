@@ -494,8 +494,8 @@ async fn open_token_quota_caps_at_3_per_ip_16_entries_and_1mib_leaving_contact_r
         200
     );
 
-    // 1. Single IP caps at 3 unacked open_token deposits -> 4th returns 429 open_token_ip_quota_exceeded
-    for i in 0u8..3 {
+    // 1. Single IP caps at 8 unacked open_token deposits -> 9th returns 429 open_token_ip_quota_exceeded with Retry-After: 15
+    for i in 0u8..8 {
         let (e, _, _) = build_post_box_entry(30 + i, 4096);
         let resp = srv
             .client
@@ -511,8 +511,8 @@ async fn open_token_quota_caps_at_3_per_ip_16_entries_and_1mib_leaving_contact_r
             .unwrap();
         assert_eq!(resp.status().as_u16(), 200);
     }
-    let (e_troll4, _, _) = build_post_box_entry(34, 4096);
-    let troll4 = srv
+    let (e_troll9, _, _) = build_post_box_entry(38, 4096);
+    let troll9 = srv
         .client
         .post(format!(
             "{}/sync.php?post_deposit&slot={}",
@@ -520,18 +520,25 @@ async fn open_token_quota_caps_at_3_per_ip_16_entries_and_1mib_leaving_contact_r
         ))
         .header("X-Forwarded-For", "203.0.113.10")
         .header("X-Post-Ticket", hex::encode(tok2))
-        .body(e_troll4)
+        .body(e_troll9)
         .send()
         .await
         .unwrap();
-    assert_eq!(troll4.status().as_u16(), 429);
+    assert_eq!(troll9.status().as_u16(), 429);
     assert_eq!(
-        troll4.json::<serde_json::Value>().await.unwrap()["error"],
+        troll9
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("15")
+    );
+    assert_eq!(
+        troll9.json::<serde_json::Value>().await.unwrap()["error"],
         "open_token_ip_quota_exceeded"
     );
 
-    // 2. Remaining 13 entries from distinct client IPs succeed up to 16 total -> 17th from fresh IP is 507
-    for i in 0u8..13 {
+    // 2. Remaining 8 entries from distinct client IPs succeed up to 16 total -> 17th from fresh IP is 507
+    for i in 0u8..8 {
         let tok = if i % 2 == 0 { &tok1 } else { &tok2 };
         let ip = format!("203.0.113.{}", 20 + (i / 3));
         let (e, _, _) = build_post_box_entry(40 + i, 4096);

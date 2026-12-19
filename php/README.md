@@ -69,8 +69,9 @@ return [
         'card'         => ['max_bytes' => 524288,  'ttl_days' => 30],
         'card_delta'   => ['max_bytes' => 131072,  'ttl_days' => 30],
         'wot'          => ['max_bytes' => 524288,  'ttl_days' => 30],
-        'backup'       => ['max_bytes' => 5242880, 'ttl_days' => 180],
-        'backup_delta' => ['max_bytes' => 524288,  'ttl_days' => 180],
+        'backup'       => ['max_bytes' => 8388608, 'ttl_days' => 180],
+        'backup_delta' => ['max_bytes' => 1048576, 'ttl_days' => 180],
+        // Note: raising backup.max_bytes above 8 MiB on shared hosting requires php.ini post_max_size >= 16M.
         'post'         => ['max_bytes' => 524288,  'ttl_days' => 90],
         'media'        => [
             'max_bytes'      => 524288,  // max 512 KB per encrypted image blob

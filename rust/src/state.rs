@@ -193,7 +193,14 @@ pub fn db_err_to_response(err: DbError) -> Response {
                 }
             }
             let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            json_error(code, &message)
+            let mut resp = json_error(code, &message);
+            if status == 429 && message == "open_token_ip_quota_exceeded" {
+                resp.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static("15"),
+                );
+            }
+            resp
         }
         DbError::Revoked(notice) => (
             StatusCode::GONE,
