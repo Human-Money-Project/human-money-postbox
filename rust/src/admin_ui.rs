@@ -10,7 +10,9 @@ use serde::Deserialize;
 
 use crate::config::Config;
 use crate::crypto::{
-    constant_time_eq_str, generate_session_csrf_pair, normalize_pubkey_hex, random_hex, unix_now,
+    constant_time_eq_str, create_admin_login_ticket, generate_session_csrf_pair,
+    normalize_pubkey_hex, random_hex, unix_now, verify_admin_login_ticket_at,
+    AdminLoginTicketError,
 };
 use crate::db::{AccountStatus, DbError, ExpiryUpdate, LabelUpdate};
 use crate::ratelimit::extract_client_ip;
@@ -172,6 +174,8 @@ fn map_login_error_code(code: &str) -> Option<&'static str> {
         "invalid" => Some("Invalid operator admin token."),
         "rate" => Some("Too many failed login attempts. Please wait a few minutes."),
         "expired" => Some("Your admin session has expired. Please sign in again."),
+        "ticket" => Some("Login form expired or invalid. Please try again."),
+        "too_fast" => Some("Please wait a moment and submit again."),
         _ => None,
     }
 }
@@ -199,6 +203,7 @@ async fn admin_dashboard(
         .filter(|id| state.rate_limiter.validate_admin_session(id))
     else {
         let label_salt = state.db.admin_label_salt().unwrap_or_default();
+        let login_ticket = create_admin_login_ticket(state.db.pepper(), unix_now());
         let mut body = String::new();
         if let Some(err_msg) = map_login_error_code(q.e.trim()) {
             let _ = write!(
@@ -212,6 +217,7 @@ async fn admin_dashboard(
             r#"<div class="card"><h2>Operator Admin Login</h2>
             <p class="muted">Sign in with your configured operator token. Browser-encrypted user labels are derived locally in your browser via WebCrypto and never sent in plaintext.</p>
             <form id="adminLoginForm" method="POST" action="{admin_base}/login" data-label-salt="{salt}">
+              <input type="hidden" name="ticket" value="{ticket}">
               <label for="admin-token-input">Operator Admin Token</label>
               <input id="admin-token-input" type="password" name="token" required autofocus autocomplete="current-password">
               <button id="adminLoginSubmit" type="submit">Sign In</button>
@@ -243,6 +249,7 @@ async fn admin_dashboard(
             </script>"#,
             admin_base = escape_html(&admin_base),
             salt = escape_html(&label_salt),
+            ticket = escape_html(&login_ticket),
             nonce = escape_html(&nonce)
         );
         return admin_html_response(
@@ -1297,6 +1304,8 @@ fn render_pagination(
 #[derive(Deserialize)]
 struct AdminLoginForm {
     token: String,
+    #[serde(default)]
+    ticket: String,
 }
 
 async fn admin_login_submit(
@@ -1311,8 +1320,29 @@ async fn admin_login_submit(
         state.config.server.trusted_proxy_hops,
     );
     let base = admin_base_path(&state.config);
+    let now = unix_now();
     if !state.rate_limiter.allow_admin_auth_ip(ip) {
         return admin_redirect(&format!("{}?e=rate", base));
+    }
+    let (ticket_exp, ticket_hash) = match verify_admin_login_ticket_at(
+        state.db.pepper(),
+        &form.ticket,
+        now,
+        state.admin_login_ticket_min_age_secs,
+    ) {
+        Ok(pair) => pair,
+        Err(AdminLoginTicketError::TooFast) => {
+            return admin_redirect(&format!("{}?e=too_fast", base));
+        }
+        Err(_) => {
+            return admin_redirect(&format!("{}?e=ticket", base));
+        }
+    };
+    if !state
+        .rate_limiter
+        .consume_admin_login_ticket(ticket_hash, ticket_exp, now)
+    {
+        return admin_redirect(&format!("{}?e=ticket", base));
     }
     let ok = state
         .token_verifier
@@ -1325,8 +1355,13 @@ async fn admin_login_submit(
         state.rate_limiter.record_admin_auth_failure(ip);
         state.metrics.inc_admin_auth_failure();
         tracing::warn!(%ip, "Rejected invalid admin UI login token");
+        // Strictly after the Argon2 semaphore permit has been dropped.
+        if !state.admin_auth_fail_delay.is_zero() {
+            tokio::time::sleep(state.admin_auth_fail_delay).await;
+        }
         return admin_redirect(&format!("{}?e=invalid", base));
     }
+    state.rate_limiter.clear_admin_auth_failures(ip);
     let sid = random_hex(24);
     state.rate_limiter.create_admin_session(sid.clone(), 3600);
     let _ = state
@@ -2149,8 +2184,11 @@ mod tests {
         cfg.mode.enable_admin_app = false;
         cfg.security.admin_token_hash = hash_admin_token("secret-token").unwrap();
 
-        let state = AppState::from_config(cfg).unwrap();
+        let mut state = AppState::from_config(cfg).unwrap();
+        state.admin_login_ticket_min_age_secs = 0;
+        state.admin_auth_fail_delay = std::time::Duration::ZERO;
         let app = admin_ui_router(&state.config).with_state(state.clone());
+        let ticket = create_admin_login_ticket(state.db.pepper(), unix_now());
 
         let login_resp = app
             .clone()
@@ -2159,7 +2197,10 @@ mod tests {
                     .method("POST")
                     .uri("/admin/login")
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from("token=secret-token"))
+                    .body(Body::from(format!(
+                        "token=secret-token&ticket={}",
+                        url_encode(&ticket)
+                    )))
                     .unwrap(),
             )
             .await

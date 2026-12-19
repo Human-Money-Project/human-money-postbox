@@ -8,7 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_rustls::rustls;
 use tokio_rustls::TlsConnector;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::EmailConfig;
 
@@ -177,7 +177,11 @@ impl Mailer {
                         .await
                 }
                 "plain" => {
-                    warn!("Using plaintext SMTP without TLS");
+                    if is_loopback_smtp_host(host) {
+                        debug!(host = %host, "Using plaintext SMTP over loopback");
+                    } else {
+                        warn!("Using plaintext SMTP without TLS");
+                    }
                     self.run_smtp_session(stream, false, from_addr, to, subject, body)
                         .await
                 }
@@ -245,6 +249,13 @@ impl Mailer {
         let _ = write_smtp_line(&mut reader, "QUIT").await;
         Ok(())
     }
+}
+
+pub(crate) fn is_loopback_smtp_host(host: &str) -> bool {
+    let h = host.trim();
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 pub(crate) fn encode_rfc2047_utf8(s: &str) -> String {

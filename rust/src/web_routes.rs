@@ -341,15 +341,57 @@ struct RegisterQuery {
     msg: Option<String>,
     #[serde(default)]
     err: Option<String>,
+    #[serde(default)]
+    lang: Option<String>,
 }
 
-async fn register_page(State(state): State<AppState>, Query(q): Query<RegisterQuery>) -> Response {
+fn prefer_german(query_lang: Option<&str>, headers: &HeaderMap) -> bool {
+    if let Some(raw) = query_lang {
+        let l = raw.trim().to_ascii_lowercase();
+        if l == "de" {
+            return true;
+        }
+        if l == "en" {
+            return false;
+        }
+    }
+    headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .is_some_and(|first| {
+            let tag = first
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            tag == "de" || tag.starts_with("de-") || tag.starts_with("de_")
+        })
+}
+
+async fn register_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<RegisterQuery>,
+) -> Response {
+    let is_de = prefer_german(q.lang.as_deref(), &headers);
     if !state.config.mode.enable_public_registration {
+        let title = if is_de {
+            "Registrierung deaktiviert"
+        } else {
+            "Registration Disabled"
+        };
+        let body = if is_de {
+            r#"<div class="card"><span class="badge warn">Privater Dienst</span><p class="muted" style="margin-top:.75rem;">Die öffentliche Selbstregistrierung ist auf diesem Server deaktiviert.</p></div>"#
+        } else {
+            r#"<div class="card"><span class="badge warn">Private Host</span><p class="muted" style="margin-top:.75rem;">Public self-registration is disabled on this server.</p></div>"#
+        };
         let html = layout_html(
-            "Registration Disabled",
+            title,
             &state.config.mode.service_name,
             &state.config.mode.operator_contact,
-            r#"<div class="card"><span class="badge warn">Private Host</span><p class="muted" style="margin-top:.75rem;">Public self-registration is disabled on this server.</p></div>"#,
+            body,
         );
         return html_response(StatusCode::FORBIDDEN, html);
     }
@@ -358,8 +400,23 @@ async fn register_page(State(state): State<AppState>, Query(q): Query<RegisterQu
     let now = unix_now();
     let clean_key = normalize_pubkey_hex(&q.key);
     let key_input_val = clean_key.as_deref().unwrap_or(q.key.trim());
+    let key_qs = clean_key
+        .as_deref()
+        .map(|k| format!("key={}&", url_encode(k)))
+        .unwrap_or_default();
 
     let mut body = String::new();
+    let _ = write!(
+        body,
+        r#"<div style="text-align:right;margin-bottom:.75rem;font-size:.9rem;"><a href="{reg_base}?{key_qs}lang=de" style="color:{de_col};font-weight:{de_w};text-decoration:none;">DE</a> &nbsp;|&nbsp; <a href="{reg_base}?{key_qs}lang=en" style="color:{en_col};font-weight:{en_w};text-decoration:none;">EN</a></div>"#,
+        reg_base = escape_html(&reg_base),
+        key_qs = key_qs,
+        de_col = if is_de { "#111827" } else { "#6b7280" },
+        de_w = if is_de { "700" } else { "400" },
+        en_col = if is_de { "#6b7280" } else { "#111827" },
+        en_w = if is_de { "400" } else { "700" },
+    );
+
     if let Some(ref m) = q.msg {
         let _ = write!(body, r#"<div class="alert ok">{}</div>"#, escape_html(m));
     }
@@ -367,22 +424,61 @@ async fn register_page(State(state): State<AppState>, Query(q): Query<RegisterQu
         let _ = write!(body, r#"<div class="alert err">{}</div>"#, escape_html(e));
     }
     if !q.key.trim().is_empty() && clean_key.is_none() {
-        body.push_str(
-            r#"<div class="alert err">Invalid Sync Key format: expected 64 lowercase hexadecimal characters.</div>"#,
-        );
+        body.push_str(if is_de {
+            r#"<div class="alert err">Ungültiges Schlüssel-Format: erwartet werden 64 Kleinbuchstaben/Ziffern (hexadezimal).</div>"#
+        } else {
+            r#"<div class="alert err">Invalid Sync Key format: expected 64 lowercase hexadecimal characters.</div>"#
+        });
     }
 
+    // Plain-language zero-knowledge & spam-protection intro
+    body.push_str(if is_de {
+        r#"<div class="card"><p class="muted" style="margin:0;"><strong>Reiner Spam-Schutz gegen Bots:</strong> Deine Gutscheine, Kontakte und Sicherungen werden immer verschlüsselt gespeichert &mdash; deine persönlichen Daten werden dafür eigentlich gar nicht benötigt. Wähle unten zwischen schneller E-Mail-Bestätigung (Adresse wird standardmäßig nicht im Klartext gespeichert) oder anonymer Rechenaufgabe ohne E-Mail.</p></div>"#
+    } else {
+        r#"<div class="card"><p class="muted" style="margin:0;"><strong>Spam protection only:</strong> your vouchers, contacts, and backups stay end-to-end encrypted &mdash; we do not need your personal data. Choose fast email verification below (stored only as a one-way spam hash by default) or anonymous Proof-of-Work without email.</p></div>"#
+    });
+
     // Key Status Card
+    let lang_hidden = if q.lang.as_deref().is_some_and(|l| matches!(l, "de" | "en")) {
+        format!(
+            r#"<input type="hidden" name="lang" value="{}">"#,
+            escape_html(q.lang.as_deref().unwrap_or(""))
+        )
+    } else {
+        String::new()
+    };
     let _ = write!(
         body,
-        r#"<div class="card"><h2>1. Your Public Sync Key</h2>
+        r#"<div class="card"><h2>{heading}</h2>
         <form method="GET" action="{reg_base}">
-          <label for="key">Public Registration Key (64 hex chars)</label>
-          <input id="key" name="key" value="{key_val}" placeholder="64-hex key from Human Money App" required>
-          <button type="submit" class="secondary">Check Status</button>
+          {lang_hidden}
+          <label for="key">{label}</label>
+          <input id="key" name="key" value="{key_val}" placeholder="{placeholder}" required>
+          <button type="submit" class="secondary">{btn}</button>
         </form>"#,
+        heading = if is_de {
+            "1. Dein öffentlicher Postfach-Schlüssel"
+        } else {
+            "1. Your Public Sync Key"
+        },
         reg_base = escape_html(&reg_base),
-        key_val = escape_html(key_input_val)
+        lang_hidden = lang_hidden,
+        label = if is_de {
+            "Öffentlicher Registrierungs-Schlüssel (64 Hex-Zeichen)"
+        } else {
+            "Public Registration Key (64 hex chars)"
+        },
+        key_val = escape_html(key_input_val),
+        placeholder = if is_de {
+            "64-stelliger Schlüssel aus der Human-Money-App"
+        } else {
+            "64-hex key from Human Money App"
+        },
+        btn = if is_de {
+            "Status prüfen"
+        } else {
+            "Check Status"
+        },
     );
 
     if let Some(ref pk) = clean_key {
@@ -394,41 +490,72 @@ async fn register_page(State(state): State<AppState>, Query(q): Query<RegisterQu
         let reg_rec = state.db.get_registered_user(pk).ok().flatten();
         if let Some(ref eff) = access {
             let badge = if eff.in_grace_period {
-                r#"<span class="badge warn">Grace Period (Expiring Soon)</span>"#
+                if is_de {
+                    r#"<span class="badge warn">Übergangsfrist (läuft bald ab)</span>"#
+                } else {
+                    r#"<span class="badge warn">Grace Period (Expiring Soon)</span>"#
+                }
+            } else if is_de {
+                r#"<span class="badge ok">Aktiv</span>"#
             } else {
                 r#"<span class="badge ok">Active</span>"#
             };
             let _ = write!(
                 body,
                 r#"<div style="margin-top:1rem;">{badge}
-                <p>Profile: <strong>{}</strong> (Total quota: {})</p>"#,
+                <p>{prof_lbl}: <strong>{}</strong> ({quota_lbl}: {})</p>"#,
                 escape_html(&eff.profile.display_name),
-                format_bytes(eff.profile.max_total_bytes)
+                format_bytes(eff.profile.max_total_bytes),
+                prof_lbl = if is_de { "Profil" } else { "Profile" },
+                quota_lbl = if is_de {
+                    "Gesamt-Speicher"
+                } else {
+                    "Total quota"
+                },
             );
             if let Some(v) = eff.valid_until {
                 let _ = write!(
                     body,
-                    r#"<p class="muted">Valid until: <code>{}</code></p>"#,
-                    escape_html(&format_utc_timestamp(v))
+                    r#"<p class="muted">{valid_lbl}: <code>{}</code></p>"#,
+                    escape_html(&format_utc_timestamp(v)),
+                    valid_lbl = if is_de { "Gültig bis" } else { "Valid until" },
                 );
             }
             if eff.in_grace_period {
-                let _ = write!(
-                    body,
-                    r#"<div class="alert warn">Subscription expired &mdash; you are in the {} day grace window before automatic downgrade to the free profile.</div>"#,
-                    state.config.storage.downgrade_grace_days
-                );
+                if is_de {
+                    let _ = write!(
+                        body,
+                        r#"<div class="alert warn">Zeitraum abgelaufen &mdash; du befindest dich in der {}-tägigen Übergangsfrist vor dem automatischen Wechsel in das kostenlose Profil.</div>"#,
+                        state.config.storage.downgrade_grace_days
+                    );
+                } else {
+                    let _ = write!(
+                        body,
+                        r#"<div class="alert warn">Subscription expired &mdash; you are in the {} day grace window before automatic downgrade to the free profile.</div>"#,
+                        state.config.storage.downgrade_grace_days
+                    );
+                }
             }
-            body.push_str(
-                r#"<p class="muted">You can now return to your Human Money App and click <strong>Re-check Activation</strong>.</p></div>"#,
-            );
+            body.push_str(if is_de {
+                r#"<p class="muted">Du kannst jetzt zur Human-Money-App zurückkehren und <strong>Aktivierung erneut prüfen</strong> klicken.</p></div>"#
+            } else {
+                r#"<p class="muted">You can now return to your Human Money App and click <strong>Re-check Activation</strong>.</p></div>"#
+            });
         } else if reg_rec
             .as_ref()
             .is_some_and(|r| r.status == AccountStatus::Suspended)
         {
-            body.push_str(r#"<div style="margin-top:1rem;"><span class="badge err">Suspended</span><p class="muted">This account has been suspended by the operator.</p></div>"#);
+            body.push_str(if is_de {
+                r#"<div style="margin-top:1rem;"><span class="badge err">Gesperrt</span><p class="muted">Dieses Konto wurde vom Betreiber gesperrt.</p></div>"#
+            } else {
+                r#"<div style="margin-top:1rem;"><span class="badge err">Suspended</span><p class="muted">This account has been suspended by the operator.</p></div>"#
+            });
         } else {
-            body.push_str(r#"<div style="margin-top:1rem;"><span class="badge warn">Not Activated Yet</span><p class="muted">Complete one of the activation methods below.</p></div>"#);
+            body.push_str(if is_de {
+                r#"<div style="margin-top:1rem;"><span class="badge warn">Noch nicht aktiviert</span><p class="muted">Wähle eine der folgenden Aktivierungsarten.</p></div>"#
+            } else {
+                r#"<div style="margin-top:1rem;"><span class="badge warn">Not Activated Yet</span><p class="muted">Complete one of the activation methods below.</p></div>"#
+            });
         }
     }
     body.push_str("</div>");
@@ -437,16 +564,29 @@ async fn register_page(State(state): State<AppState>, Query(q): Query<RegisterQu
     let esc_key = escape_html(key_for_forms);
     let revocation_opt = state.db.get_revocation().ok().flatten();
     if let Some(ref rev) = revocation_opt {
-        let status_label = if now >= rev.effective_at {
-            "Service Retired"
+        if is_de {
+            let status_label = if now >= rev.effective_at {
+                "Dienst eingestellt"
+            } else {
+                "Dienst läuft aus"
+            };
+            let _ = write!(
+                body,
+                r#"<div class="alert warn"><strong>{status_label}:</strong> Neue Registrierungen sind geschlossen. Wirksam ab <code>{}</code>. Bestehende Konten können weiter den Status prüfen oder unten eine Löschung anfordern.</div>"#,
+                escape_html(&format_utc_timestamp(rev.effective_at)),
+            );
         } else {
-            "Service Draining"
-        };
-        let _ = write!(
-            body,
-            r#"<div class="alert warn"><strong>{status_label}:</strong> New registrations are closed. Effective <code>{}</code>. Existing accounts may still check status or request GDPR deletion below.</div>"#,
-            escape_html(&format_utc_timestamp(rev.effective_at)),
-        );
+            let status_label = if now >= rev.effective_at {
+                "Service Retired"
+            } else {
+                "Service Draining"
+            };
+            let _ = write!(
+                body,
+                r#"<div class="alert warn"><strong>{status_label}:</strong> New registrations are closed. Effective <code>{}</code>. Existing accounts may still check status or request GDPR deletion below.</div>"#,
+                escape_html(&format_utc_timestamp(rev.effective_at)),
+            );
+        }
     }
 
     if revocation_opt.is_none() {
@@ -458,13 +598,29 @@ async fn register_page(State(state): State<AppState>, Query(q): Query<RegisterQu
                 .get(&state.config.mode.default_public_profile)
                 .is_some_and(|p| p.store_contact_email);
             let pii_note = if store_contact {
-                "Email is stored encrypted for account management."
+                if is_de {
+                    "Die E-Mail-Adresse wird verschlüsselt zur Kontoverwaltung gespeichert."
+                } else {
+                    "Email is stored encrypted for account management."
+                }
+            } else if is_de {
+                "Datensparsamkeit (DSGVO): Deine E-Mail-Adresse wird NICHT im Klartext gespeichert. Es wird nur ein verschlüsselter HMAC-SHA256-Abdruck gespeichert, um das Limit pro E-Mail durchzusetzen und eine Selbstlöschung zu bestätigen."
             } else {
                 "Zero-PII GDPR Privacy: your email address is NOT saved on disk. Only a keyed HMAC-SHA256 hash is kept to enforce the per-email account limit and verify self-deletion."
             };
             let max_per_email = state.config.email.max_accounts_per_email;
             let auto_delete_days = public_auto_delete_days(&state.config);
-            let mut limit_note = if max_per_email == 1 {
+            let mut limit_note = if is_de {
+                if max_per_email == 1 {
+                    "Limit: 1 Konto pro E-Mail. Das Löschen eines Kontos in der App gibt den Platz wieder frei."
+                        .to_string()
+                } else {
+                    format!(
+                        "Limit: bis zu {} Konten pro E-Mail. Das Löschen eines Kontos in der App gibt den Platz wieder frei.",
+                        max_per_email
+                    )
+                }
+            } else if max_per_email == 1 {
                 "Limit: 1 account per email. Deleting an account in the app frees its slot."
                     .to_string()
             } else {
@@ -474,29 +630,67 @@ async fn register_page(State(state): State<AppState>, Query(q): Query<RegisterQu
                 )
             };
             if auto_delete_days > 0 {
-                let _ = write!(
-                    limit_note,
-                    " Unused free accounts are auto-deleted after {} days.",
-                    auto_delete_days
-                );
+                if is_de {
+                    let _ = write!(
+                        limit_note,
+                        " Ungenutzte kostenlose Konten werden nach {} Tagen automatisch gelöscht.",
+                        auto_delete_days
+                    );
+                } else {
+                    let _ = write!(
+                        limit_note,
+                        " Unused free accounts are auto-deleted after {} days.",
+                        auto_delete_days
+                    );
+                }
             }
             let _ = write!(
                 body,
                 r#"<div class="card">
-            <h2>Activate Free Tier via Email Verification</h2>
+            <h2>{heading}</h2>
             <p class="muted">{pii_note}</p>
             <p class="muted"><strong>{limit_note}</strong></p>
             <form method="POST" action="{reg_base}/email">
-              <label>Public Sync Key (64 hex)</label>
-              <input name="pubkey" value="{esc_key}" placeholder="64-hex pubkey" required>
-              <label>Email Address</label>
-              <input type="email" name="email" placeholder="you@example.org" required>
-              <button type="submit">Send Confirmation Link</button>
+              <label>{key_lbl}</label>
+              <input name="pubkey" value="{esc_key}" placeholder="{key_ph}" required>
+              <label>{mail_lbl}</label>
+              <input type="email" name="email" placeholder="{mail_ph}" required>
+              <button type="submit">{btn}</button>
             </form></div>"#,
+                heading = if is_de {
+                    "Schnell per E-Mail-Bestätigung aktivieren"
+                } else {
+                    "Activate Free Tier via Email Verification"
+                },
                 pii_note = pii_note,
                 limit_note = escape_html(&limit_note),
                 reg_base = escape_html(&reg_base),
-                esc_key = esc_key
+                key_lbl = if is_de {
+                    "Öffentlicher Postfach-Schlüssel (64 Hex)"
+                } else {
+                    "Public Sync Key (64 hex)"
+                },
+                esc_key = esc_key,
+                key_ph = if is_de {
+                    "64-stelliger Schlüssel aus der App"
+                } else {
+                    "64-hex pubkey"
+                },
+                mail_lbl = if is_de {
+                    "E-Mail-Adresse"
+                } else {
+                    "Email Address"
+                },
+                mail_ph = if is_de {
+                    "du@beispiel.de"
+                } else {
+                    "you@example.org"
+                },
+                btn = if is_de {
+                    "Bestätigungslink senden"
+                } else {
+                    "Send Confirmation Link"
+                },
             );
         }
 
@@ -505,75 +699,278 @@ async fn register_page(State(state): State<AppState>, Query(q): Query<RegisterQu
             let _ = write!(
                 body,
                 r#"<div class="card">
-            <h2>Activate or Upgrade with Redeem Code</h2>
-            <p class="muted">Enter an Invite Code or Supporter Pro Upgrade Code.</p>
+            <h2>{heading}</h2>
+            <p class="muted">{intro}</p>
             <form method="POST" action="{reg_base}/redeem">
-              <label>Public Sync Key (64 hex)</label>
-              <input name="pubkey" value="{esc_key}" placeholder="64-hex pubkey" required>
-              <label>Redeem Code</label>
+              <label>{key_lbl}</label>
+              <input name="pubkey" value="{esc_key}" placeholder="{key_ph}" required>
+              <label>{code_lbl}</label>
               <input name="code" placeholder="PRO-XXXXXX-XXXXXX" required>
-              <button type="submit">Redeem Code</button>
+              <button type="submit">{btn}</button>
             </form></div>"#,
+                heading = if is_de {
+                    "Mit Einladungscode aktivieren oder upgraden"
+                } else {
+                    "Activate or Upgrade with Redeem Code"
+                },
+                intro = if is_de {
+                    "Gib einen Einladungs- oder Upgrade-Code ein."
+                } else {
+                    "Enter an Invite Code or Supporter Pro Upgrade Code."
+                },
                 reg_base = escape_html(&reg_base),
-                esc_key = esc_key
+                key_lbl = if is_de {
+                    "Öffentlicher Postfach-Schlüssel (64 Hex)"
+                } else {
+                    "Public Sync Key (64 hex)"
+                },
+                esc_key = esc_key,
+                key_ph = if is_de {
+                    "64-stelliger Schlüssel aus der App"
+                } else {
+                    "64-hex pubkey"
+                },
+                code_lbl = if is_de { "Code" } else { "Redeem Code" },
+                btn = if is_de {
+                    "Code einlösen"
+                } else {
+                    "Redeem Code"
+                },
             );
         }
 
-        // PoW Gate Card
-        if state.config.gate_enabled("pow") && !key_for_forms.is_empty() {
+        // PoW Gate Card (always visible when enabled; zero fetch()/CSP changes)
+        if state.config.gate_enabled("pow") {
             let difficulty = state.config.security.pow_difficulty_bits;
-            let challenge = create_pow_challenge(state.db.pepper(), key_for_forms, difficulty, now);
-            let _ = write!(
-                body,
-                r#"<div class="card">
-            <h2>Activate via Browser Proof-of-Work ({difficulty} bits)</h2>
-            <p class="muted">Spam protection without sharing an email address.</p>
+            let wait_note = if difficulty >= 23 {
+                if is_de {
+                    r#"<p class="muted"><strong>Hinweis zur Rechenzeit:</strong> Im Browser kann diese Aufgabe je nach Gerät etwa 30&ndash;120 Sekunden dauern. Per E-Mail oder direkt in der Human-Money-App geht es deutlich schneller.</p>"#
+                } else {
+                    r#"<p class="muted"><strong>Wait-time note:</strong> Depending on your device, solving in the browser may take about 30&ndash;120 seconds. Email verification or connecting directly in the Human Money App is faster.</p>"#
+                }
+            } else {
+                ""
+            };
+            if key_for_forms.is_empty() {
+                let _ = write!(
+                    body,
+                    r#"<div class="card">
+            <h2>{heading} ({difficulty} bits)</h2>
+            <p class="muted">{intro}</p>
+            {wait_note}
+            <form method="GET" action="{reg_base}">
+              {lang_hidden}
+              <label for="pow-key">{key_label}</label>
+              <input id="pow-key" name="key" placeholder="{key_ph}" required>
+              <button type="submit" class="secondary">{load_btn}</button>
+            </form></div>"#,
+                    heading = if is_de {
+                        "Ohne E-Mail aktivieren (Rechenaufgabe / Proof-of-Work)"
+                    } else {
+                        "Activate via Browser Proof-of-Work"
+                    },
+                    difficulty = difficulty,
+                    intro = if is_de {
+                        "Anonymer Spam-Schutz ohne E-Mail-Adresse. Gib zuerst deinen öffentlichen 64-Hex-Schlüssel ein, um die Rechenaufgabe zu laden."
+                    } else {
+                        "Spam protection without sharing an email address. Enter your 64-hex public sync key to load your challenge."
+                    },
+                    wait_note = wait_note,
+                    reg_base = escape_html(&reg_base),
+                    lang_hidden = lang_hidden,
+                    key_label = if is_de {
+                        "Öffentlicher Postfach-Schlüssel (64 Hex)"
+                    } else {
+                        "Public Sync Key (64 hex)"
+                    },
+                    key_ph = if is_de {
+                        "64-stelliger Schlüssel aus der App"
+                    } else {
+                        "64-hex pubkey"
+                    },
+                    load_btn = if is_de {
+                        "Aufgabe laden"
+                    } else {
+                        "Load Challenge"
+                    },
+                );
+            } else {
+                let challenge =
+                    create_pow_challenge(state.db.pepper(), key_for_forms, difficulty, now);
+                let _ = write!(
+                    body,
+                    r#"<div class="card">
+            <h2>{heading} ({difficulty} bits)</h2>
+            <p class="muted">{intro}</p>
+            {wait_note}
             <form id="powForm" method="POST" action="{reg_base}/pow">
               <input type="hidden" name="pubkey" value="{esc_key}">
               <input type="hidden" name="challenge" id="powChallenge" value="{challenge}">
-              <label>PoW Nonce</label>
-              <input name="nonce" id="powNonce" placeholder="Click Solve automatically or enter nonce" required>
-              <button type="button" id="powSolveBtn" class="secondary">Solve in Browser</button>
-              <button type="submit">Verify &amp; Activate</button>
-              <span id="powStatus" class="muted" style="margin-left:.75rem;"></span>
+              <label>{nonce_label}</label>
+              <input name="nonce" id="powNonce" placeholder="{nonce_ph}" required>
+              <button type="button" id="powSolveBtn" class="secondary">{solve_btn}</button>
+              <button type="button" id="powCancelBtn" class="secondary" style="display:none;">{cancel_btn}</button>
+              <button type="submit">{submit_btn}</button>
+              <span id="powStatus" class="muted" style="display:block;margin-top:.5rem;"></span>
             </form>
             <script>
             (function(){{
               var btn=document.getElementById('powSolveBtn');
-              if(!btn||!window.crypto||!window.crypto.subtle)return;
+              var cancelBtn=document.getElementById('powCancelBtn');
+              var status=document.getElementById('powStatus');
+              if(!btn||!status)return;
               var diff={difficulty};
               var chal=document.getElementById('powChallenge').value;
-              var status=document.getElementById('powStatus');
-              function okZero(buf,bits){{
-                var bytes=new Uint8Array(buf),need=bits;
-                for(var i=0;i<bytes.length&&need>0;i++){{
-                  if(need>=8){{if(bytes[i]!==0)return false;need-=8;}}
-                  else{{var mask=0xff<<(8-need);if((bytes[i]&mask)!==0)return false;need=0;}}
+              var isDe={is_de_js};
+              var cancelled=false;
+              var running=false;
+              var K=new Uint32Array([
+                0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+                0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+                0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+                0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+                0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+                0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+                0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+                0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+              ]);
+              var w=new Uint32Array(64);
+              function compress(st,blk,off){{
+                var i,t,s0,s1,ch,maj,t1,t2;
+                for(i=0;i<16;i++){{
+                  var p=off+(i<<2);
+                  w[i]=((blk[p]<<24)|(blk[p+1]<<16)|(blk[p+2]<<8)|blk[p+3])>>>0;
                 }}
-                return true;
+                for(i=16;i<64;i++){{
+                  var x=w[i-15],y=w[i-2];
+                  s0=((x>>>7)|(x<<25))^((x>>>18)|(x<<14))^(x>>>3);
+                  s1=((y>>>17)|(y<<15))^((y>>>19)|(y<<13))^(y>>>10);
+                  w[i]=(w[i-16]+s0+w[i-7]+s1)>>>0;
+                }}
+                var a=st[0],b=st[1],c=st[2],d=st[3],e=st[4],f=st[5],g=st[6],h=st[7];
+                for(i=0;i<64;i++){{
+                  s1=((e>>>6)|(e<<26))^((e>>>11)|(e<<21))^((e>>>25)|(e<<7));
+                  ch=(e&f)^((~e)&g);
+                  t1=(h+s1+ch+K[i]+w[i])>>>0;
+                  s0=((a>>>2)|(a<<30))^((a>>>13)|(a<<19))^((a>>>22)|(a<<10));
+                  maj=(a&b)^(a&c)^(b&c);
+                  t2=(s0+maj)>>>0;
+                  h=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b;b=a;a=(t1+t2)>>>0;
+                }}
+                st[0]=(st[0]+a)>>>0;st[1]=(st[1]+b)>>>0;st[2]=(st[2]+c)>>>0;st[3]=(st[3]+d)>>>0;
+                st[4]=(st[4]+e)>>>0;st[5]=(st[5]+f)>>>0;st[6]=(st[6]+g)>>>0;st[7]=(st[7]+h)>>>0;
               }}
-              btn.addEventListener('click',async function(){{
-                btn.disabled=true;status.textContent='Solving...';
-                var enc=new TextEncoder();
-                for(var n=0;;n++){{
-                  var data=enc.encode(chal+':'+n);
-                  var hash=await crypto.subtle.digest('SHA-256',data);
-                  if(okZero(hash,diff)){{
-                    document.getElementById('powNonce').value=String(n);
-                    status.textContent='Solved (nonce='+n+'). Click Verify & Activate.';
-                    btn.disabled=false;
+              function okH0(h0,bits){{
+                if(bits<=0)return true;
+                if(bits>=32)return h0===0;
+                return (h0>>>(32-bits))===0;
+              }}
+              cancelBtn.addEventListener('click',function(){{
+                cancelled=true;
+                cancelBtn.disabled=true;
+              }});
+              btn.addEventListener('click',function(){{
+                if(running)return;
+                running=true;cancelled=false;
+                btn.disabled=true;
+                cancelBtn.style.display='inline-block';
+                cancelBtn.disabled=false;
+                var prefixStr=chal+':';
+                var prefix=new Uint8Array(prefixStr.length);
+                for(var pi=0;pi<prefixStr.length;pi++)prefix[pi]=prefixStr.charCodeAt(pi)&0xff;
+                var fullBlocks=prefix.length>>6;
+                var baseH=new Uint32Array([
+                  0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
+                ]);
+                for(var fb=0;fb<fullBlocks;fb++)compress(baseH,prefix,fb<<6);
+                var tailOff=fullBlocks<<6;
+                var tailLen=prefix.length-tailOff;
+                var buf=new Uint8Array(128);
+                for(var ti=0;ti<tailLen;ti++)buf[ti]=prefix[tailOff+ti];
+                var st=new Uint32Array(8);
+                var digits=new Uint8Array(20);
+                var n=0,chunk=25000,t0=Date.now(),expected=Math.pow(2,diff);
+                function step(){{
+                  if(cancelled){{
+                    running=false;btn.disabled=false;cancelBtn.style.display='none';
+                    status.textContent=isDe?'Abgebrochen.':'Cancelled.';
                     return;
                   }}
-                  if(n%500===0)status.textContent='Solving... '+n;
+                  var end=n+chunk;
+                  for(;n<end;n++){{
+                    var tmp=n,dl=0;
+                    if(tmp===0){{digits[0]=48;dl=1;}}
+                    else{{while(tmp>0){{digits[dl++]=48+(tmp%10);tmp=Math.floor(tmp/10);}}}}
+                    var pos=tailLen;
+                    for(var di=dl-1;di>=0;di--)buf[pos++]=digits[di];
+                    var totalLen=prefix.length+dl;
+                    var padEnd=(pos+9<=64)?64:128;
+                    buf[pos++]=0x80;
+                    while(pos<padEnd-8)buf[pos++]=0;
+                    var bitLenLo=(totalLen*8)>>>0;
+                    var bitLenHi=Math.floor((totalLen*8)/4294967296)>>>0;
+                    buf[padEnd-8]=(bitLenHi>>>24)&0xff;buf[padEnd-7]=(bitLenHi>>>16)&0xff;
+                    buf[padEnd-6]=(bitLenHi>>>8)&0xff;buf[padEnd-5]=bitLenHi&0xff;
+                    buf[padEnd-4]=(bitLenLo>>>24)&0xff;buf[padEnd-3]=(bitLenLo>>>16)&0xff;
+                    buf[padEnd-2]=(bitLenLo>>>8)&0xff;buf[padEnd-1]=bitLenLo&0xff;
+                    st.set(baseH);
+                    compress(st,buf,0);
+                    if(padEnd===128)compress(st,buf,64);
+                    if(okH0(st[0],diff)){{
+                      document.getElementById('powNonce').value=String(n);
+                      status.textContent=isDe
+                        ?('Gelöst (Nonce='+n+'). Jetzt „Prüfen & aktivieren“ klicken.')
+                        :('Solved (nonce='+n+'). Click Verify & Activate.');
+                      running=false;btn.disabled=false;cancelBtn.style.display='none';
+                      return;
+                    }}
+                  }}
+                  var elapsed=Math.max(0.1,(Date.now()-t0)/1000);
+                  var rate=Math.round(n/elapsed);
+                  var eta=rate>0?Math.max(0,Math.round((expected-n)/rate)):0;
+                  var etaStr=eta>0?(isDe?(' · geschätzt ca. '+eta+' s verbleibend'):(' · est. ~'+eta+'s left')):'';
+                  status.textContent=(isDe?'Rechne… ':'Solving… ')+n.toLocaleString()+' ('+rate.toLocaleString()+' H/s)'+etaStr;
+                  setTimeout(step,0);
                 }}
+                setTimeout(step,0);
               }});
             }})();
             </script></div>"#,
-                difficulty = difficulty,
-                reg_base = escape_html(&reg_base),
-                esc_key = esc_key,
-                challenge = escape_html(&challenge)
-            );
+                    heading = if is_de {
+                        "Ohne E-Mail aktivieren (Rechenaufgabe / Proof-of-Work)"
+                    } else {
+                        "Activate via Browser Proof-of-Work"
+                    },
+                    difficulty = difficulty,
+                    intro = if is_de {
+                        "Anonymer Spam-Schutz ohne E-Mail-Adresse."
+                    } else {
+                        "Spam protection without sharing an email address."
+                    },
+                    wait_note = wait_note,
+                    reg_base = escape_html(&reg_base),
+                    esc_key = esc_key,
+                    challenge = escape_html(&challenge),
+                    nonce_label = if is_de { "PoW-Nonce" } else { "PoW Nonce" },
+                    nonce_ph = if is_de {
+                        "Auf „Im Browser lösen“ klicken oder Nonce eingeben"
+                    } else {
+                        "Click Solve automatically or enter nonce"
+                    },
+                    solve_btn = if is_de {
+                        "Im Browser lösen"
+                    } else {
+                        "Solve in Browser"
+                    },
+                    cancel_btn = if is_de { "Abbrechen" } else { "Cancel" },
+                    submit_btn = if is_de {
+                        "Prüfen & aktivieren"
+                    } else {
+                        "Verify & Activate"
+                    },
+                    is_de_js = if is_de { "true" } else { "false" },
+                );
+            }
         }
 
         // Open Registration Card
@@ -581,15 +978,40 @@ async fn register_page(State(state): State<AppState>, Query(q): Query<RegisterQu
             let _ = write!(
                 body,
                 r#"<div class="card">
-            <h2>Instant Activation (Open Registration)</h2>
-            <p class="muted">Subject to daily subnet rate limits.</p>
+            <h2>{heading}</h2>
+            <p class="muted">{intro}</p>
             <form method="POST" action="{reg_base}/open">
-              <label>Public Sync Key (64 hex)</label>
-              <input name="pubkey" value="{esc_key}" placeholder="64-hex pubkey" required>
-              <button type="submit">Activate Key Now</button>
+              <label>{key_lbl}</label>
+              <input name="pubkey" value="{esc_key}" placeholder="{key_ph}" required>
+              <button type="submit">{btn}</button>
             </form></div>"#,
+                heading = if is_de {
+                    "Sofort aktivieren (offene Registrierung)"
+                } else {
+                    "Instant Activation (Open Registration)"
+                },
+                intro = if is_de {
+                    "Es gelten tägliche Netz-Limits gegen Missbrauch."
+                } else {
+                    "Subject to daily subnet rate limits."
+                },
                 reg_base = escape_html(&reg_base),
-                esc_key = esc_key
+                key_lbl = if is_de {
+                    "Öffentlicher Postfach-Schlüssel (64 Hex)"
+                } else {
+                    "Public Sync Key (64 hex)"
+                },
+                esc_key = esc_key,
+                key_ph = if is_de {
+                    "64-stelliger Schlüssel aus der App"
+                } else {
+                    "64-hex pubkey"
+                },
+                btn = if is_de {
+                    "Schlüssel jetzt aktivieren"
+                } else {
+                    "Activate Key Now"
+                },
             );
         }
     } // end if revocation_opt.is_none()
@@ -598,23 +1020,62 @@ async fn register_page(State(state): State<AppState>, Query(q): Query<RegisterQu
     let _ = write!(
         body,
         r#"<div class="card">
-        <h2>Delete Account &amp; Encrypted Blobs (GDPR Self-Deletion)</h2>
-        <p class="muted">Unauthenticated deletion by public key alone is forbidden. If you registered via email, confirm your email below to receive a single-use deletion link. Otherwise, delete directly inside the Human Money App via cryptographic signature (<code>DELETE ?account</code>).</p>
+        <h2>{heading}</h2>
+        <p class="muted">{intro}</p>
         <form method="POST" action="{reg_base}/delete-request">
-          <label>Public Sync Key (64 hex)</label>
-          <input name="pubkey" value="{esc_key}" placeholder="64-hex pubkey" required>
-          <label>Email Used During Registration</label>
-          <input type="email" name="email" placeholder="you@example.org" required>
-          <button type="submit" class="danger">Request Deletion Link</button>
+          <label>{key_lbl}</label>
+          <input name="pubkey" value="{esc_key}" placeholder="{key_ph}" required>
+          <label>{mail_lbl}</label>
+          <input type="email" name="email" placeholder="{mail_ph}" required>
+          <button type="submit" class="danger">{btn}</button>
         </form></div>"#,
+        heading = if is_de {
+            "Konto &amp; verschlüsselte Daten löschen (DSGVO-Selbstlöschung)"
+        } else {
+            "Delete Account &amp; Encrypted Blobs (GDPR Self-Deletion)"
+        },
+        intro = if is_de {
+            r#"Eine unbestätigte Löschung nur per öffentlichem Schlüssel ist nicht erlaubt. Falls du dich per E-Mail registriert hast, gib deine Adresse unten ein, um einen Einmal-Löschlink zu erhalten. Andernfalls lösche direkt in der Human-Money-App per Signatur (<code>DELETE ?account</code>)."#
+        } else {
+            r#"Unauthenticated deletion by public key alone is forbidden. If you registered via email, confirm your email below to receive a single-use deletion link. Otherwise, delete directly inside the Human Money App via cryptographic signature (<code>DELETE ?account</code>)."#
+        },
         reg_base = escape_html(&reg_base),
-        esc_key = esc_key
+        key_lbl = if is_de {
+            "Öffentlicher Postfach-Schlüssel (64 Hex)"
+        } else {
+            "Public Sync Key (64 hex)"
+        },
+        esc_key = esc_key,
+        key_ph = if is_de {
+            "64-stelliger Schlüssel aus der App"
+        } else {
+            "64-hex pubkey"
+        },
+        mail_lbl = if is_de {
+            "Bei der Registrierung genutzte E-Mail"
+        } else {
+            "Email Used During Registration"
+        },
+        mail_ph = if is_de {
+            "du@beispiel.de"
+        } else {
+            "you@example.org"
+        },
+        btn = if is_de {
+            "Löschlink anfordern"
+        } else {
+            "Request Deletion Link"
+        },
     );
 
     html_response(
         StatusCode::OK,
         layout_html(
-            "Registration",
+            if is_de {
+                "Registrierung"
+            } else {
+                "Registration"
+            },
             &state.config.mode.service_name,
             &state.config.mode.operator_contact,
             &body,
@@ -672,21 +1133,22 @@ async fn register_email_submit(
     if let Some(resp) = ensure_pubkey_unregistered_for_public_gate(&state, &pubkey) {
         return resp;
     }
-    let slot_status = match state
-        .db
-        .check_email_registration_allowed(&state.config, &canon_email, &pubkey)
-    {
-        Ok(status) => status,
-        Err(err) => {
-            return Redirect::to(&format!(
-                "{}?key={}&err={}",
-                reg_base,
-                pubkey,
-                url_encode(&sanitize_db_err_for_ui(&err))
-            ))
-            .into_response();
-        }
-    };
+    let slot_status =
+        match state
+            .db
+            .check_email_registration_allowed(&state.config, &canon_email, &pubkey)
+        {
+            Ok(status) => status,
+            Err(err) => {
+                return Redirect::to(&format!(
+                    "{}?key={}&err={}",
+                    reg_base,
+                    pubkey,
+                    url_encode(&sanitize_db_err_for_ui(&err))
+                ))
+                .into_response();
+            }
+        };
     let Some(subnet_guard) = state.rate_limiter.try_reserve_registration_subnet(ip) else {
         return Redirect::to(&format!(
             "{}?key={}&err=Daily+subnet+registration+limit+reached",

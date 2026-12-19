@@ -13,10 +13,11 @@ use human_money_postbox::db::{AccountStatus, DbError, ExpiryUpdate, LabelUpdate}
 use tower::ServiceExt;
 
 async fn admin_ui_login(srv: &TestServer, secret: &str) -> (String, String) {
+    let ticket = fetch_admin_login_ticket(&srv.client, &format!("{}/admin", srv.base_url)).await;
     let login_resp = srv
         .client
         .post(format!("{}/admin/login", srv.base_url))
-        .form(&[("token", secret)])
+        .form(&[("token", secret), ("ticket", ticket.as_str())])
         .send()
         .await
         .unwrap();
@@ -375,11 +376,13 @@ async fn admin_login_failure_throttle_and_audit_omits_failed_logins() {
     cfg.security.admin_token_hash = hash_admin_token(admin_secret).unwrap();
     let srv = TestServer::start(cfg).await;
 
-    for i in 0..10 {
+    for i in 0..5 {
+        let ticket =
+            fetch_admin_login_ticket(&srv.client, &format!("{}/admin", srv.base_url)).await;
         let r = srv
             .client
             .post(format!("{}/admin/login", srv.base_url))
-            .form(&[("token", format!("wrong-{}", i))])
+            .form(&[("token", format!("wrong-{}", i)), ("ticket", ticket)])
             .send()
             .await
             .unwrap();
@@ -389,11 +392,13 @@ async fn admin_login_failure_throttle_and_audit_omits_failed_logins() {
         );
     }
 
-    // 11th attempt (even with correct token) is throttled via ?e=rate!
+    // 6th attempt (even with correct token) is locked out for 5m via ?e=rate!
+    let blocked_ticket =
+        fetch_admin_login_ticket(&srv.client, &format!("{}/admin", srv.base_url)).await;
     let blocked = srv
         .client
         .post(format!("{}/admin/login", srv.base_url))
-        .form(&[("token", admin_secret)])
+        .form(&[("token", admin_secret), ("ticket", blocked_ticket.as_str())])
         .send()
         .await
         .unwrap();
@@ -535,10 +540,11 @@ async fn subpath_public_base_url_prefixes_forms_redirects_and_cookies() {
     cfg.security.admin_token_hash = hash_admin_token("subpath-secret").unwrap();
     let srv = TestServer::start(cfg).await;
 
+    let ticket = fetch_admin_login_ticket(&srv.client, &format!("{}/admin", srv.base_url)).await;
     let login_resp = srv
         .client
         .post(format!("{}/admin/login", srv.base_url))
-        .form(&[("token", "subpath-secret")])
+        .form(&[("token", "subpath-secret"), ("ticket", ticket.as_str())])
         .send()
         .await
         .unwrap();
@@ -644,7 +650,11 @@ async fn enable_admin_ui_decoupled_from_enable_builtin_ui() {
     proxy_cfg.security.admin_token_hash = hash_admin_token("proxy-secret").unwrap();
     let dir = tempfile::TempDir::new().unwrap();
     proxy_cfg.server.db_path = dir.path().join("proxy.redb");
-    let state = human_money_postbox::state::AppState::from_config(proxy_cfg).unwrap();
+    let mut state = human_money_postbox::state::AppState::from_config(proxy_cfg).unwrap();
+    state.admin_login_ticket_min_age_secs = 0;
+    state.admin_auth_fail_delay = std::time::Duration::ZERO;
+    let ticket =
+        human_money_postbox::crypto::create_admin_login_ticket(state.db.pepper(), unix_now());
     let app = human_money_postbox::build_router(state.clone());
     let resp = app
         .oneshot(
@@ -653,7 +663,7 @@ async fn enable_admin_ui_decoupled_from_enable_builtin_ui() {
                 .uri("/admin/login")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .header("x-forwarded-proto", "https")
-                .body(Body::from("token=proxy-secret"))
+                .body(Body::from(format!("token=proxy-secret&ticket={}", ticket)))
                 .unwrap(),
         )
         .await

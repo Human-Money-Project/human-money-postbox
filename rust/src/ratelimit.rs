@@ -1,5 +1,5 @@
 use std::borrow::Borrow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::net::{IpAddr, SocketAddr};
 
@@ -15,8 +15,14 @@ const BUCKET_STALE_SECS: u64 = 600;
 const ADMIN_SESSION_IDLE_SECS: u64 = 3_600;
 const ADMIN_SESSION_MAX_AGE_SECS: u64 = 8 * 3_600;
 const ADMIN_FLASH_TTL_SECS: u64 = 300;
-const ADMIN_AUTH_WINDOW_SECS: u64 = 300;
-const ADMIN_AUTH_MAX_FAILURES: u32 = 10;
+const ADMIN_AUTH_STAGE1_FAILURES: u32 = 5;
+const ADMIN_AUTH_LOCK_STAGE1_SECS: u64 = 5 * 60;
+const ADMIN_AUTH_LOCK_STAGE2_SECS: u64 = 15 * 60;
+const ADMIN_AUTH_LOCK_STAGE3_SECS: u64 = 60 * 60;
+const ADMIN_AUTH_RESET_IDLE_SECS: u64 = 24 * 3_600;
+const ADMIN_AUTH_GLOBAL_WINDOW_SECS: u64 = 60;
+const ADMIN_AUTH_GLOBAL_MAX_FAILURES_PER_MIN: usize = 20;
+const MAX_USED_ADMIN_LOGIN_TICKETS: usize = 4_096;
 const DELETE_REQ_WINDOW_SECS: u64 = 600;
 const DELETE_REQ_MAX_PER_KEY: u32 = 3;
 
@@ -39,6 +45,13 @@ struct AdminSession {
 struct AuthFailureWindow {
     window_start: u64,
     failures: u32,
+}
+
+#[derive(Debug, Clone)]
+struct AdminAuthState {
+    failures: u32,
+    last_failure: u64,
+    locked_until: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -95,7 +108,9 @@ pub struct RateLimiter {
     seal_pubkey_buckets: Mutex<HashMap<String, Bucket>>,
     subnet_registrations: Mutex<HashMap<String, SubnetCounter>>,
     admin_sessions: Mutex<HashMap<String, AdminSession>>,
-    admin_auth_failures: Mutex<HashMap<IpAddr, AuthFailureWindow>>,
+    admin_auth_failures: Mutex<HashMap<IpAddr, AdminAuthState>>,
+    admin_auth_global_failures: Mutex<VecDeque<u64>>,
+    used_admin_login_tickets: Mutex<HashMap<[u8; 32], u64>>,
     delete_req_windows: Mutex<HashMap<String, AuthFailureWindow>>,
 }
 
@@ -138,6 +153,8 @@ impl RateLimiter {
             subnet_registrations: Mutex::new(HashMap::new()),
             admin_sessions: Mutex::new(HashMap::new()),
             admin_auth_failures: Mutex::new(HashMap::new()),
+            admin_auth_global_failures: Mutex::new(VecDeque::new()),
+            used_admin_login_tickets: Mutex::new(HashMap::new()),
             delete_req_windows: Mutex::new(HashMap::new()),
         }
     }
@@ -271,13 +288,24 @@ impl RateLimiter {
     }
 
     pub(crate) fn allow_admin_auth_ip_at(&self, ip: IpAddr, now: u64) -> bool {
+        {
+            let mut global = self.admin_auth_global_failures.lock();
+            while let Some(&ts) = global.front() {
+                if now.saturating_sub(ts) >= ADMIN_AUTH_GLOBAL_WINDOW_SECS {
+                    global.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if global.len() >= ADMIN_AUTH_GLOBAL_MAX_FAILURES_PER_MIN {
+                return false;
+            }
+        }
         let key = rate_limit_ip_key(ip);
         let guard = self.admin_auth_failures.lock();
         match guard.get(&key) {
-            Some(w) if now.saturating_sub(w.window_start) < ADMIN_AUTH_WINDOW_SECS => {
-                w.failures < ADMIN_AUTH_MAX_FAILURES
-            }
-            _ => true,
+            Some(state) => now >= state.locked_until,
+            None => true,
         }
     }
 
@@ -286,33 +314,91 @@ impl RateLimiter {
     }
 
     pub(crate) fn record_admin_auth_failure_at(&self, ip: IpAddr, now: u64) {
+        {
+            let mut global = self.admin_auth_global_failures.lock();
+            while let Some(&ts) = global.front() {
+                if now.saturating_sub(ts) >= ADMIN_AUTH_GLOBAL_WINDOW_SECS {
+                    global.pop_front();
+                } else {
+                    break;
+                }
+            }
+            global.push_back(now);
+        }
         let key = rate_limit_ip_key(ip);
         let mut guard = self.admin_auth_failures.lock();
         if !guard.contains_key(&key) && guard.len() >= MAX_RATE_BUCKETS {
-            guard.retain(|_, w| now.saturating_sub(w.window_start) < ADMIN_AUTH_WINDOW_SECS);
+            guard.retain(|_, s| {
+                now < s.locked_until
+                    || now.saturating_sub(s.last_failure) < ADMIN_AUTH_RESET_IDLE_SECS
+            });
             if guard.len() >= MAX_RATE_BUCKETS {
                 let target_len = MAX_RATE_BUCKETS * 3 / 4;
                 let remove_n = guard.len().saturating_sub(target_len);
                 let mut candidates: Vec<(IpAddr, bool, u64)> = guard
                     .iter()
-                    .map(|(k, w)| (*k, w.failures >= ADMIN_AUTH_MAX_FAILURES, w.window_start))
+                    .map(|(k, s)| (*k, now < s.locked_until, s.last_failure))
                     .collect();
-                candidates.sort_by_key(|(_, locked, ws)| (*locked, *ws));
+                candidates.sort_by_key(|(_, locked, lf)| (*locked, *lf));
                 for (k, _, _) in candidates.into_iter().take(remove_n) {
                     guard.remove(&k);
                 }
             }
         }
-        let entry = guard.entry(key).or_insert(AuthFailureWindow {
-            window_start: now,
+        let entry = guard.entry(key).or_insert(AdminAuthState {
             failures: 0,
+            last_failure: now,
+            locked_until: 0,
         });
-        if now.saturating_sub(entry.window_start) >= ADMIN_AUTH_WINDOW_SECS {
-            entry.window_start = now;
-            entry.failures = 1;
-        } else {
-            entry.failures = entry.failures.saturating_add(1);
+        if now >= entry.locked_until
+            && now.saturating_sub(entry.last_failure) >= ADMIN_AUTH_RESET_IDLE_SECS
+        {
+            entry.failures = 0;
         }
+        entry.failures = entry.failures.saturating_add(1);
+        entry.last_failure = now;
+        if entry.failures == ADMIN_AUTH_STAGE1_FAILURES {
+            entry.locked_until = now.saturating_add(ADMIN_AUTH_LOCK_STAGE1_SECS);
+        } else if entry.failures == ADMIN_AUTH_STAGE1_FAILURES + 1 {
+            entry.locked_until = now.saturating_add(ADMIN_AUTH_LOCK_STAGE2_SECS);
+        } else if entry.failures >= ADMIN_AUTH_STAGE1_FAILURES + 2 {
+            entry.locked_until = now.saturating_add(ADMIN_AUTH_LOCK_STAGE3_SECS);
+        }
+    }
+
+    pub fn clear_admin_auth_failures(&self, ip: IpAddr) {
+        let key = rate_limit_ip_key(ip);
+        self.admin_auth_failures.lock().remove(&key);
+    }
+
+    /// Consumes a verified admin login ticket digest so each ticket can be used strictly once.
+    pub fn consume_admin_login_ticket(
+        &self,
+        ticket_hash: [u8; 32],
+        expires_at: u64,
+        now: u64,
+    ) -> bool {
+        let mut guard = self.used_admin_login_tickets.lock();
+        if let Some(&exp) = guard.get(&ticket_hash) {
+            if exp > now {
+                return false;
+            }
+        }
+        if !guard.contains_key(&ticket_hash) && guard.len() >= MAX_USED_ADMIN_LOGIN_TICKETS {
+            guard.retain(|_, exp| *exp > now);
+            if guard.len() >= MAX_USED_ADMIN_LOGIN_TICKETS {
+                let target_len = MAX_USED_ADMIN_LOGIN_TICKETS * 3 / 4;
+                let remove_n = guard.len().saturating_sub(target_len);
+                let mut candidates: Vec<([u8; 32], u64)> =
+                    guard.iter().map(|(k, exp)| (*k, *exp)).collect();
+                candidates.sort_by_key(|(_, exp)| *exp);
+                for (k, _) in candidates.into_iter().take(remove_n) {
+                    guard.remove(&k);
+                }
+            }
+        }
+        guard.insert(ticket_hash, expires_at);
+        true
     }
 
     /// Limits self-deletion confirmation emails per pubkey and per subnet (3 / 10 min)
@@ -844,5 +930,74 @@ mod tests {
         assert!(rl.allow_delete_request_at(ip, &pk, now + 2));
         assert!(!rl.allow_delete_request_at(ip, &pk, now + 3));
         assert!(rl.allow_delete_request_at(ip, &pk, now + DELETE_REQ_WINDOW_SECS));
+    }
+
+    #[test]
+    fn admin_auth_progressive_backoff_ipv6_64_and_clear() {
+        let rl = RateLimiter::new(100, 100, 10, 10);
+        let t0 = 1_700_000_000u64;
+        let v6_a: IpAddr = "2001:db8:abcd:0012::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:abcd:0012::99".parse().unwrap();
+
+        // Failures 1..4 remain allowed
+        for i in 0..4 {
+            rl.record_admin_auth_failure_at(v6_a, t0 + i);
+            assert!(rl.allow_admin_auth_ip_at(v6_b, t0 + i));
+        }
+
+        // Failure 5 locks the entire IPv6 /64 for 5 minutes (300s)
+        rl.record_admin_auth_failure_at(v6_a, t0 + 4);
+        assert!(!rl.allow_admin_auth_ip_at(v6_b, t0 + 4));
+        assert!(!rl.allow_admin_auth_ip_at(v6_b, t0 + 4 + 299));
+        assert!(rl.allow_admin_auth_ip_at(v6_b, t0 + 4 + 300));
+
+        // Failure 6 after stage 1 locks for 15 minutes (900s)
+        let t1 = t0 + 4 + 300;
+        rl.record_admin_auth_failure_at(v6_b, t1);
+        assert!(!rl.allow_admin_auth_ip_at(v6_a, t1 + 899));
+        assert!(rl.allow_admin_auth_ip_at(v6_a, t1 + 900));
+
+        // Failure 7 after stage 2 locks for 60 minutes (3600s)
+        let t2 = t1 + 900;
+        rl.record_admin_auth_failure_at(v6_a, t2);
+        assert!(!rl.allow_admin_auth_ip_at(v6_b, t2 + 3599));
+        assert!(rl.allow_admin_auth_ip_at(v6_b, t2 + 3600));
+
+        // Clear resets failures cleanly
+        rl.clear_admin_auth_failures(v6_b);
+        rl.record_admin_auth_failure_at(v6_a, t2 + 3600);
+        assert!(rl.allow_admin_auth_ip_at(v6_a, t2 + 3600));
+    }
+
+    #[test]
+    fn admin_auth_global_failure_cap_blocks_21st_ip_for_60s() {
+        let rl = RateLimiter::new(100, 100, 10, 10);
+        let t0 = 1_700_000_000u64;
+        for i in 0..ADMIN_AUTH_GLOBAL_MAX_FAILURES_PER_MIN {
+            let ip = IpAddr::from([198, 51, 100, (i + 1) as u8]);
+            assert!(rl.allow_admin_auth_ip_at(ip, t0));
+            rl.record_admin_auth_failure_at(ip, t0);
+        }
+        let innocent_ip = IpAddr::from([203, 0, 113, 250]);
+        assert!(!rl.allow_admin_auth_ip_at(innocent_ip, t0 + 1));
+        assert!(!rl.allow_admin_auth_ip_at(innocent_ip, t0 + 59));
+        assert!(rl.allow_admin_auth_ip_at(innocent_ip, t0 + 60));
+    }
+
+    #[test]
+    fn consume_admin_login_ticket_rejects_replay_and_caps_memory() {
+        let rl = RateLimiter::new(100, 100, 10, 10);
+        let now = 1_700_000_000u64;
+        let h = [0x42u8; 32];
+        assert!(rl.consume_admin_login_ticket(h, now + 600, now));
+        assert!(!rl.consume_admin_login_ticket(h, now + 600, now + 1));
+        assert!(rl.consume_admin_login_ticket(h, now + 1200, now + 601));
+
+        for i in 0..(MAX_USED_ADMIN_LOGIN_TICKETS + 50) {
+            let mut key = [0u8; 32];
+            key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            assert!(rl.consume_admin_login_ticket(key, now + 600 + i as u64, now));
+        }
+        assert!(rl.used_admin_login_tickets.lock().len() <= MAX_USED_ADMIN_LOGIN_TICKETS);
     }
 }

@@ -84,3 +84,11 @@ Because `AnchorManifest` pins only your cryptographic keys (`admin_pub`, `lock_p
 - **Default (`allow_pow_tickets = false`, recommended for member/email-confirmed circles):** Creating a new lock bucket (`POST ?lock_ticket`) requires an authenticated member/registered account (`X-Drop-Pubkey`), giving stronger spam and storage protection than unauthenticated Proof-of-Work.
 - **Transparent Privacy Boundary:** Because `?lock_ticket` carries the signed member pubkey, the server operator can correlate **which registered account** requested a new lock bucket ticket. Voucher amounts, balances, counterparties, and everyday `POST ?lock` spends remain completely blind (`SPEC.md` §6).
 - **Public Open Mode (`allow_pow_tickets = true`):** Only enable this if your community accepts anonymous `ticket_pow_bits` (`<= 16`) requests instead of member/email admission and wants to avoid linking `?lock_ticket` to member accounts.
+
+---
+
+## 7. Email Delivery, Hardened `systemd` & DNS Deliverability
+
+- **Prefer SMTP over `sendmail` on Linux VPS:** The hardened `human-money-postbox.service` sets `NoNewPrivileges=true` and `RestrictSUIDSGID=true`, which blocks setgid helpers such as Postfix's `postdrop`. Use either an external SMTP provider (`starttls`/`tls`) or a loopback-only send-only Postfix + OpenDKIM relay (`127.0.0.1:25`, `smtp_tls_mode = "plain"`).
+- **Automated VPS helper:** On Debian/Ubuntu hosts with open outbound port `25` and no existing local MTA, run `sudo bash scripts/setup-mail-relay.sh --domain <your-domain>`.
+- **Mandatory deliverability records:** Configure **SPF** (`v=spf1 ip4:<server-ip> -all`), **DKIM** (generated public TXT record), **DMARC** (`v=DMARC1; p=quarantine;`), and **PTR/rDNS** pointing `<server-ip>` back to `<your-domain>`.

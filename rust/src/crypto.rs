@@ -665,52 +665,172 @@ pub fn hash_admin_token(token: &str) -> Result<String, String> {
         .map_err(|e| format!("Argon2 hash failed: {}", e))
 }
 
-#[derive(Default)]
+pub const ADMIN_LOGIN_TICKET_MIN_AGE_SECS: u64 = 2;
+pub const ADMIN_LOGIN_TICKET_MAX_AGE_SECS: u64 = 600;
+pub const ADMIN_ARGON2_MAX_CONCURRENCY: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminLoginTicketError {
+    Malformed,
+    InvalidSignature,
+    TooFast,
+    Expired,
+}
+
+fn hmac_sha256_hex(pepper: &[u8], msg: &[u8]) -> String {
+    let mut mac =
+        <HmacSha256 as Mac>::new_from_slice(pepper).expect("HMAC-SHA256 accepts any key length");
+    mac.update(msg);
+    hex::encode(mac.finalize().into_bytes())
+}
+
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize().into()
+}
+
+pub fn create_admin_login_ticket(pepper: &[u8], now: u64) -> String {
+    let nonce = random_hex(16);
+    let mac = hmac_sha256_hex(
+        pepper,
+        format!("HUMOCO-ADMIN-LOGIN-V1|{}|{}", now, nonce).as_bytes(),
+    );
+    format!("{}.{}.{}", now, nonce, mac)
+}
+
+pub fn verify_admin_login_ticket_at(
+    pepper: &[u8],
+    ticket: &str,
+    now: u64,
+    min_age_secs: u64,
+) -> Result<(u64, [u8; 32]), AdminLoginTicketError> {
+    let trimmed = ticket.trim();
+    let mut parts = trimmed.split('.');
+    let Some(ts_str) = parts.next() else {
+        return Err(AdminLoginTicketError::Malformed);
+    };
+    let Some(nonce) = parts.next() else {
+        return Err(AdminLoginTicketError::Malformed);
+    };
+    let Some(mac) = parts.next() else {
+        return Err(AdminLoginTicketError::Malformed);
+    };
+    if parts.next().is_some()
+        || !is_hex_exact(nonce, 32)
+        || !is_hex_exact(mac, 64)
+        || ts_str.is_empty()
+        || !ts_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(AdminLoginTicketError::Malformed);
+    }
+    let ts: u64 = ts_str
+        .parse()
+        .map_err(|_| AdminLoginTicketError::Malformed)?;
+    let expected = hmac_sha256_hex(
+        pepper,
+        format!("HUMOCO-ADMIN-LOGIN-V1|{}|{}", ts, nonce).as_bytes(),
+    );
+    if !constant_time_eq_str(mac, &expected) {
+        return Err(AdminLoginTicketError::InvalidSignature);
+    }
+    if now < ts.saturating_add(min_age_secs) {
+        return Err(AdminLoginTicketError::TooFast);
+    }
+    let expires_at = ts.saturating_add(ADMIN_LOGIN_TICKET_MAX_AGE_SECS);
+    if now > expires_at {
+        return Err(AdminLoginTicketError::Expired);
+    }
+    Ok((expires_at, sha256_bytes(trimmed.as_bytes())))
+}
+
 pub struct TokenVerifierCache {
     verified_digests: Mutex<HashMap<[u8; 32], u64>>,
+    argon2_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for TokenVerifierCache {
+    fn default() -> Self {
+        Self {
+            verified_digests: Mutex::new(HashMap::new()),
+            argon2_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                ADMIN_ARGON2_MAX_CONCURRENCY,
+            )),
+        }
+    }
 }
 
 impl TokenVerifierCache {
+    #[cfg(test)]
+    pub(crate) fn argon2_semaphore(&self) -> std::sync::Arc<tokio::sync::Semaphore> {
+        std::sync::Arc::clone(&self.argon2_semaphore)
+    }
+
     pub async fn verify_token_async(
         self: &std::sync::Arc<Self>,
         configured_hash: String,
         candidate: String,
     ) -> bool {
+        let now = unix_now();
+        if let Some(res) = self.check_fast_or_cache(configured_hash.trim(), &candidate, now) {
+            return res;
+        }
+        let Ok(permit) = self.argon2_semaphore.acquire().await else {
+            return false;
+        };
         let verifier = std::sync::Arc::clone(self);
-        tokio::task::spawn_blocking(move || verifier.verify_token(&configured_hash, &candidate))
-            .await
-            .unwrap_or(false)
+        let ok = tokio::task::spawn_blocking(move || {
+            verifier.verify_argon2_uncached(&configured_hash, &candidate, now)
+        })
+        .await
+        .unwrap_or(false);
+        drop(permit);
+        ok
     }
 
     pub fn verify_token(&self, configured_hash: &str, candidate: &str) -> bool {
-        let cfg = configured_hash.trim();
-        if cfg.is_empty() || candidate.is_empty() {
-            return false;
+        let now = unix_now();
+        if let Some(res) = self.check_fast_or_cache(configured_hash.trim(), candidate, now) {
+            return res;
         }
-        if let Some(hex_digest) = cfg.strip_prefix("sha256:") {
-            let Ok(expected) = hex::decode(hex_digest.trim()) else {
-                return false;
-            };
-            let candidate_hash = Sha256::digest(candidate.as_bytes());
-            return expected.len() == candidate_hash.len()
-                && bool::from(expected.as_slice().ct_eq(candidate_hash.as_slice()));
-        }
+        self.verify_argon2_uncached(configured_hash, candidate, now)
+    }
 
+    fn cache_key(cfg: &str, candidate: &str) -> [u8; 32] {
         let mut cache_key_hasher = blake3::Hasher::new();
         cache_key_hasher.update(cfg.as_bytes());
         cache_key_hasher.update(b"\0");
         cache_key_hasher.update(candidate.as_bytes());
-        let cache_key: [u8; 32] = *cache_key_hasher.finalize().as_bytes();
-        let now = unix_now();
-        {
-            let guard = self.verified_digests.lock();
-            if let Some(&exp) = guard.get(&cache_key) {
-                if exp > now {
-                    return true;
-                }
-            }
+        *cache_key_hasher.finalize().as_bytes()
+    }
+
+    fn check_fast_or_cache(&self, cfg: &str, candidate: &str, now: u64) -> Option<bool> {
+        if cfg.is_empty() || candidate.is_empty() {
+            return Some(false);
+        }
+        if let Some(hex_digest) = cfg.strip_prefix("sha256:") {
+            let Ok(expected) = hex::decode(hex_digest.trim()) else {
+                return Some(false);
+            };
+            let candidate_hash = Sha256::digest(candidate.as_bytes());
+            return Some(
+                expected.len() == candidate_hash.len()
+                    && bool::from(expected.as_slice().ct_eq(candidate_hash.as_slice())),
+            );
         }
 
+        let cache_key = Self::cache_key(cfg, candidate);
+        let guard = self.verified_digests.lock();
+        if let Some(&exp) = guard.get(&cache_key) {
+            if exp > now {
+                return Some(true);
+            }
+        }
+        None
+    }
+
+    fn verify_argon2_uncached(&self, configured_hash: &str, candidate: &str, now: u64) -> bool {
+        let cfg = configured_hash.trim();
         let Ok(parsed) = PasswordHash::new(cfg) else {
             return false;
         };
@@ -718,6 +838,7 @@ impl TokenVerifierCache {
             .verify_password(candidate.as_bytes(), &parsed)
             .is_ok();
         if ok {
+            let cache_key = Self::cache_key(cfg, candidate);
             let mut guard = self.verified_digests.lock();
             if guard.len() > 256 {
                 guard.retain(|_, exp| *exp > now);
@@ -1038,5 +1159,105 @@ mod tests {
             verify_revocation_notice(&notice, &pk_hex, "https://firma.example/sync.php"),
             Err("Notice write_url mismatches this server".to_string())
         );
+    }
+
+    #[test]
+    fn admin_login_ticket_enforces_signature_min_age_and_expiry() {
+        let pepper = b"test-pepper-32-bytes-minimum-123";
+        let ts = 1_700_000_000u64;
+        let ticket = create_admin_login_ticket(pepper, ts);
+
+        // Too fast (< 2s)
+        assert_eq!(
+            verify_admin_login_ticket_at(pepper, &ticket, ts, ADMIN_LOGIN_TICKET_MIN_AGE_SECS),
+            Err(AdminLoginTicketError::TooFast)
+        );
+        assert_eq!(
+            verify_admin_login_ticket_at(pepper, &ticket, ts + 1, ADMIN_LOGIN_TICKET_MIN_AGE_SECS),
+            Err(AdminLoginTicketError::TooFast)
+        );
+
+        // Valid window [ts + 2, ts + 600]
+        let (exp, hash) =
+            verify_admin_login_ticket_at(pepper, &ticket, ts + 2, ADMIN_LOGIN_TICKET_MIN_AGE_SECS)
+                .expect("ticket should be valid at +2s");
+        assert_eq!(exp, ts + ADMIN_LOGIN_TICKET_MAX_AGE_SECS);
+        assert_eq!(hash, sha256_bytes(ticket.as_bytes()));
+        assert!(verify_admin_login_ticket_at(
+            pepper,
+            &ticket,
+            ts + ADMIN_LOGIN_TICKET_MAX_AGE_SECS,
+            ADMIN_LOGIN_TICKET_MIN_AGE_SECS
+        )
+        .is_ok());
+
+        // Expired (> 600s)
+        assert_eq!(
+            verify_admin_login_ticket_at(
+                pepper,
+                &ticket,
+                ts + ADMIN_LOGIN_TICKET_MAX_AGE_SECS + 1,
+                ADMIN_LOGIN_TICKET_MIN_AGE_SECS
+            ),
+            Err(AdminLoginTicketError::Expired)
+        );
+
+        // Tampered signature / wrong pepper / malformed
+        assert_eq!(
+            verify_admin_login_ticket_at(
+                b"other-pepper",
+                &ticket,
+                ts + 10,
+                ADMIN_LOGIN_TICKET_MIN_AGE_SECS
+            ),
+            Err(AdminLoginTicketError::InvalidSignature)
+        );
+        assert_eq!(
+            verify_admin_login_ticket_at(pepper, "bad", ts + 10, ADMIN_LOGIN_TICKET_MIN_AGE_SECS),
+            Err(AdminLoginTicketError::Malformed)
+        );
+        assert_eq!(
+            verify_admin_login_ticket_at(pepper, "", ts + 10, ADMIN_LOGIN_TICKET_MIN_AGE_SECS),
+            Err(AdminLoginTicketError::Malformed)
+        );
+    }
+
+    #[tokio::test]
+    async fn token_verifier_caps_argon2_concurrency_and_cached_token_bypasses_semaphore() {
+        let verifier = std::sync::Arc::new(TokenVerifierCache::default());
+        assert_eq!(
+            verifier.argon2_semaphore().available_permits(),
+            ADMIN_ARGON2_MAX_CONCURRENCY
+        );
+
+        let hash = hash_admin_token("correct-horse-battery-staple").expect("hash");
+        // Warm cache once
+        assert!(
+            verifier
+                .verify_token_async(hash.clone(), "correct-horse-battery-staple".to_string())
+                .await
+        );
+        assert_eq!(
+            verifier.argon2_semaphore().available_permits(),
+            ADMIN_ARGON2_MAX_CONCURRENCY
+        );
+
+        // Hold both Argon2 permits to simulate brute-force saturation.
+        let sem = verifier.argon2_semaphore();
+        let permit1 = sem.acquire().await.expect("p1");
+        let permit2 = sem.acquire().await.expect("p2");
+        assert_eq!(sem.available_permits(), 0);
+
+        // Cached valid token must still succeed immediately without waiting on Argon2 permits.
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            verifier.verify_token_async(hash, "correct-horse-battery-staple".to_string()),
+        )
+        .await
+        .expect("cached token must bypass Argon2 semaphore");
+        assert!(res);
+        drop(permit1);
+        drop(permit2);
+        assert_eq!(sem.available_permits(), ADMIN_ARGON2_MAX_CONCURRENCY);
     }
 }

@@ -46,6 +46,20 @@ sudo bash install.sh --update
 
 ---
 
+## Outbound Email (Loopback SMTP vs. `sendmail`)
+
+Because the `systemd` unit runs hardened (`NoNewPrivileges=true`, `RestrictSUIDSGID=true`), Postfix's `sendmail` (`postdrop` SGID) binary may fail to submit mail. Prefer **SMTP** — either an external SMTP relay (`587`/`starttls` or `465`/`tls`), or a strict loopback-only send-only relay on `127.0.0.1:25` (`smtp_tls_mode = "plain"`).
+
+On a Debian/Ubuntu VPS where outbound TCP port `25` is open and no local MTA is installed, you can set up a locked-down Postfix + OpenDKIM send-only relay:
+
+```bash
+sudo bash scripts/setup-mail-relay.sh --domain sync.yourdomain.org
+```
+
+The script checks that local port `25` is free and outbound port `25` is reachable, binds strictly to `127.0.0.1:25` (IPv4-only), signs outgoing mail with 2048-bit RSA DKIM, and prints the required `SPF`, `DKIM`, `DMARC`, and `PTR`/rDNS records plus the `[email]` config block.
+
+---
+
 ## Backups
 
 The entire server state lives inside the configured `db_path` (default `/var/lib/human-money-postbox/data/postbox.redb` or Docker volume `postbox_data`):

@@ -21,6 +21,8 @@ pub struct AppState {
     pub mailer: Arc<Mailer>,
     pub metrics: Arc<RuntimeMetrics>,
     pub alert_notify: Arc<tokio::sync::Notify>,
+    pub admin_login_ticket_min_age_secs: u64,
+    pub admin_auth_fail_delay: std::time::Duration,
 }
 
 impl AppState {
@@ -49,6 +51,8 @@ impl AppState {
             mailer,
             metrics: Arc::new(RuntimeMetrics::new(unix_now())),
             alert_notify: Arc::new(tokio::sync::Notify::new()),
+            admin_login_ticket_min_age_secs: crate::crypto::ADMIN_LOGIN_TICKET_MIN_AGE_SECS,
+            admin_auth_fail_delay: std::time::Duration::from_secs(2),
         })
     }
 

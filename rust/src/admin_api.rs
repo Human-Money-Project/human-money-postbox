@@ -118,8 +118,13 @@ async fn authorize_admin_api(
         state.rate_limiter.record_admin_auth_failure(ip);
         state.metrics.inc_admin_auth_failure();
         tracing::warn!(%ip, "Rejected invalid admin API bearer token");
+        // Strictly after the Argon2 semaphore permit has been dropped.
+        if !state.admin_auth_fail_delay.is_zero() {
+            tokio::time::sleep(state.admin_auth_fail_delay).await;
+        }
         return Some(json_error(StatusCode::FORBIDDEN, "Invalid Bearer token"));
     }
+    state.rate_limiter.clear_admin_auth_failures(ip);
     None
 }
 

@@ -1,8 +1,8 @@
 mod common;
 
 use common::{
-    base_hybrid_config, build_single_server_manifest, gen_keypair, sign_lock_entry_helper,
-    TestServer,
+    base_hybrid_config, build_single_server_manifest, fetch_admin_login_ticket, gen_keypair,
+    sign_lock_entry_helper, TestServer,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use human_money_postbox::crypto::{
@@ -32,10 +32,11 @@ fn sign_admin_headers(
 }
 
 async fn login_admin_ui(srv: &TestServer, token: &str) -> (String, String) {
+    let ticket = fetch_admin_login_ticket(&srv.client, &format!("{}/admin", srv.base_url)).await;
     let resp = srv
         .client
         .post(format!("{}/admin/login", srv.base_url))
-        .form(&[("token", token)])
+        .form(&[("token", token), ("ticket", ticket.as_str())])
         .send()
         .await
         .expect("login POST");
@@ -336,7 +337,9 @@ async fn self_freeze_triggers_emergency_banner_and_de_alert() {
     rb_cfg.server.public_base_url = format!("http://{}", addr);
     rb_cfg.normalize();
     rb_cfg.validate().expect("valid rb_cfg");
-    let rb_state = human_money_postbox::state::AppState::from_config(rb_cfg).expect("rb_state");
+    let mut rb_state = human_money_postbox::state::AppState::from_config(rb_cfg).expect("rb_state");
+    rb_state.admin_login_ticket_min_age_secs = 0;
+    rb_state.admin_auth_fail_delay = std::time::Duration::ZERO;
     let rb_app = human_money_postbox::build_router(rb_state.clone());
     tokio::spawn(async move {
         let _ = axum::serve(
@@ -369,9 +372,10 @@ async fn self_freeze_triggers_emergency_banner_and_de_alert() {
     let freeze_json: serde_json::Value = freeze_resp.json().await.expect("json");
     assert_eq!(freeze_json["error"], "bucket_self_frozen");
 
+    let rb_ticket = fetch_admin_login_ticket(&rb_client, &format!("{}/admin", rb_srv_url)).await;
     let rb_login = rb_client
         .post(format!("{}/admin/login", rb_srv_url))
-        .form(&[("token", "rb-ui-secret")])
+        .form(&[("token", "rb-ui-secret"), ("ticket", rb_ticket.as_str())])
         .send()
         .await
         .expect("rb login");

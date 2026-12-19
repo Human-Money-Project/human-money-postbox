@@ -36,7 +36,10 @@ impl TestServer {
         cfg.normalize();
         cfg.validate().expect("valid test config");
 
-        let state = AppState::from_config(cfg).expect("init app state");
+        let mut state = AppState::from_config(cfg).expect("init app state");
+        // Fast defaults for unrelated dashboard tests while still enforcing real HMAC tickets & replay protection.
+        state.admin_login_ticket_min_age_secs = 0;
+        state.admin_auth_fail_delay = std::time::Duration::ZERO;
         let app = build_router(state.clone());
         tokio::spawn(async move {
             let _ = axum::serve(
@@ -58,6 +61,66 @@ impl TestServer {
             _dir: dir,
         }
     }
+
+    pub async fn start_strict(mut cfg: Config) -> Self {
+        let dir = TempDir::new().expect("create temp dir");
+        cfg.server.db_path = dir.path().join("test_strict.redb");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        cfg.server.bind = addr.to_string();
+        if cfg.server.public_base_url.is_empty()
+            || cfg.server.public_base_url == Config::default().server.public_base_url
+        {
+            cfg.server.public_base_url = format!("http://{}", addr);
+        }
+        cfg.normalize();
+        cfg.validate().expect("valid strict test config");
+
+        let state = AppState::from_config(cfg).expect("init strict app state");
+        let app = build_router(state.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("reqwest client");
+
+        Self {
+            base_url: format!("http://{}", addr),
+            state,
+            client,
+            _dir: dir,
+        }
+    }
+}
+
+pub async fn fetch_admin_login_ticket(client: &reqwest::Client, login_url: &str) -> String {
+    let html = client
+        .get(login_url)
+        .send()
+        .await
+        .expect("GET admin login page")
+        .text()
+        .await
+        .expect("admin login html");
+    extract_hidden_ticket(&html).expect("hidden admin login ticket in HTML")
+}
+
+pub fn extract_hidden_ticket(html: &str) -> Option<String> {
+    let marker = r#"name="ticket" value=""#;
+    let start = html.find(marker)? + marker.len();
+    let rest = &html[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
 }
 
 pub fn gen_keypair() -> (SigningKey, String) {

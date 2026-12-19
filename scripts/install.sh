@@ -206,6 +206,7 @@ else
     "$BIN_DEST" generate-config --mode public > "$CONF_FILE"
     echo "Generated public-mode config at ${CONF_FILE}"
   fi
+  set_toml_string_key "$CONF_FILE" "db_path" "${DATA_DIR}/postbox.redb"
 fi
 
 if [[ "$NON_INTERACTIVE" -eq 0 ]]; then
@@ -293,8 +294,26 @@ if [[ "$SKIP_SYSTEMD" -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload
   systemctl enable --now human-money-postbox
   sleep 1
-  if command -v curl >/dev/null 2>&1 && curl -fsS "http://127.0.0.1:8080/sync?info" >/dev/null 2>&1; then
-    echo "Healthcheck passed: http://127.0.0.1:8080/sync?info"
+  if command -v curl >/dev/null 2>&1; then
+    if curl -fsS "http://127.0.0.1:8080/health" >/dev/null 2>&1; then
+      echo "Healthcheck passed: http://127.0.0.1:8080/health"
+    else
+      echo "WARNING: /health check did not succeed yet; check: systemctl status human-money-postbox" >&2
+    fi
+    INFO_JSON="$(curl -fsS "http://127.0.0.1:8080/sync?info" 2>/dev/null || true)"
+    if [[ -n "$INFO_JSON" ]]; then
+      if printf '%s' "$INFO_JSON" | grep -q '"all_passed":true'; then
+        echo "Info & lock selftest passed: http://127.0.0.1:8080/sync?info"
+      else
+        echo "WARNING: lock selftest did not report all_passed=true" >&2
+      fi
+      DROP_PUB="$(printf '%s' "$INFO_JSON" | sed -n 's/.*"drop_pub":"\([0-9a-f]\{64\}\)".*/\1/p')"
+      LOCK_PUB="$(printf '%s' "$INFO_JSON" | sed -n 's/.*"lock_pub":"\([0-9a-f]\{64\}\)".*/\1/p')"
+      [[ -n "$DROP_PUB" ]] && echo "  drop_pub: ${DROP_PUB}"
+      [[ -n "$LOCK_PUB" ]] && echo "  lock_pub: ${LOCK_PUB}"
+    else
+      echo "Service started; check status via: systemctl status human-money-postbox"
+    fi
   else
     echo "Service started; check status via: systemctl status human-money-postbox"
   fi
@@ -340,6 +359,30 @@ elif is_public_domain "$DOMAIN"; then
   fi
 
   if [[ "$DO_CADDY" -eq 1 && "$SKIP_SYSTEMD" -eq 0 ]]; then
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+      NEED_80=0
+      NEED_443=0
+      ufw status 2>/dev/null | grep -Eq '^80(/tcp)?[[:space:]]+ALLOW' || NEED_80=1
+      ufw status 2>/dev/null | grep -Eq '^443(/tcp)?[[:space:]]+ALLOW' || NEED_443=1
+      if [[ "$NEED_80" -eq 1 || "$NEED_443" -eq 1 ]]; then
+        OPEN_UFW=0
+        if [[ "$WITH_CADDY" -eq 1 || "$NON_INTERACTIVE" -eq 1 ]]; then
+          OPEN_UFW=1
+        else
+          read -r -p "UFW firewall is active and ports 80/443 appear closed. Allow 80/tcp and 443/tcp for Let's Encrypt HTTPS? [Y/n] " UFW_REPLY || true
+          if [[ -z "$UFW_REPLY" || "$UFW_REPLY" =~ ^[yYjJ]$ ]]; then
+            OPEN_UFW=1
+          fi
+        fi
+        if [[ "$OPEN_UFW" -eq 1 ]]; then
+          [[ "$NEED_80" -eq 1 ]] && ufw allow 80/tcp
+          [[ "$NEED_443" -eq 1 ]] && ufw allow 443/tcp
+          echo "Opened UFW rules for 80/tcp and 443/tcp."
+        else
+          echo "WARNING: UFW is active without 80/tcp and 443/tcp open — Let's Encrypt HTTPS may fail!" >&2
+        fi
+      fi
+    fi
     set_toml_raw_key "$CONF_FILE" "trusted_proxy_hops" "1"
     systemctl restart human-money-postbox || true
     apt-get update

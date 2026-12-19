@@ -241,6 +241,7 @@ async fn run_serve(config_opt: Option<PathBuf>, bind_override: Option<String>) -
     if let Some(b) = bind_override {
         cfg.server.bind = b;
     }
+    log_startup_config_warnings(&cfg);
 
     let bind_addr: SocketAddr = match cfg.server.bind.parse() {
         Ok(a) => a,
@@ -321,6 +322,43 @@ async fn run_serve(config_opt: Option<PathBuf>, bind_override: Option<String>) -
         return 1;
     }
     0
+}
+
+fn log_startup_config_warnings(cfg: &Config) {
+    if cfg.mode.enable_public_registration
+        && cfg.gate_enabled("pow")
+        && cfg.security.pow_difficulty_bits >= 27
+    {
+        tracing::warn!(
+            pow_difficulty_bits = cfg.security.pow_difficulty_bits,
+            "security.pow_difficulty_bits >= 27 is hard-rejected by human-money-app clients"
+        );
+    }
+    if cfg.mode.enable_public_registration
+        && cfg.mode.registration_gates.iter().any(|g| g == "email")
+        && (!cfg.email.enabled || cfg.email.transport == "log")
+    {
+        tracing::warn!(
+            email_enabled = cfg.email.enabled,
+            email_transport = %cfg.email.transport,
+            "registration_gates includes 'email' but email delivery is disabled or using 'log' transport"
+        );
+    }
+    if cfg.email.enabled && cfg.email.transport == "sendmail" {
+        tracing::warn!(
+            "email.transport='sendmail' (postdrop SGID) may fail under hardened systemd (NoNewPrivileges=true / RestrictSUIDSGID=true); loopback SMTP (127.0.0.1:25) is recommended"
+        );
+    }
+    if !cfg.mode.enable_admin_app
+        && cfg.mode.enable_public_registration
+        && cfg.storage.max_free_pool_mb.saturating_mul(2) < cfg.storage.max_total_storage_mb
+    {
+        tracing::warn!(
+            max_free_pool_mb = cfg.storage.max_free_pool_mb,
+            max_total_storage_mb = cfg.storage.max_total_storage_mb,
+            "Public-only mode: storage.max_free_pool_mb is less than half of storage.max_total_storage_mb"
+        );
+    }
 }
 
 async fn shutdown_signal() {

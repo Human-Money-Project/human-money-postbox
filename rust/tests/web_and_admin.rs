@@ -365,10 +365,11 @@ async fn test_s05_admin_ui_duration_validation_cookie_and_panic_safety() {
     let srv = TestServer::start(cfg).await;
 
     // 1. Login to /admin
+    let ticket = fetch_admin_login_ticket(&srv.client, &format!("{}/admin", srv.base_url)).await;
     let login_resp = srv
         .client
         .post(format!("{}/admin/login", srv.base_url))
-        .form(&[("token", raw_token)])
+        .form(&[("token", raw_token), ("ticket", ticket.as_str())])
         .send()
         .await
         .unwrap();
@@ -670,10 +671,11 @@ async fn test_s05_recheck_admin_api_bounds_and_ui_session_hardening() {
         .is_none());
 
     // 3. /admin/login must emit Cache-Control: no-store on redirect carrying Set-Cookie
+    let ticket = fetch_admin_login_ticket(&srv.client, &format!("{}/admin", srv.base_url)).await;
     let login_resp = srv
         .client
         .post(format!("{}/admin/login", srv.base_url))
-        .form(&[("token", ui_secret)])
+        .form(&[("token", ui_secret), ("ticket", ticket.as_str())])
         .send()
         .await
         .unwrap();
@@ -1390,10 +1392,11 @@ async fn test_s09_f4_admin_ui_xss_csrf_and_logout_hardening() {
     assert!(!unauth_html.contains("<script>alert(1)</script>"));
 
     // Wrong admin token must NOT set cookie
+    let bad_ticket = extract_hidden_ticket(&unauth_html).expect("hidden ticket on /admin");
     let bad_login = srv
         .client
         .post(format!("{}/admin/login", srv.base_url))
-        .form(&[("token", "wrong-secret")])
+        .form(&[("token", "wrong-secret"), ("ticket", bad_ticket.as_str())])
         .send()
         .await
         .unwrap();
@@ -1404,10 +1407,11 @@ async fn test_s09_f4_admin_ui_xss_csrf_and_logout_hardening() {
         .is_none());
 
     // Valid login sets HttpOnly; SameSite=Strict cookie (and omits Secure over http://)
+    let ok_ticket = fetch_admin_login_ticket(&srv.client, &format!("{}/admin", srv.base_url)).await;
     let ok_login = srv
         .client
         .post(format!("{}/admin/login", srv.base_url))
-        .form(&[("token", admin_secret)])
+        .form(&[("token", admin_secret), ("ticket", ok_ticket.as_str())])
         .send()
         .await
         .unwrap();
@@ -1916,17 +1920,26 @@ async fn test_s09_f4_admin_login_rate_limit_and_bearer_fallback() {
         200,
         "When api_bearer_token_hash is unset, API falls back to admin_token_hash"
     );
-    let _ = srv_rl
+    let t1 = human_money_postbox::crypto::create_admin_login_ticket(
+        srv_rl.state.db.pepper(),
+        unix_now(),
+    );
+    let first_login = srv_rl
         .client
         .post(format!("{}/admin/login", srv_rl.base_url))
-        .form(&[("token", admin_secret)])
+        .form(&[("token", admin_secret), ("ticket", t1.as_str())])
         .send()
         .await
         .unwrap();
+    assert_eq!(first_login.status().as_u16(), 303);
+    let t2 = human_money_postbox::crypto::create_admin_login_ticket(
+        srv_rl.state.db.pepper(),
+        unix_now(),
+    );
     let rl_login = srv_rl
         .client
         .post(format!("{}/admin/login", srv_rl.base_url))
-        .form(&[("token", admin_secret)])
+        .form(&[("token", admin_secret), ("ticket", t2.as_str())])
         .send()
         .await
         .unwrap();
@@ -2070,7 +2083,10 @@ async fn email_limit_one_blocks_second_key_and_aliases_without_mail() {
     let sub2_early = srv
         .client
         .post(format!("{}/register/email", srv.base_url))
-        .form(&[("pubkey", pk2.as_str()), ("email", "alicetest+alt@googlemail.com")])
+        .form(&[
+            ("pubkey", pk2.as_str()),
+            ("email", "alicetest+alt@googlemail.com"),
+        ])
         .send()
         .await
         .unwrap();
@@ -2099,14 +2115,20 @@ async fn email_limit_one_blocks_second_key_and_aliases_without_mail() {
         .await
         .unwrap();
     let loc2 = conf2.headers().get("location").unwrap().to_str().unwrap();
-    assert!(loc2.contains("already+linked+to+another+registered+key"), "loc={loc2}");
+    assert!(
+        loc2.contains("already+linked+to+another+registered+key"),
+        "loc={loc2}"
+    );
     assert!(srv.state.db.get_registered_user(&pk2).unwrap().is_none());
 
     // Subsequent POST /register/email with Gmail alias must be rejected without sending mail.
     let sub2_blocked = srv
         .client
         .post(format!("{}/register/email", srv.base_url))
-        .form(&[("pubkey", pk2.as_str()), ("email", "a.l.i.c.e.test+2@gmail.com")])
+        .form(&[
+            ("pubkey", pk2.as_str()),
+            ("email", "a.l.i.c.e.test+2@gmail.com"),
+        ])
         .send()
         .await
         .unwrap();
@@ -2235,7 +2257,10 @@ async fn email_default_limit_two_flows_and_parallel_confirm_race() {
     let sub3 = srv
         .client
         .post(format!("{}/register/email", srv.base_url))
-        .form(&[("pubkey", pk3.as_str()), ("email", "alice+extra@example.org")])
+        .form(&[
+            ("pubkey", pk3.as_str()),
+            ("email", "alice+extra@example.org"),
+        ])
         .send()
         .await
         .unwrap();
@@ -2483,4 +2508,164 @@ async fn email_lowering_limit_keeps_existing_admin_update_and_zero_auto_delete_h
         )
         .unwrap();
     assert_eq!(updated.profile, "pro");
+}
+
+#[tokio::test]
+async fn admin_login_hardening_enforces_ticket_min_age_delay_and_replay() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.security.admin_token_hash = hash_admin_token("strict-admin-secret").unwrap();
+    let srv = TestServer::start_strict(cfg).await;
+
+    // 1. Blind POST without ticket is rejected immediately without recording a failure.
+    let t_blind = std::time::Instant::now();
+    let blind = srv
+        .client
+        .post(format!("{}/admin/login", srv.base_url))
+        .form(&[("token", "strict-admin-secret")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blind.status().as_u16(), 303);
+    assert_eq!(
+        blind.headers().get("location").unwrap().to_str().unwrap(),
+        "/admin?e=ticket"
+    );
+    assert!(t_blind.elapsed() < std::time::Duration::from_millis(500));
+    assert_eq!(
+        srv.state.metrics.counters(unix_now()).admin_auth_failures,
+        0
+    );
+
+    // 2. Submitting a fresh ticket immediately (< 2s) yields ?e=too_fast without a failure strike.
+    let ticket = fetch_admin_login_ticket(&srv.client, &format!("{}/admin", srv.base_url)).await;
+    let too_fast = srv
+        .client
+        .post(format!("{}/admin/login", srv.base_url))
+        .form(&[("token", "wrong-pass"), ("ticket", ticket.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_fast.status().as_u16(), 303);
+    assert_eq!(
+        too_fast
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "/admin?e=too_fast"
+    );
+    assert_eq!(
+        srv.state.metrics.counters(unix_now()).admin_auth_failures,
+        0
+    );
+
+    // 3. After waiting past min_age (2s), wrong password hits Argon2, records failure, and waits ~2s.
+    let aged_ticket = human_money_postbox::crypto::create_admin_login_ticket(
+        srv.state.db.pepper(),
+        unix_now().saturating_sub(3),
+    );
+    let t_wrong = std::time::Instant::now();
+    let wrong = srv
+        .client
+        .post(format!("{}/admin/login", srv.base_url))
+        .form(&[("token", "wrong-pass"), ("ticket", aged_ticket.as_str())])
+        .send()
+        .await
+        .unwrap();
+    let elapsed_wrong = t_wrong.elapsed();
+    assert_eq!(wrong.status().as_u16(), 303);
+    assert_eq!(
+        wrong.headers().get("location").unwrap().to_str().unwrap(),
+        "/admin?e=invalid"
+    );
+    assert!(
+        elapsed_wrong >= std::time::Duration::from_millis(1900),
+        "expected >=1.9s post-semaphore failure delay, got {elapsed_wrong:?}"
+    );
+    assert_eq!(
+        srv.state.metrics.counters(unix_now()).admin_auth_failures,
+        1
+    );
+
+    // 4. Replaying the exact same ticket must fail immediately as ?e=ticket without a second strike.
+    let t_replay = std::time::Instant::now();
+    let replay = srv
+        .client
+        .post(format!("{}/admin/login", srv.base_url))
+        .form(&[
+            ("token", "strict-admin-secret"),
+            ("ticket", aged_ticket.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status().as_u16(), 303);
+    assert_eq!(
+        replay.headers().get("location").unwrap().to_str().unwrap(),
+        "/admin?e=ticket"
+    );
+    assert!(t_replay.elapsed() < std::time::Duration::from_millis(500));
+    assert_eq!(
+        srv.state.metrics.counters(unix_now()).admin_auth_failures,
+        1
+    );
+}
+
+#[tokio::test]
+async fn register_page_de_en_and_always_visible_pow_card_keep_strict_csp() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.mode.registration_gates = vec!["email".to_string(), "pow".to_string()];
+    cfg.email.enabled = true;
+    cfg.email.transport = "log".to_string();
+    cfg.security.pow_difficulty_bits = 24;
+    let srv = TestServer::start(cfg).await;
+
+    // 1. Without ?key= and with Accept-Language: de-DE -> cohesive German UI + visible PoW GET form
+    let de_resp = srv
+        .client
+        .get(format!("{}/register", srv.base_url))
+        .header("Accept-Language", "de-DE,de;q=0.9,en;q=0.5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(de_resp.status().as_u16(), 200);
+    let csp = de_resp
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        csp,
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
+    );
+    let de_html = de_resp.text().await.unwrap();
+    assert!(de_html.contains("Reiner Spam-Schutz gegen Bots"));
+    assert!(de_html.contains("Schnell per E-Mail-Bestätigung aktivieren"));
+    assert!(de_html.contains("Ohne E-Mail aktivieren (Rechenaufgabe / Proof-of-Work)"));
+    assert!(de_html.contains("Aufgabe laden"));
+    assert!(de_html.contains("DSGVO-Selbstlöschung"));
+    assert!(de_html.contains("30&ndash;120 Sekunden"));
+
+    // 2. With ?key=<64-hex> and explicit ?lang=en -> English UI + chunked JS-SHA-256 + cancel button
+    let (_, pk) = gen_keypair();
+    let en_resp = srv
+        .client
+        .get(format!("{}/register?key={}&lang=en", srv.base_url, pk))
+        .header("Accept-Language", "de-DE")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(en_resp.status().as_u16(), 200);
+    let en_html = en_resp.text().await.unwrap();
+    assert!(en_html.contains("Spam protection only:"));
+    assert!(en_html.contains("Activate via Browser Proof-of-Work (24 bits)"));
+    assert!(en_html.contains("id=\"powCancelBtn\""));
+    assert!(en_html.contains("setTimeout(step,0)"));
+    assert!(!en_html.contains("new Worker"));
+    assert!(!en_html.contains("fetch("));
 }
