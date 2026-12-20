@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 
+use crate::admin_ui_help::{help_icon, t, tip_attr};
 use crate::state::AppState;
 use crate::web_routes::{escape_html, format_bytes, format_utc_timestamp, sanitize_db_err_for_ui};
 
@@ -24,7 +25,87 @@ fn format_uptime(secs: u64) -> String {
     }
 }
 
-fn render_selftest_details(selftest: Option<&serde_json::Value>) -> String {
+fn channel_explanation(ch: &str, is_de: bool) -> &'static str {
+    match ch {
+        "card" => t(
+            is_de,
+            "Verschlüsselte Kontaktkarten und Profilinformationen.",
+            "Encrypted contact cards and profile details.",
+        ),
+        "card_delta" => t(
+            is_de,
+            "Kleine Differenz-Updates für Kontaktkarten.",
+            "Small incremental updates for contact cards.",
+        ),
+        "backup" => t(
+            is_de,
+            "Ende-zu-Ende-verschlüsselte Wallet-Sicherungen.",
+            "End-to-end encrypted wallet backups.",
+        ),
+        "backup_delta" => t(
+            is_de,
+            "Kleine Differenz-Updates für Wallet-Sicherungen.",
+            "Small incremental updates for wallet backups.",
+        ),
+        "post" => t(
+            is_de,
+            "Ticket-geschützter, verschlüsselter Nachrichten-Posteingang.",
+            "Ticket-authenticated encrypted inbox messages.",
+        ),
+        "media" => t(
+            is_de,
+            "Verschlüsselte Profilbilder und Anhänge.",
+            "Encrypted profile images and attachments.",
+        ),
+        "seal" => t(
+            is_de,
+            "Vertrauenssiegel für das Web of Trust.",
+            "Trust seals for the Web of Trust.",
+        ),
+        "ads" => t(
+            is_de,
+            "Verschlüsselte Marktplatz-Angebote.",
+            "Encrypted marketplace listings.",
+        ),
+        _ => t(
+            is_de,
+            "Verschlüsselter Zero-Knowledge-Kanal (Inhalt für den Server unlesbar).",
+            "Encrypted zero-knowledge channel (unreadable to this server).",
+        ),
+    }
+}
+
+fn selftest_check_explanation(key: &str, is_de: bool) -> &'static str {
+    match key {
+        "write_once_link" | "atomic_create" | "link" => t(
+            is_de,
+            "Prüft, dass Sperreinträge nur einmal erstellt und nicht still überschrieben werden können.",
+            "Checks that lock entries are strictly write-once and cannot be silently overwritten.",
+        ),
+        "fsync" | "durability" => t(
+            is_de,
+            "Prüft, dass Daten dauerhaft auf die Festplatte geschrieben werden.",
+            "Checks that lock state is durably flushed to disk.",
+        ),
+        "inodes" | "free_inodes" => t(
+            is_de,
+            "Prüft, ob noch genügend Dateisystem-Einträge (Inodes) frei sind.",
+            "Checks that enough filesystem inodes remain available.",
+        ),
+        "key_readable" | "lock_key" | "crypto" => t(
+            is_de,
+            "Prüft, dass der Lock-Signaturschlüssel vorhanden und funktionsfähig ist.",
+            "Checks that the lock signing key is present and usable.",
+        ),
+        _ => t(
+            is_de,
+            "Interner Laufzeittest für den Sync-Lock-Dienst.",
+            "Internal runtime health check for the Sync-Lock service.",
+        ),
+    }
+}
+
+fn render_selftest_details(selftest: Option<&serde_json::Value>, is_de: bool) -> String {
     let Some(st) = selftest else {
         return String::new();
     };
@@ -40,18 +121,40 @@ fn render_selftest_details(selftest: Option<&serde_json::Value>) -> String {
             "fail" => "err",
             _ => "info",
         };
+        let tip = tip_attr(
+            is_de,
+            selftest_check_explanation(k, true),
+            selftest_check_explanation(k, false),
+        );
         let _ = write!(
             rows,
-            r#"<tr><td><code>{}</code></td><td><span class="badge {}">{}</span></td></tr>"#,
-            escape_html(k),
-            badge,
-            escape_html(val)
+            r#"<tr><td><code>{key}</code>{h}</td><td><span class="badge {badge}">{val}</span></td></tr>"#,
+            key = escape_html(k),
+            h = if tip.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " {}",
+                    help_icon(
+                        is_de,
+                        selftest_check_explanation(k, true),
+                        selftest_check_explanation(k, false)
+                    )
+                )
+            },
+            badge = badge,
+            val = escape_html(val)
         );
     }
+    let summary_lbl = t(
+        is_de,
+        "Selbsttest-Details anzeigen",
+        "Selftest check details",
+    );
+    let col_check = t(is_de, "Prüfung", "Check");
+    let col_res = t(is_de, "Ergebnis", "Result");
     format!(
-        r#"<details style="margin:.6rem 0;"><summary class="muted" style="cursor:pointer;">Selftest check details (free_inodes: {free_inodes})</summary><div class="table-wrap" style="margin-top:.4rem;"><table><thead><tr><th>Check</th><th>Result</th></tr></thead><tbody>{rows}</tbody></table></div></details>"#,
-        free_inodes = free_inodes,
-        rows = rows
+        r#"<details style="margin:.6rem 0;"><summary class="muted" style="cursor:pointer;">{summary_lbl} (free_inodes: {free_inodes})</summary><div class="table-wrap" style="margin-top:.4rem;"><table><thead><tr><th>{col_check}</th><th>{col_res}</th></tr></thead><tbody>{rows}</tbody></table></div></details>"#,
     )
 }
 
@@ -60,6 +163,7 @@ pub(crate) async fn render_overview_tab(
     admin_base: &str,
     csrf: &str,
     now: u64,
+    is_de: bool,
     body: &mut String,
 ) {
     match state.db.get_revocation() {
@@ -68,35 +172,66 @@ pub(crate) async fn render_overview_tab(
                 .replacement
                 .as_ref()
                 .map(|r| r.write_url.as_str())
-                .unwrap_or("none");
+                .unwrap_or(t(is_de, "keine", "none"));
             let _ = write!(
                 body,
-                r#"<div class="alert warn"><strong>Active Revocation Notice:</strong> Replacement URL <code>{}</code> (effective {}, issued {}).</div>"#,
-                escape_html(repl),
-                escape_html(&format_utc_timestamp(rev.effective_at)),
-                escape_html(&format_utc_timestamp(rev.issued_at))
+                r#"<div class="alert warn"><strong>{title}</strong> {repl_lbl} <code>{repl}</code> ({eff_lbl} {eff}, {iss_lbl} {iss}).</div>"#,
+                title = t(
+                    is_de,
+                    "Aktiver Widerrufs-/Umzugshinweis:",
+                    "Active Revocation Notice:",
+                ),
+                repl_lbl = t(is_de, "Ersatz-URL", "Replacement URL"),
+                repl = escape_html(repl),
+                eff_lbl = t(is_de, "wirksam ab", "effective"),
+                eff = escape_html(&format_utc_timestamp(rev.effective_at)),
+                iss_lbl = t(is_de, "ausgestellt", "issued"),
+                iss = escape_html(&format_utc_timestamp(rev.issued_at))
             );
         }
         Ok(None) => {}
         Err(e) => {
             let _ = write!(
                 body,
-                r#"<div class="alert err">Failed to read revocation state: {}</div>"#,
+                r#"<div class="alert err">{}: {}</div>"#,
+                t(
+                    is_de,
+                    "Widerrufsstatus konnte nicht gelesen werden",
+                    "Failed to read revocation state",
+                ),
                 escape_html(&sanitize_db_err_for_ui(&e))
             );
         }
     }
 
     if !state.config.mode.enable_public_registration {
-        body.push_str(
-            r#"<div class="alert warn"><strong>Friends-Only Mode:</strong> <code>enable_public_registration</code> is <code>false</code>. Registered users &amp; redeem codes will not grant sync access unless public registration is enabled.</div>"#,
+        let _ = write!(
+            body,
+            r#"<div class="alert warn"><strong>{}</strong> {}</div>"#,
+            t(is_de, "Nur-Freunde-Modus:", "Friends-Only Mode:"),
+            t(
+                is_de,
+                "<code>enable_public_registration</code> ist <code>false</code>. Registrierte Konten und Einlösecodes gewähren keinen Sync-Zugriff, solange die öffentliche Registrierung deaktiviert ist.",
+                "<code>enable_public_registration</code> is <code>false</code>. Registered users &amp; redeem codes will not grant sync access unless public registration is enabled.",
+            )
         );
     }
     if state.config.gate_enabled("email") && state.config.email.transport != "smtp" {
         let _ = write!(
             body,
-            r#"<div class="alert warn"><strong>Mail Transport Notice:</strong> <code>email</code> registration gate is active, but <code>email.transport</code> is <code>{}</code> (emails are only logged, not delivered via SMTP).</div>"#,
-            escape_html(&state.config.email.transport)
+            r#"<div class="alert warn"><strong>{title}</strong> {p1} <code>{transport}</code> {p2}</div>"#,
+            title = t(is_de, "E-Mail-Versand Hinweis:", "Mail Transport Notice:"),
+            p1 = t(
+                is_de,
+                "Das <code>email</code>-Registrierungstor ist aktiv, aber <code>email.transport</code> steht auf",
+                "<code>email</code> registration gate is active, but <code>email.transport</code> is",
+            ),
+            transport = escape_html(&state.config.email.transport),
+            p2 = t(
+                is_de,
+                "(E-Mails werden nur ins Protokoll geschrieben und nicht per SMTP zugestellt).",
+                "(emails are only logged, not delivered via SMTP).",
+            )
         );
     }
 
@@ -105,7 +240,12 @@ pub(crate) async fn render_overview_tab(
         Err(e) => {
             let _ = write!(
                 body,
-                r#"<div class="alert err">Failed to load storage status: {}</div>"#,
+                r#"<div class="alert err">{}: {}</div>"#,
+                t(
+                    is_de,
+                    "Speicherstatus konnte nicht geladen werden",
+                    "Failed to load storage status",
+                ),
                 escape_html(&sanitize_db_err_for_ui(&e))
             );
             return;
@@ -125,29 +265,83 @@ pub(crate) async fn render_overview_tab(
     if snapshot.lock_frozen_buckets > 0 {
         let _ = write!(
             body,
-            r#"<div class="alert err"><strong>EMERGENCY &mdash; Lock Self-Freeze Detected:</strong> {} lock bucket(s) are self-frozen due to a rollback contradiction. Check host backups/snapshots immediately and review <code>OPERATOR_GUIDE.md</code>.</div>"#,
-            snapshot.lock_frozen_buckets
+            r#"<div class="alert err"><strong>{title}</strong> {msg}</div>"#,
+            title = t(
+                is_de,
+                "NOTFALL &mdash; Lock-Selbstsperre ausgelöst:",
+                "EMERGENCY &mdash; Lock Self-Freeze Detected:",
+            ),
+            msg = if is_de {
+                format!(
+                    "{} Sperr-Bereich(e) wurden wegen eines Rückspiel-Widerspruchs (Rollback) automatisch eingefroren. Prüfe sofort Server-Backups/Snapshots und lies <code>OPERATOR_GUIDE.md</code>.",
+                    snapshot.lock_frozen_buckets
+                )
+            } else {
+                format!(
+                    "{} lock bucket(s) are self-frozen due to a rollback contradiction. Check host backups/snapshots immediately and review <code>OPERATOR_GUIDE.md</code>.",
+                    snapshot.lock_frozen_buckets
+                )
+            }
         );
     }
     if snapshot.lock_selftest_passed == Some(false) {
-        body.push_str(
-            r#"<div class="alert err"><strong>EMERGENCY &mdash; Lock Selftest Failed:</strong> One or more Sync-Lock runtime checks failed. Inspect the details in the Sync-Lock card below.</div>"#,
+        let _ = write!(
+            body,
+            r#"<div class="alert err"><strong>{}</strong> {}</div>"#,
+            t(
+                is_de,
+                "NOTFALL &mdash; Lock-Selbsttest fehlgeschlagen:",
+                "EMERGENCY &mdash; Lock Selftest Failed:",
+            ),
+            t(
+                is_de,
+                "Eine oder mehrere Sync-Lock-Prüfungen sind fehlgeschlagen. Sieh dir die Details in der Sync-Lock-Karte weiter unten an.",
+                "One or more Sync-Lock runtime checks failed. Inspect the details in the Sync-Lock card below.",
+            )
         );
     }
     if disk_critical {
         let _ = write!(
             body,
-            r#"<div class="alert err"><strong>EMERGENCY &mdash; Host Disk Space Low:</strong> Host disk is {}% full ({} free). Free space or expand storage immediately.</div>"#,
-            disk_used_pct.unwrap_or(0),
-            format_bytes(ops.disk_free_bytes.unwrap_or(0))
+            r#"<div class="alert err"><strong>{title}</strong> {msg}</div>"#,
+            title = t(
+                is_de,
+                "NOTFALL &mdash; Wenig freier Speicherplatz:",
+                "EMERGENCY &mdash; Host Disk Space Low:",
+            ),
+            msg = if is_de {
+                format!(
+                    "Die Server-Festplatte ist zu {}% belegt ({} frei). Bitte sofort Platz freigeben oder Speicher erweitern.",
+                    disk_used_pct.unwrap_or(0),
+                    format_bytes(ops.disk_free_bytes.unwrap_or(0))
+                )
+            } else {
+                format!(
+                    "Host disk is {}% full ({} free). Free space or expand storage immediately.",
+                    disk_used_pct.unwrap_or(0),
+                    format_bytes(ops.disk_free_bytes.unwrap_or(0))
+                )
+            }
         );
     }
     if snapshot.soft_warning {
         let _ = write!(
             body,
-            r#"<div class="alert warn"><strong>Storage Soft Warning:</strong> Used storage ({}) reached or exceeded soft warning threshold ({}).</div>"#,
-            format_bytes(snapshot.used_bytes),
-            format_bytes(snapshot.soft_limit_bytes)
+            r#"<div class="alert warn"><strong>{title}</strong> {msg}</div>"#,
+            title = t(is_de, "Speicher-Vorwarnung:", "Storage Soft Warning:"),
+            msg = if is_de {
+                format!(
+                    "Der genutzte Speicher ({}) hat die Warnschwelle ({}) erreicht oder überschritten.",
+                    format_bytes(snapshot.used_bytes),
+                    format_bytes(snapshot.soft_limit_bytes)
+                )
+            } else {
+                format!(
+                    "Used storage ({}) reached or exceeded soft warning threshold ({}).",
+                    format_bytes(snapshot.used_bytes),
+                    format_bytes(snapshot.soft_limit_bytes)
+                )
+            }
         );
     }
 
@@ -160,22 +354,38 @@ pub(crate) async fn render_overview_tab(
         if is_newer {
             let alert_cls = if latest.security { "err" } else { "info" };
             let title = if latest.security {
-                "Security Update Available"
+                t(
+                    is_de,
+                    "Sicherheits-Update verfügbar",
+                    "Security Update Available",
+                )
             } else {
-                "Update Available"
+                t(is_de, "Update verfügbar", "Update Available")
             };
             let cmd_html = match crate::update::detect_deploy_mode() {
-                crate::update::DeployMode::NativeManaged => {
-                    r#"<p style="margin-top:.4rem;">Update via SSH (verified signature + config pre-flight + auto-rollback): <code>sudo human-money-postbox-update</code></p>"#
-                }
-                crate::update::DeployMode::Docker => {
-                    r#"<p style="margin-top:.4rem;">Update via SSH (verified Docker digest): <code>sudo human-money-postbox-update</code> <span class="muted">(manual Compose fallback: <code>docker compose pull &amp;&amp; docker compose up -d</code>)</span></p>"#
-                }
-                crate::update::DeployMode::Manual => {
-                    r#"<p style="margin-top:.4rem;">Manual installation detected &mdash; download from the release link and verify with <code>human-money-postbox verify-release</code>.</p>"#
-                }
+                crate::update::DeployMode::NativeManaged => t(
+                    is_de,
+                    r#"<p style="margin-top:.4rem;">Update per SSH einspielen (geprüfte Signatur + Konfigurations-Test + automatisches Rollback): <code>sudo human-money-postbox-update</code></p>"#,
+                    r#"<p style="margin-top:.4rem;">Update via SSH (verified signature + config pre-flight + auto-rollback): <code>sudo human-money-postbox-update</code></p>"#,
+                ),
+                crate::update::DeployMode::Docker => t(
+                    is_de,
+                    r#"<p style="margin-top:.4rem;">Update per SSH einspielen (geprüfter Docker-Digest): <code>sudo human-money-postbox-update</code> <span class="muted">(manueller Compose-Fallback: <code>docker compose pull &amp;&amp; docker compose up -d</code>)</span></p>"#,
+                    r#"<p style="margin-top:.4rem;">Update via SSH (verified Docker digest): <code>sudo human-money-postbox-update</code> <span class="muted">(manual Compose fallback: <code>docker compose pull &amp;&amp; docker compose up -d</code>)</span></p>"#,
+                ),
+                crate::update::DeployMode::Manual => t(
+                    is_de,
+                    r#"<p style="margin-top:.4rem;">Manuelle Installation erkannt &mdash; Datei über den Release-Link laden und mit <code>human-money-postbox verify-release</code> prüfen.</p>"#,
+                    r#"<p style="margin-top:.4rem;">Manual installation detected &mdash; download from the release link and verify with <code>human-money-postbox verify-release</code>.</p>"#,
+                ),
             };
-            let note = if latest.notes_en.is_empty() {
+            let note = if is_de {
+                if latest.notes_de.is_empty() {
+                    latest.notes_en.as_str()
+                } else {
+                    latest.notes_de.as_str()
+                }
+            } else if latest.notes_en.is_empty() {
                 latest.notes_de.as_str()
             } else {
                 latest.notes_en.as_str()
@@ -189,16 +399,18 @@ pub(crate) async fn render_overview_tab(
                 String::new()
             } else {
                 format!(
-                    r#" &mdash; <a href="{url}" target="_blank" rel="noopener noreferrer">Release notes</a>"#,
-                    url = safe_rel
+                    r#" &mdash; <a href="{url}" target="_blank" rel="noopener noreferrer">{lbl}</a>"#,
+                    url = safe_rel,
+                    lbl = t(is_de, "Versionshinweise", "Release notes")
                 )
             };
             let _ = write!(
                 body,
-                r#"<div class="alert {cls}"><strong>{title}: v{ver}</strong> (installed: v{cur}){rel_link}<br><span class="muted">{note}</span>{cmd_html}</div>"#,
+                r#"<div class="alert {cls}"><strong>{title}: v{ver}</strong> ({inst_lbl}: v{cur}){rel_link}<br><span class="muted">{note}</span>{cmd_html}</div>"#,
                 cls = alert_cls,
                 title = title,
                 ver = escape_html(&latest.version),
+                inst_lbl = t(is_de, "installiert", "installed"),
                 cur = escape_html(current_version),
                 rel_link = rel_link,
                 note = escape_html(note),
@@ -219,19 +431,38 @@ pub(crate) async fn render_overview_tab(
         .flatten()
         .is_some();
 
+    let db_help = help_icon(
+        is_de,
+        "Die Datenbankdatei (redb) auf der Festplatte kann größer sein als die logischen Nutzdaten, weil sie Platz für schnelle Indizes und gelöschte Seiten vorhält.",
+        "The redb database file on disk can be larger than logical payload bytes because it keeps internal indexes and reusable free pages.",
+    );
     let db_size_line = ops
         .db_file_bytes
-        .map(|b| format!("<strong>DB File on Disk:</strong> {}", format_bytes(b)))
+        .map(|b| {
+            format!(
+                "<strong>{}:</strong> {} {}",
+                t(is_de, "DB-Datei auf Festplatte", "DB File on Disk"),
+                format_bytes(b),
+                db_help
+            )
+        })
         .unwrap_or_else(|| {
-            "<strong>DB File on Disk:</strong> <span class=\"muted\">unavailable</span>".to_string()
+            format!(
+                r#"<strong>{}:</strong> <span class="muted">{}</span> {}"#,
+                t(is_de, "DB-Datei auf Festplatte", "DB File on Disk"),
+                t(is_de, "nicht verfügbar", "unavailable"),
+                db_help
+            )
         });
     let disk_bar_html = match (ops.disk_free_bytes, ops.disk_total_bytes, disk_used_pct) {
         (Some(free), Some(total), Some(dp)) => format!(
-            r#"<p><strong>Host Disk Used:</strong> {used} / {total} ({dp}% &mdash; {free} free)</p><div class="progress {cls}"><span style="width:{dp}%"></span></div>"#,
+            r#"<p><strong>{lbl}:</strong> {used} / {total} ({dp}% &mdash; {free} {free_lbl})</p><div class="progress {cls}"><span style="width:{dp}%"></span></div>"#,
+            lbl = t(is_de, "Server-Festplatte belegt", "Host Disk Used"),
             used = format_bytes(total.saturating_sub(free)),
             total = format_bytes(total),
             dp = dp,
             free = format_bytes(free),
+            free_lbl = t(is_de, "frei", "free"),
             cls = if disk_critical { "warn" } else { "" }
         ),
         _ => String::new(),
@@ -240,16 +471,27 @@ pub(crate) async fn render_overview_tab(
     let mut ch_rows = String::new();
     for (ch, cnt) in &snapshot.channel_counts {
         let b = snapshot.channel_bytes.get(ch).copied().unwrap_or(0);
+        let exp_de = channel_explanation(ch, true);
+        let exp_en = channel_explanation(ch, false);
         let _ = write!(
             ch_rows,
-            r#"<tr><td><code>{}</code></td><td>{}</td><td>{}</td></tr>"#,
-            escape_html(ch),
-            cnt,
-            format_bytes(b)
+            r#"<tr><td><code>{ch}</code> {h}</td><td>{cnt}</td><td>{bytes}</td></tr>"#,
+            ch = escape_html(ch),
+            h = help_icon(is_de, exp_de, exp_en),
+            cnt = cnt,
+            bytes = format_bytes(b)
         );
     }
     if ch_rows.is_empty() {
-        ch_rows.push_str(r#"<tr><td colspan="3" class="muted">No stored items yet.</td></tr>"#);
+        let _ = write!(
+            ch_rows,
+            r#"<tr><td colspan="3" class="muted">{}</td></tr>"#,
+            t(
+                is_de,
+                "Noch keine gespeicherten Elemente.",
+                "No stored items yet.",
+            )
+        );
     }
 
     let mut profile_badges = String::new();
@@ -262,12 +504,12 @@ pub(crate) async fn render_overview_tab(
         );
     }
     let free_users_cap = if ops.users.max_free_users == 0 {
-        "unlimited".to_string()
+        t(is_de, "unbegrenzt", "unlimited").to_string()
     } else {
         ops.users.max_free_users.to_string()
     };
     let gates = if state.config.mode.registration_gates.is_empty() {
-        "none".to_string()
+        t(is_de, "keine", "none").to_string()
     } else {
         state
             .config
@@ -277,8 +519,9 @@ pub(crate) async fn render_overview_tab(
             .map(|g| {
                 if g == "email" {
                     format!(
-                        "email (max {}/addr)",
-                        state.config.email.max_accounts_per_email
+                        "email (max {}/{})",
+                        state.config.email.max_accounts_per_email,
+                        t(is_de, "Adresse", "addr")
                     )
                 } else {
                     g.clone()
@@ -288,34 +531,106 @@ pub(crate) async fn render_overview_tab(
             .join(", ")
     };
 
+    let h_logical = help_icon(
+        is_de,
+        "Summe der verschlüsselten Nutzdaten aller Nutzer (ohne Datenbank-Overhead).",
+        "Sum of encrypted payload bytes across all users (excluding database overhead).",
+    );
+    let h_freepool = help_icon(
+        is_de,
+        "Gemeinsamer Speicherpuffer für kostenlose Konten. Getrennt von bezahlten oder manuell zugewiesenen Profilen.",
+        "Shared storage pool reserved for free accounts, separate from paid or custom profiles.",
+    );
+    let h_media = help_icon(
+        is_de,
+        "Separates Limit für Ende-zu-Ende-verschlüsselte Profilbilder und Anhänge.",
+        "Dedicated quota for end-to-end encrypted profile pictures and attachments.",
+    );
+    let h_friends = help_icon(
+        is_de,
+        "Konten, die direkt aus der eigenen Human Money App als Freunde freigeschaltet wurden (Verwaltung über die App, nicht hier).",
+        "Accounts authorized directly as friends from the operator's Human Money App (managed in the app, not here).",
+    );
+    let h_reg = help_icon(
+        is_de,
+        "Konten, die sich selbst über /register oder per Einlösecode registriert bzw. vom Admin angelegt wurden.",
+        "Accounts registered via /register, redeem codes, or created manually by the admin.",
+    );
+    let h_status = help_icon(
+        is_de,
+        "Aktiv: normaler Sync-Zugriff.\nKulanzfrist (grace): Zeitlich begrenztes Profil abgelaufen — Übergangsfrist vor Rückfall auf das Gratis-Profil.\nGesperrt (suspended): Zugriff manuell blockiert, gespeicherte Daten bleiben erhalten und jederzeit wieder freischaltbar.",
+        "Active: normal sync access.\nGrace: paid/time-limited profile expired — temporary grace window before automatic downgrade to free.\nSuspended: access manually blocked; stored data is preserved and can be re-enabled anytime.",
+    );
+    let h_gates = help_icon(
+        is_de,
+        "Aktive Zugangstore auf /register:\n• email = E-Mail-Bestätigung (nur Spamschutz)\n• code = Einlösecode erforderlich\n• pow = kurze Browser-Rechenaufgabe\n• open = direkt ohne Hürde",
+        "Enabled onboarding gates on /register:\n• email = email confirmation (spam protection only)\n• code = redeem code required\n• pow = short browser Proof-of-Work\n• open = open signup without checks",
+    );
+    let h_channels = help_icon(
+        is_de,
+        "Übersicht pro Zero-Knowledge-Kanal. Der Server sieht nur Größen und Mengen — niemals Inhalte, Beträge oder Kontakte.",
+        "Breakdown per zero-knowledge channel. This server only sees sizes and counts — never contents, amounts, or contacts.",
+    );
+    let overrides_tip = tip_attr(
+        is_de,
+        "Einige Werte aus config.toml werden zur Laufzeit durch Einstellungen aus der Admin-App überschrieben (PUT ?admin_config).",
+        "Some config.toml values are currently overridden at runtime by settings pushed from the Admin App (PUT ?admin_config).",
+    );
+
     let _ = write!(
         body,
         r#"<div class="card">
-        <h2>Storage &amp; Server Overview</h2>
+        <div class="heading-row"><h2>{heading}</h2>{h_channels}</div>
         <div class="row">
           <div>
-            <p><strong>Logical Storage:</strong> {used} / {max} ({total_pct}%)</p>
+            <p><strong>{lbl_logical}:</strong> {used} / {max} ({total_pct}%) {h_logical}</p>
             <div class="progress {warn_cls}"><span style="width:{total_pct}%"></span></div>
-            <p><strong>Free Pool:</strong> {free_used} / {free_max} ({free_pct}%)</p>
+            <p><strong>{lbl_free}:</strong> {free_used} / {free_max} ({free_pct}%) {h_freepool}</p>
             <div class="progress"><span style="width:{free_pct}%"></span></div>
-            <p><strong>Media Channel:</strong> {media_used} / {media_max} ({media_pct}%)</p>
+            <p><strong>{lbl_media}:</strong> {media_used} / {media_max} ({media_pct}%) {h_media}</p>
             <div class="progress"><span style="width:{media_pct}%"></span></div>
             {disk_bar_html}
-            <p class="muted">{db_size_line} &bull; Stored items (slots + media): {slots}</p>
+            <p class="muted">{db_size_line} &bull; {lbl_items}: {slots}</p>
           </div>
           <div>
-            <p><strong>Admin App Friends:</strong> {friends} / {max_friends} (max {user_cap}/user)</p>
-            <p><strong>Registered Accounts:</strong> {reg_cnt} (Free: {free_users} / {free_users_cap})</p>
-            <p><strong>User Status:</strong> active {st_act} &bull; grace {st_grc} &bull; suspended {st_sus}</p>
+            <p><strong>{lbl_friends}:</strong> {friends} / {max_friends} (max {user_cap}/{lbl_user}) {h_friends}</p>
+            <p><strong>{lbl_reg}:</strong> {reg_cnt} ({lbl_free_u}: {free_users} / {free_users_cap}) {h_reg}</p>
+            <p><strong>{lbl_status}:</strong> {st_act_lbl} {st_act} &bull; {st_grc_lbl} {st_grc} &bull; {st_sus_lbl} {st_sus} {h_status}</p>
             <p>{profile_badges}</p>
-            <p><strong>Gates:</strong> <code>{gates}</code> | <strong>Admin App:</strong> {admin_app}</p>
-            <p class="muted">Protocol v{proto} | Server v{sver} ({rt}){overrides_badge}</p>
+            <p><strong>{lbl_gates}:</strong> <code>{gates}</code> {h_gates} | <strong>Admin App:</strong> {admin_app}</p>
+            <p class="muted">{lbl_proto} v{proto} | Server v{sver} ({rt}){overrides_badge}</p>
           </div>
         </div>
         <div class="table-wrap" style="margin-top:.75rem;">
-          <table><thead><tr><th>Channel</th><th>Items</th><th>Logical Bytes</th></tr></thead><tbody>{ch_rows}</tbody></table>
+          <table><thead><tr><th>{col_ch}</th><th>{col_items}</th><th>{col_bytes}</th></tr></thead><tbody>{ch_rows}</tbody></table>
         </div>
         </div>"#,
+        heading = t(
+            is_de,
+            "Speicher & Server-Übersicht",
+            "Storage & Server Overview"
+        ),
+        lbl_logical = t(is_de, "Logischer Speicher", "Logical Storage"),
+        lbl_free = t(is_de, "Free-Pool (Gratis)", "Free Pool"),
+        lbl_media = t(is_de, "Medien-Kanal", "Media Channel"),
+        lbl_items = t(
+            is_de,
+            "Gespeicherte Elemente (Slots + Medien)",
+            "Stored items (slots + media)"
+        ),
+        lbl_friends = t(is_de, "Admin-App-Freunde", "Admin App Friends"),
+        lbl_user = t(is_de, "Nutzer", "user"),
+        lbl_reg = t(is_de, "Registrierte Konten", "Registered Accounts"),
+        lbl_free_u = t(is_de, "Gratis", "Free"),
+        lbl_status = t(is_de, "Nutzerstatus", "User Status"),
+        st_act_lbl = t(is_de, "aktiv", "active"),
+        st_grc_lbl = t(is_de, "Kulanzfrist", "grace"),
+        st_sus_lbl = t(is_de, "gesperrt", "suspended"),
+        lbl_gates = t(is_de, "Zugangstore (Gates)", "Gates"),
+        lbl_proto = t(is_de, "Protokoll", "Protocol"),
+        col_ch = t(is_de, "Kanal", "Channel"),
+        col_items = t(is_de, "Elemente", "Items"),
+        col_bytes = t(is_de, "Logische Bytes", "Logical Bytes"),
         used = format_bytes(snapshot.used_bytes),
         max = format_bytes(snapshot.max_bytes),
         total_pct = total_pct,
@@ -346,17 +661,25 @@ pub(crate) async fn render_overview_tab(
         profile_badges = profile_badges,
         gates = escape_html(&gates),
         admin_app = if state.config.mode.enable_admin_app {
-            "enabled"
+            t(is_de, "aktiviert", "enabled")
         } else {
-            "disabled"
+            t(is_de, "deaktiviert", "disabled")
         },
         proto = snapshot.protocol_version,
         sver = escape_html(&snapshot.server_version),
         rt = escape_html(&snapshot.runtime),
         overrides_badge = if overrides_active {
-            r#" <span class="badge warn">Runtime PUT ?admin_config overrides active</span>"#
+            format!(
+                r#" <span class="badge warn"{tip}>{lbl}</span>"#,
+                tip = overrides_tip,
+                lbl = t(
+                    is_de,
+                    "Laufzeit-Überschreibungen (PUT ?admin_config) aktiv",
+                    "Runtime PUT ?admin_config overrides active",
+                )
+            )
         } else {
-            ""
+            String::new()
         },
         ch_rows = ch_rows
     );
@@ -367,7 +690,11 @@ pub(crate) async fn render_overview_tab(
             let badge = if m.ok {
                 r#"<span class="badge ok">OK</span>"#
             } else {
-                r#"<span class="badge err">FAILED</span>"#
+                if is_de {
+                    r#"<span class="badge err">FEHLER</span>"#
+                } else {
+                    r#"<span class="badge err">FAILED</span>"#
+                }
             };
             let detail = m.error.as_deref().unwrap_or(&m.summary);
             format!(
@@ -377,75 +704,126 @@ pub(crate) async fn render_overview_tab(
                 escape_html(detail)
             )
         }
-        None => {
-            r#"<span class="muted">No run recorded since startup (runs hourly)</span>"#.to_string()
-        }
+        None => format!(
+            r#"<span class="muted">{}</span>"#,
+            t(
+                is_de,
+                "Seit dem Start noch kein Lauf aufgezeichnet (läuft stündlich).",
+                "No run recorded since startup (runs hourly)",
+            )
+        ),
     };
     let latest_q = snapshot
         .max_active_lock_quarter
         .and_then(|q| humoco_proto::format_quarter(q).ok())
-        .unwrap_or_else(|| "none".to_string());
+        .unwrap_or_else(|| t(is_de, "keins", "none").to_string());
     let update_status_html = if !state.config.updates.enabled {
-        r#"<span class="badge warn">Disabled</span> <span class="muted">(<code>[updates] enabled = false</code>)</span>"#.to_string()
+        format!(
+            r#"<span class="badge warn">{}</span> <span class="muted">(<code>[updates] enabled = false</code>)</span>"#,
+            t(is_de, "Deaktiviert", "Disabled")
+        )
     } else if update_state.last_checked_at > 0 {
         let checked_ts = escape_html(&format_utc_timestamp(update_state.last_checked_at));
         if let Some(err) = update_state.last_error.as_deref() {
             format!(
-                r#"<span class="badge warn">Check failed</span> {} <span class="muted">({})</span>"#,
-                checked_ts,
-                escape_html(err)
+                r#"<span class="badge warn">{lbl}</span> {checked_ts} <span class="muted">({err})</span>"#,
+                lbl = t(is_de, "Prüfung fehlgeschlagen", "Check failed"),
+                err = escape_html(err)
             )
         } else if let Some(latest) = update_state.latest.as_ref() {
             if crate::update::compare_semver(current_version, &latest.version)
                 == Ok(std::cmp::Ordering::Less)
             {
                 format!(
-                    r#"<span class="badge {}">v{} available</span> (checked {})"#,
-                    if latest.security { "err" } else { "info" },
-                    escape_html(&latest.version),
-                    checked_ts
+                    r#"<span class="badge {cls}">v{ver} {avail}</span> ({chk_lbl} {checked_ts})"#,
+                    cls = if latest.security { "err" } else { "info" },
+                    ver = escape_html(&latest.version),
+                    avail = t(is_de, "verfügbar", "available"),
+                    chk_lbl = t(is_de, "geprüft", "checked"),
                 )
             } else {
                 format!(
-                    r#"<span class="badge ok">Up to date</span> v{} (checked {})"#,
-                    escape_html(current_version),
-                    checked_ts
+                    r#"<span class="badge ok">{lbl}</span> v{ver} ({chk_lbl} {checked_ts})"#,
+                    lbl = t(is_de, "Aktuell", "Up to date"),
+                    ver = escape_html(current_version),
+                    chk_lbl = t(is_de, "geprüft", "checked"),
                 )
             }
         } else {
-            format!(r#"<span class="muted">checked {}</span>"#, checked_ts)
+            format!(
+                r#"<span class="muted">{} {checked_ts}</span>"#,
+                t(is_de, "geprüft", "checked")
+            )
         }
     } else {
-        r#"<span class="muted">No check recorded yet (checks every 24h)</span>"#.to_string()
+        format!(
+            r#"<span class="muted">{}</span>"#,
+            t(
+                is_de,
+                "Noch keine Prüfung gespeichert (prüft alle 24 Std.).",
+                "No check recorded yet (checks every 24h)",
+            )
+        )
     };
+    let check_updates_tip = tip_attr(
+        is_de,
+        "Liest nur das offline-signierte Release-Manifest aus dem Netz. Installiert nichts und startet den Server niemals neu. Abkühlzeit zwischen manuellen Prüfungen: ca. 60 Sekunden.",
+        "Only fetches and verifies the offline-signed release manifest. Never installs anything or restarts the server. Manual check cooldown applies.",
+    );
     let check_updates_form = if state.config.updates.enabled {
         format!(
             r#"<form method="post" action="{admin_base}/updates/check" style="display:inline-block;margin-left:.4rem;">
               <input type="hidden" name="csrf" value="{csrf}">
-              <button type="submit" class="secondary sm">Check for Updates</button>
+              <button type="submit" class="secondary sm"{tip}>{lbl}</button>
             </form>"#,
             admin_base = escape_html(admin_base),
-            csrf = escape_html(csrf)
+            csrf = escape_html(csrf),
+            tip = check_updates_tip,
+            lbl = t(is_de, "Nach Updates suchen", "Check for Updates")
         )
     } else {
         String::new()
     };
+    let h_maint = help_icon(
+        is_de,
+        "Räumt stündlich abgelaufene Login-/Action-Tokens, überfällige Abo-Downgrades, inaktive Gratis-Konten, alte Einlösecodes und abgelaufene Lock-Bereiche auf. Wenn nichts zu tun ist, wird nichts auf die Festplatte geschrieben.",
+        "Hourly cleanup of expired nonces/tokens, overdue downgrades, inactive free accounts, old redeem codes, and retention-expired lock buckets. Skips disk writes when nothing changed.",
+    );
+    let h_updates = help_icon(
+        is_de,
+        "Passive Update-Prüfung gegen ein offline-signiertes Release-Manifest (kein Auto-Update). Zum tatsächlichen Aktualisieren wird der angezeigte SSH-Befehl ausgeführt.",
+        "Passive check against an offline-signed release manifest (no auto-update). Installing an update always requires running the SSH command shown in the banner.",
+    );
+    let maint_btn_tip = tip_attr(
+        is_de,
+        "Führt die Wartung sofort aus. Sicher und jederzeit klickbar — aktive Daten und gültige Gutscheine bleiben unangetastet.",
+        "Runs maintenance immediately. Safe anytime — active user data and valid locks remain untouched.",
+    );
     let _ = write!(
         body,
         r#"<div class="card">
-        <h2>System, Maintenance &amp; Security Counters</h2>
+        <h2>{heading}</h2>
         <div class="row">
           <div>
-            <p><strong>Uptime:</strong> {uptime}</p>
-            <p><strong>Last Maintenance:</strong> {maint_html}</p>
-            <p><strong>Software Updates:</strong> {update_status_html}</p>
+            <p><strong>{lbl_uptime}:</strong> {uptime}</p>
+            <p><strong>{lbl_maint}:</strong> {maint_html} {h_maint}</p>
+            <p><strong>{lbl_updates}:</strong> {update_status_html} {h_updates}</p>
             <div style="margin-top:.5rem;">
               <form method="post" action="{admin_base}/maintenance/run" style="display:inline-block;">
                 <input type="hidden" name="csrf" value="{csrf}">
-                <button type="submit" class="secondary sm">Run Maintenance Now</button>
+                <button type="submit" class="secondary sm"{maint_btn_tip}>{btn_maint}</button>
               </form>{check_updates_form}
             </div>
           </div>"#,
+        heading = t(
+            is_de,
+            "System, Wartung & Sicherheitszähler",
+            "System, Maintenance & Security Counters",
+        ),
+        lbl_uptime = t(is_de, "Laufzeit (Uptime)", "Uptime"),
+        lbl_maint = t(is_de, "Letzte Wartung", "Last Maintenance"),
+        lbl_updates = t(is_de, "Software-Updates", "Software Updates"),
+        btn_maint = t(is_de, "Wartung jetzt starten", "Run Maintenance Now"),
         uptime = escape_html(&format_uptime(ops.uptime_secs)),
         maint_html = maint_html,
         update_status_html = update_status_html,
@@ -453,22 +831,73 @@ pub(crate) async fn render_overview_tab(
         csrf = escape_html(csrf),
         check_updates_form = check_updates_form
     );
+
+    let h_counters = help_icon(
+        is_de,
+        "Reine Anzahlen seit dem letzten Serverstart. Es werden keine IP-Adressen, Namen oder anderen personenbezogenen Daten gespeichert (Zero-PII).",
+        "Simple counters since last server restart. No IP addresses, names, or personal data are stored (Zero-PII).",
+    );
+    let tip_rl = tip_attr(
+        is_de,
+        "Anfragen, die wegen zu hoher Geschwindigkeit kurz gebremst wurden (HTTP 429). Einzelne Treffer sind normal.",
+        "Requests temporarily throttled for sending too fast (HTTP 429). Occasional hits are normal.",
+    );
+    let tip_auth = tip_attr(
+        is_de,
+        "Fehlgeschlagene Admin-Anmeldungen. Viele Versuche können auf ein vergessenes Token oder fremde Rate-Versuche hindeuten.",
+        "Failed admin login attempts. High spikes may indicate typos or unauthorized guessing attempts.",
+    );
+    let tip_mail = tip_attr(
+        is_de,
+        "Fehlgeschlagene E-Mail- oder Webhook-Zustellungen (z. B. SMTP-Passwort oder Zielserver nicht erreichbar).",
+        "Failed email or webhook deliveries (e.g. SMTP credentials or target endpoint unreachable).",
+    );
+    let tip_conf = tip_attr(
+        is_de,
+        "Doppelte bzw. widersprüchliche Lock-Anfragen, die der Server abgewiesen hat (HTTP 409). Zeigt, dass der Schutz arbeitet.",
+        "Conflicting double-spend lock requests rejected by this server (HTTP 409). Shows protection is working.",
+    );
+    let h_sunset = help_icon(
+        is_de,
+        "Spätestes Kalenderquartal, bis zu dem aktuell aktive Gutscheine auf diese Sperrliste angewiesen sind. Wichtig bei geplantem Server-Umzug oder geordneter Abschaltung (Sunset).",
+        "Furthest calendar quarter until which currently active vouchers rely on this server's blind lock. Needed when planning a host relocation or orderly shutdown (sunset).",
+    );
+
     let _ = write!(
         body,
         r#"
           <div>
-            <p><strong>Zero-PII Counters (since start):</strong></p>
+            <p><strong>{lbl_cnt}</strong> {h_counters}</p>
             <p>
-              <span class="badge info">429 Rate Limits: {c_rl}</span>
-              <span class="badge info">Admin Auth Fails: {c_auth}</span>
-              <span class="badge info">Mail/Webhook Fails: {c_mail}</span>
-              <span class="badge info">Lock Conflicts: {c_conf}</span>
+              <span class="badge info"{tip_rl}>{lbl_rl}: {c_rl}</span>
+              <span class="badge info"{tip_auth}>{lbl_auth}: {c_auth}</span>
+              <span class="badge info"{tip_mail}>{lbl_mail}: {c_mail}</span>
+              <span class="badge info"{tip_conf}>{lbl_conf}: {c_conf}</span>
             </p>
-            <p class="muted"><strong>Latest Active Lock Quarter (Sunset horizon):</strong> <code>{latest_q}</code></p>
-            <p class="muted">Sunset &amp; server relocation (<code>PUT ?revoke</code> / <code>PUT ?lock_delegate</code>) are signed from the <em>Human Money App</em> so the operator signing key never resides on this server.</p>
+            <p class="muted"><strong>{lbl_sunset}:</strong> <code>{latest_q}</code> {h_sunset}</p>
+            <p class="muted">{sunset_note}</p>
           </div>
         </div>
         </div>"#,
+        lbl_cnt = t(
+            is_de,
+            "Zero-PII-Zähler (seit Start):",
+            "Zero-PII Counters (since start):",
+        ),
+        lbl_rl = t(is_de, "429 Tempolimits", "429 Rate Limits"),
+        lbl_auth = t(is_de, "Admin-Fehllogins", "Admin Auth Fails"),
+        lbl_mail = t(is_de, "Mail/Webhook-Fehler", "Mail/Webhook Fails"),
+        lbl_conf = t(is_de, "Lock-Konflikte", "Lock Conflicts"),
+        lbl_sunset = t(
+            is_de,
+            "Letztes aktives Lock-Quartal (Sunset-Horizont)",
+            "Latest Active Lock Quarter (Sunset horizon)",
+        ),
+        sunset_note = t(
+            is_de,
+            "Abschaltung &amp; Server-Umzug (<code>PUT ?revoke</code> / <code>PUT ?lock_delegate</code>) werden direkt in der <em>Human Money App</em> signiert, damit dein Betreiber-Schlüssel niemals auf diesem Server liegt.",
+            "Sunset &amp; server relocation (<code>PUT ?revoke</code> / <code>PUT ?lock_delegate</code>) are signed from the <em>Human Money App</em> so the operator signing key never resides on this server.",
+        ),
         c_rl = ops.rate_limited_requests,
         c_auth = ops.admin_auth_failures,
         c_mail = ops.mail_failures,
@@ -479,14 +908,23 @@ pub(crate) async fn render_overview_tab(
     // Notifications Card
     let ns = &ops.notifications;
     let notif_badge = if ns.enabled {
-        r#"<span class="badge ok">Enabled</span>"#
+        format!(
+            r#"<span class="badge ok">{}</span>"#,
+            t(is_de, "Aktiv", "Enabled")
+        )
     } else {
-        r#"<span class="badge warn">Disabled</span>"#
+        format!(
+            r#"<span class="badge warn">{}</span>"#,
+            t(is_de, "Deaktiviert", "Disabled")
+        )
     };
     let email_txt = if ns.email_configured {
         escape_html(&ns.admin_email)
     } else {
-        r#"<span class="muted">not configured</span>"#.to_string()
+        format!(
+            r#"<span class="muted">{}</span>"#,
+            t(is_de, "nicht eingerichtet", "not configured")
+        )
     };
     let hook_txt = if ns.webhook_configured {
         format!(
@@ -495,42 +933,76 @@ pub(crate) async fn render_overview_tab(
             escape_html(&ns.webhook_format)
         )
     } else {
-        r#"<span class="muted">not configured</span>"#.to_string()
+        format!(
+            r#"<span class="muted">{}</span>"#,
+            t(is_de, "nicht eingerichtet", "not configured")
+        )
     };
     let last_sent_txt = ns
         .last_sent_at
         .map(format_utc_timestamp)
-        .unwrap_or_else(|| "never".to_string());
+        .unwrap_or_else(|| t(is_de, "noch nie", "never").to_string());
     let last_err_html = ns
         .last_error
         .as_deref()
         .map(|e| {
             format!(
-                r#"<div class="alert warn" style="margin-top:.5rem;"><strong>Last delivery error:</strong> {}</div>"#,
-                escape_html(e)
+                r#"<div class="alert warn" style="margin-top:.5rem;"><strong>{lbl}:</strong> {err}</div>"#,
+                lbl = t(is_de, "Letzter Zustellfehler", "Last delivery error"),
+                err = escape_html(e)
             )
         })
         .unwrap_or_default();
+    let h_notif = help_icon(
+        is_de,
+        "Sendet Warnungen bei Notfällen (z. B. wenig Speicher, Lock-Selbstsperre), Sicherheits-Updates und regelmäßige Statusberichte an deine konfigurierte E-Mail oder deinen Webhook.",
+        "Sends emergency alerts (e.g. low disk, lock self-freeze), security update alerts, and periodic status reports to your configured email or webhook.",
+    );
+    let notif_btn_tip = if ns.enabled {
+        tip_attr(
+            is_de,
+            "Sendet eine harmlose Testnachricht, um E-Mail- und Webhook-Einstellungen sofort zu prüfen.",
+            "Sends a harmless test message to verify your email and webhook settings right away.",
+        )
+    } else {
+        tip_attr(
+            is_de,
+            "Inaktiv, weil [notifications] enabled = false in config.toml gesetzt ist.",
+            "Disabled because [notifications] enabled = false is set in config.toml.",
+        )
+    };
     let _ = write!(
         body,
         r#"<div class="card">
-        <h2>Admin Notifications {notif_badge}</h2>
+        <div class="heading-row"><h2>{heading} {notif_badge}</h2>{h_notif}</div>
         <div class="row">
           <div>
-            <p><strong>Email Target:</strong> {email_txt} (via <code>{transport}</code>)</p>
-            <p><strong>Webhook Target:</strong> {hook_txt}</p>
+            <p><strong>{lbl_email}:</strong> {email_txt} ({via_lbl} <code>{transport}</code>)</p>
+            <p><strong>{lbl_hook}:</strong> {hook_txt}</p>
           </div>
           <div>
-            <p><strong>Language:</strong> <code>{lang}</code> | <strong>Report Schedule:</strong> <code>{sched}</code></p>
-            <p class="muted"><strong>Last Sent:</strong> {last_sent_txt}{period_txt}</p>
+            <p><strong>{lbl_lang}:</strong> <code>{lang}</code> | <strong>{lbl_sched}:</strong> <code>{sched}</code></p>
+            <p class="muted"><strong>{lbl_sent}:</strong> {last_sent_txt}{period_txt}</p>
           </div>
         </div>
         {last_err_html}
         <form method="post" action="{admin_base}/notifications/test" style="margin-top:.5rem;">
           <input type="hidden" name="csrf" value="{csrf}">
-          <button type="submit" class="secondary sm"{disabled_attr}>Send Test Notification</button>
+          <button type="submit" class="secondary sm"{notif_btn_tip}{disabled_attr}>{btn_test}</button>
         </form>
         </div>"#,
+        heading = t(is_de, "Admin-Benachrichtigungen", "Admin Notifications"),
+        lbl_email = t(is_de, "E-Mail-Ziel", "Email Target"),
+        via_lbl = t(is_de, "über", "via"),
+        lbl_hook = t(is_de, "Webhook-Ziel", "Webhook Target"),
+        lbl_lang = t(is_de, "Sprache", "Language"),
+        lbl_sched = t(is_de, "Berichtsintervall", "Report Schedule"),
+        lbl_sent = t(is_de, "Zuletzt gesendet", "Last Sent"),
+        btn_test = t(
+            is_de,
+            "Test-Benachrichtigung senden",
+            "Send Test Notification"
+        ),
         notif_badge = notif_badge,
         email_txt = email_txt,
         transport = escape_html(&state.config.email.transport),
@@ -541,7 +1013,11 @@ pub(crate) async fn render_overview_tab(
         period_txt = ns
             .last_report_period
             .as_deref()
-            .map(|p| format!(" | last period: {}", escape_html(p)))
+            .map(|p| format!(
+                " | {}: {}",
+                t(is_de, "letzter Zeitraum", "last period"),
+                escape_html(p)
+            ))
             .unwrap_or_default(),
         last_err_html = last_err_html,
         admin_base = escape_html(admin_base),
@@ -551,7 +1027,17 @@ pub(crate) async fn render_overview_tab(
 
     // Sync-Lock Card
     if !state.config.lock.enabled {
-        body.push_str(r#"<div class="card"><h2>Sync-Lock Service</h2><span class="badge warn">Disabled</span><p class="muted">Enable <code>[lock] enabled = true</code> in <code>config.toml</code> to act as a Launch Blind Collision Lock node.</p></div>"#);
+        let _ = write!(
+            body,
+            r#"<div class="card"><h2>{title}</h2><span class="badge warn">{badge}</span><p class="muted">{msg}</p></div>"#,
+            title = t(is_de, "Sync-Lock-Dienst", "Sync-Lock Service"),
+            badge = t(is_de, "Deaktiviert", "Disabled"),
+            msg = t(
+                is_de,
+                "Setze <code>[lock] enabled = true</code> in <code>config.toml</code>, um diesen Server als blinden Doppelausgabe-Schutz zu betreiben.",
+                "Enable <code>[lock] enabled = true</code> in <code>config.toml</code> to act as a Launch Blind Collision Lock node.",
+            )
+        );
         return;
     }
 
@@ -588,6 +1074,7 @@ pub(crate) async fn render_overview_tab(
                     d.get("read_url").and_then(|v| v.as_str()).unwrap_or(""),
                 )
             });
+            // Keep exact EN badge markup (<span class="badge ok">Delegated</span>) for existing test compatibility
             let (delegation_badge, delegation_txt, delegation_warning_html) =
                 match crate::admin_cli::evaluate_delegation_health(
                     &state.config.server.admin_pubkey,
@@ -598,110 +1085,253 @@ pub(crate) async fn render_overview_tab(
                 ) {
                     crate::admin_cli::DelegationHealth::AdminPubkeyMissing if del_obj.is_some() => {
                         (
-                            r#"<span class="badge warn">admin_pubkey missing</span>"#,
-                            format!("Delegated to <code>{}</code>", escape_html(del_write)),
-                            format!(
-                                r#"<div class="alert warn"><strong>Operator key missing:</strong> <code>server.admin_pubkey</code> is empty in <code>config.toml</code>. Clients reject online voucher protection as unverified. Run <code>human-money-postbox admin-keygen --out-key admin.key</code>, add <code>admin_pubkey</code> to <code>config.toml</code>, restart, then run <code>human-money-postbox activate-lock --url {} --sk-file admin.key</code>.</div>"#,
-                                escape_html(&expected_write_url)
+                            t(
+                                is_de,
+                                r#"<span class="badge warn">admin_pubkey fehlt</span>"#,
+                                r#"<span class="badge warn">admin_pubkey missing</span>"#,
                             ),
+                            format!(
+                                "{} <code>{}</code>",
+                                t(is_de, "Delegiert an", "Delegated to"),
+                                escape_html(del_write)
+                            ),
+                            if is_de {
+                                format!(
+                                    r#"<div class="alert warn"><strong>Betreiber-Schlüssel fehlt:</strong> <code>server.admin_pubkey</code> ist in <code>config.toml</code> leer. Clients lehnen den Online-Gutscheinschutz als ungeprüft ab. Führe <code>human-money-postbox admin-keygen --out-key admin.key</code> aus, trage <code>admin_pubkey</code> in <code>config.toml</code> ein, starte neu und führe danach <code>human-money-postbox activate-lock --url {} --sk-file admin.key</code> aus.</div>"#,
+                                    escape_html(&expected_write_url)
+                                )
+                            } else {
+                                format!(
+                                    r#"<div class="alert warn"><strong>Operator key missing:</strong> <code>server.admin_pubkey</code> is empty in <code>config.toml</code>. Clients reject online voucher protection as unverified. Run <code>human-money-postbox admin-keygen --out-key admin.key</code>, add <code>admin_pubkey</code> to <code>config.toml</code>, restart, then run <code>human-money-postbox activate-lock --url {} --sk-file admin.key</code>.</div>"#,
+                                    escape_html(&expected_write_url)
+                                )
+                            },
                         )
                     }
                     crate::admin_cli::DelegationHealth::AdminPubkeyMissing => (
-                        r#"<span class="badge warn">Delegation missing</span>"#,
-                        "Not delegated (<code>server.admin_pubkey</code> is empty)".to_string(),
-                        format!(
-                            r#"<div class="alert warn"><strong>Online voucher protection not yet activated:</strong> <code>server.admin_pubkey</code> is empty and <code>lock.delegation</code> is missing. Clients reject online protection as unverified.<br>1. Run locally: <code>human-money-postbox admin-keygen --out-key admin.key</code><br>2. Set <code>admin_pubkey</code> under <code>[server]</code> in <code>config.toml</code> and restart.<br>3. Run: <code>human-money-postbox activate-lock --url {} --sk-file admin.key</code></div>"#,
-                            escape_html(&expected_write_url)
+                        t(
+                            is_de,
+                            r#"<span class="badge warn">Delegation fehlt</span>"#,
+                            r#"<span class="badge warn">Delegation missing</span>"#,
                         ),
+                        t(
+                            is_de,
+                            "Nicht delegiert (<code>server.admin_pubkey</code> ist leer)",
+                            "Not delegated (<code>server.admin_pubkey</code> is empty)",
+                        )
+                        .to_string(),
+                        if is_de {
+                            format!(
+                                r#"<div class="alert warn"><strong>Online-Gutscheinschutz noch nicht aktiviert:</strong> <code>server.admin_pubkey</code> ist leer und <code>lock.delegation</code> fehlt. Clients zeigen diesen Server als ungeprüft an.<br>1. Lokal ausführen: <code>human-money-postbox admin-keygen --out-key admin.key</code><br>2. <code>admin_pubkey</code> unter <code>[server]</code> in <code>config.toml</code> eintragen und neu starten.<br>3. Ausführen: <code>human-money-postbox activate-lock --url {} --sk-file admin.key</code></div>"#,
+                                escape_html(&expected_write_url)
+                            )
+                        } else {
+                            format!(
+                                r#"<div class="alert warn"><strong>Online voucher protection not yet activated:</strong> <code>server.admin_pubkey</code> is empty and <code>lock.delegation</code> is missing. Clients reject online protection as unverified.<br>1. Run locally: <code>human-money-postbox admin-keygen --out-key admin.key</code><br>2. Set <code>admin_pubkey</code> under <code>[server]</code> in <code>config.toml</code> and restart.<br>3. Run: <code>human-money-postbox activate-lock --url {} --sk-file admin.key</code></div>"#,
+                                escape_html(&expected_write_url)
+                            )
+                        },
                     ),
                     crate::admin_cli::DelegationHealth::Missing => (
-                        r#"<span class="badge warn">Delegation missing</span>"#,
-                        "Not delegated".to_string(),
-                        format!(
-                            r#"<div class="alert warn"><strong>Online voucher protection not yet activated:</strong> <code>lock.delegation</code> is missing. Clients will show this postbox as unverified for online vouchers.<br>Run: <code>human-money-postbox activate-lock --url {} --sk-file admin.key</code> (or pair via Human Money App &rarr; Settings &rarr; Own Postbox).</div>"#,
-                            escape_html(&expected_write_url)
+                        t(
+                            is_de,
+                            r#"<span class="badge warn">Delegation fehlt</span>"#,
+                            r#"<span class="badge warn">Delegation missing</span>"#,
                         ),
+                        t(is_de, "Nicht delegiert", "Not delegated").to_string(),
+                        if is_de {
+                            format!(
+                                r#"<div class="alert warn"><strong>Online-Gutscheinschutz noch nicht aktiviert:</strong> <code>lock.delegation</code> fehlt. Clients zeigen diese Postbox für Online-Gutscheine als ungeprüft an.<br>Ausführen: <code>human-money-postbox activate-lock --url {} --sk-file admin.key</code> (oder in der Human Money App koppeln: Einstellungen &rarr; Eigene Postbox).</div>"#,
+                                escape_html(&expected_write_url)
+                            )
+                        } else {
+                            format!(
+                                r#"<div class="alert warn"><strong>Online voucher protection not yet activated:</strong> <code>lock.delegation</code> is missing. Clients will show this postbox as unverified for online vouchers.<br>Run: <code>human-money-postbox activate-lock --url {} --sk-file admin.key</code> (or pair via Human Money App &rarr; Settings &rarr; Own Postbox).</div>"#,
+                                escape_html(&expected_write_url)
+                            )
+                        },
                     ),
                     crate::admin_cli::DelegationHealth::KeyMismatch => (
-                        r#"<span class="badge warn">Delegation key mismatch</span>"#,
-                        format!(
-                            "Delegated to <code>{}</code> (stale key)",
-                            escape_html(del_write)
+                        t(
+                            is_de,
+                            r#"<span class="badge warn">Delegations-Schlüssel weicht ab</span>"#,
+                            r#"<span class="badge warn">Delegation key mismatch</span>"#,
                         ),
                         format!(
-                            r#"<div class="alert warn"><strong>Delegation key mismatch:</strong> Saved delegation keys do not match current <code>server.admin_pubkey</code> or <code>lock_pub</code>. Clients reject online voucher protection as unverified until updated:<br><code>human-money-postbox activate-lock --url {} --sk-file admin.key</code></div>"#,
-                            escape_html(&expected_write_url)
+                            "{} <code>{}</code> ({})",
+                            t(is_de, "Delegiert an", "Delegated to"),
+                            escape_html(del_write),
+                            t(is_de, "veralteter Schlüssel", "stale key")
                         ),
+                        if is_de {
+                            format!(
+                                r#"<div class="alert warn"><strong>Delegations-Schlüssel weicht ab:</strong> Die gespeicherte Delegation passt nicht zum aktuellen <code>server.admin_pubkey</code> oder <code>lock_pub</code>. Clients lehnen den Online-Schutz ab, bis sie erneuert wird:<br><code>human-money-postbox activate-lock --url {} --sk-file admin.key</code></div>"#,
+                                escape_html(&expected_write_url)
+                            )
+                        } else {
+                            format!(
+                                r#"<div class="alert warn"><strong>Delegation key mismatch:</strong> Saved delegation keys do not match current <code>server.admin_pubkey</code> or <code>lock_pub</code>. Clients reject online voucher protection as unverified until updated:<br><code>human-money-postbox activate-lock --url {} --sk-file admin.key</code></div>"#,
+                                escape_html(&expected_write_url)
+                            )
+                        },
                     ),
                     crate::admin_cli::DelegationHealth::UrlMismatch => (
-                        r#"<span class="badge warn">Delegation URL mismatch</span>"#,
+                        t(
+                            is_de,
+                            r#"<span class="badge warn">Delegations-URL weicht ab</span>"#,
+                            r#"<span class="badge warn">Delegation URL mismatch</span>"#,
+                        ),
                         format!(
-                            "Delegated to <code>{}</code> (expected <code>{}</code>)",
+                            "{} <code>{}</code> ({} <code>{}</code>)",
+                            t(is_de, "Delegiert an", "Delegated to"),
                             escape_html(del_write),
+                            t(is_de, "erwartet", "expected"),
                             escape_html(&expected_write_url)
                         ),
-                        format!(
-                            r#"<div class="alert warn"><strong>Delegation URL mismatch:</strong> Saved delegation URLs do not match current <code>public_base_url</code> / <code>read_url</code>. Clients reject online voucher protection as unverified until updated:<br><code>human-money-postbox activate-lock --url {} --sk-file admin.key</code></div>"#,
-                            escape_html(&expected_write_url)
-                        ),
+                        if is_de {
+                            format!(
+                                r#"<div class="alert warn"><strong>Delegations-URL weicht ab:</strong> Die gespeicherten URLs passen nicht zur aktuellen <code>public_base_url</code> / <code>read_url</code>. Clients lehnen den Online-Schutz ab, bis sie erneuert wird:<br><code>human-money-postbox activate-lock --url {} --sk-file admin.key</code></div>"#,
+                                escape_html(&expected_write_url)
+                            )
+                        } else {
+                            format!(
+                                r#"<div class="alert warn"><strong>Delegation URL mismatch:</strong> Saved delegation URLs do not match current <code>public_base_url</code> / <code>read_url</code>. Clients reject online voucher protection as unverified until updated:<br><code>human-money-postbox activate-lock --url {} --sk-file admin.key</code></div>"#,
+                                escape_html(&expected_write_url)
+                            )
+                        },
                     ),
                     crate::admin_cli::DelegationHealth::Ok => (
-                        r#"<span class="badge ok">Delegated</span>"#,
-                        format!("Delegated to <code>{}</code>", escape_html(del_write)),
+                        t(
+                            is_de,
+                            r#"<span class="badge ok">Delegiert</span>"#,
+                            r#"<span class="badge ok">Delegated</span>"#,
+                        ),
+                        format!(
+                            "{} <code>{}</code>",
+                            t(is_de, "Delegiert an", "Delegated to"),
+                            escape_html(del_write)
+                        ),
                         String::new(),
                     ),
                 };
             let inode_pct = pct(snapshot.lock_used_inodes, snapshot.lock_max_inodes);
             let bucket_pct = pct(snapshot.lock_used_buckets, snapshot.lock_max_buckets);
+            let frozen_lbl = t(is_de, "Selbst-gesperrt", "Self-Frozen");
             let frozen_badge = if snapshot.lock_frozen_buckets > 0 {
                 format!(
-                    r#"<span class="badge err">Self-Frozen: {}</span>"#,
+                    r#"<span class="badge err">{frozen_lbl}: {}</span>"#,
                     snapshot.lock_frozen_buckets
                 )
             } else {
-                r#"<span class="badge ok">Self-Frozen: 0</span>"#.to_string()
+                format!(r#"<span class="badge ok">{frozen_lbl}: 0</span>"#)
             };
-            let selftest_details = render_selftest_details(selftest_val);
+            let selftest_details = render_selftest_details(selftest_val, is_de);
+
+            let h_lock_svc = help_icon(
+                is_de,
+                "Blinder Doppelausgabe-Schutz für Online-Gutscheine. Der Server speichert nur anonyme Prüfsummen und sieht niemals Beträge, Währungen oder Personen.",
+                "Blind double-spend protection for online vouchers. This server stores only anonymous digests and never sees amounts, currencies, or identities.",
+            );
+            let h_delegation = help_icon(
+                is_de,
+                "Bestätigung durch deinen Offline-/App-Betreiberschlüssel, dass genau dieser Server und diese URL für Online-Gutscheine autorisiert sind. Dein Hauptschlüssel liegt dabei niemals auf dem Server.",
+                "Signed authorization from your offline/app operator key proving this server and URL are authorized for online vouchers. Your master key never resides on the server.",
+            );
+            let h_frozen = help_icon(
+                is_de,
+                "Sicherheitsbremse gegen zurückgespielte Server-Backups (Rollbacks). Erkennt der Server einen Widerspruch, friert er betroffene Bereiche sofort selbst ein. 0 = alles gesund.",
+                "Anti-rollback safety brake. If a server backup/snapshot was rolled back and creates a contradiction, affected buckets freeze themselves automatically. 0 = healthy.",
+            );
+            let h_inodes = help_icon(
+                is_de,
+                "Anzahl der belegten Einzelsperren (Dateisystem-Slots) im Vergleich zum konfigurierten Limit.",
+                "Number of stored individual lock entries (inode quota) compared to the configured cap.",
+            );
+            let h_buckets = help_icon(
+                is_de,
+                "Anzahl der belegten Lock-Gruppen (Buckets) im Vergleich zum Limit.",
+                "Number of active lock buckets compared to the configured cap.",
+            );
+            let h_pow = help_icon(
+                is_de,
+                "Kurze Rechenaufgabe (Proof-of-Work), die anonyme Clients vor dem Setzen einer Sperre lösen müssen. Dient als reiner Spamschutz gegen Überlastung.",
+                "Small client-side Proof-of-Work required for unauthenticated lock writes to prevent spam/flooding.",
+            );
+            let copy_tip = tip_attr(
+                is_de,
+                "Kopiert den öffentlichen Sync-Lock-Schlüssel in die Zwischenablage.",
+                "Copies the public Sync-Lock key to your clipboard.",
+            );
+            let st_btn_tip = tip_attr(
+                is_de,
+                "Führt einen sicheren, nicht-destruktiven Laufzeittest für Speicher, Dateirechte und Schlüssel durch.",
+                "Runs a safe, non-destructive runtime check of storage durability, inodes, and signing keys.",
+            );
+            let gc_btn_tip = tip_attr(
+                is_de,
+                "Sichere Bereinigung (Garbage Collection): Löscht ausschließlich Lock-Bereiche, deren Ablaufzeit + 30 Tage Puffer vollständig vorbei ist. Aktive Gutscheine werden niemals angefasst.",
+                "Safe cleanup (Garbage Collection): deletes ONLY lock buckets whose expiry + 30-day grace period has fully elapsed. Active vouchers are never touched.",
+            );
 
             let _ = write!(
                 body,
                 r#"<div class="card">
-                <h2>Sync-Lock Service <span class="badge ok">Enabled</span> {delegation_badge} <span class="badge {st_cls}">Selftest: {st_lbl}</span> {frozen_badge}</h2>
+                <div class="heading-row"><h2>{heading} <span class="badge ok">{enabled_lbl}</span> {delegation_badge} <span class="badge {st_cls}">{st_prefix}: {st_lbl}</span> {frozen_badge} {h_frozen}</h2>{h_lock_svc}</div>
                 {delegation_warning_html}
                 <p class="muted">{st_ts}</p>
-                <p><strong>Lock Pubkey:</strong> <code title="{lock_pub}">{lock_pub}</code> <button type="button" class="secondary sm" data-copy="{lock_pub}">Copy</button></p>
-                <p><strong>Delegation:</strong> {delegation}</p>
+                <p><strong>{lbl_lock_pub}:</strong> <code title="{lock_pub}">{lock_pub}</code> <button type="button" class="secondary sm"{copy_tip} data-copy="{lock_pub}">{btn_copy}</button></p>
+                <p><strong>{lbl_deleg}:</strong> {delegation} {h_delegation}</p>
                 <div class="row">
                   <div>
-                    <p><strong>Lock Inodes:</strong> {u_inodes} / {m_inodes} ({inode_pct}%)</p>
+                    <p><strong>{lbl_inodes}:</strong> {u_inodes} / {m_inodes} ({inode_pct}%) {h_inodes}</p>
                     <div class="progress {inode_warn_cls}"><span style="width:{inode_pct}%"></span></div>
                   </div>
                   <div>
-                    <p><strong>Lock Buckets:</strong> {u_buckets} / {m_buckets} ({bucket_pct}%)</p>
+                    <p><strong>{lbl_buckets}:</strong> {u_buckets} / {m_buckets} ({bucket_pct}%) {h_buckets}</p>
                     <div class="progress"><span style="width:{bucket_pct}%"></span></div>
                   </div>
                 </div>
                 {selftest_details}
-                <p class="muted">PoW base bits: <code>{pow_base}</code> | Public PoW tickets: <code>{pow_tickets}</code> ({ticket_bits} bits)</p>
+                <p class="muted">{lbl_pow_base}: <code>{pow_base}</code> | {lbl_pow_tix}: <code>{pow_tickets}</code> ({ticket_bits} bits) {h_pow}</p>
                 <div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.75rem;">
                   <form method="post" action="{admin_base}/lock/selftest" style="display:inline;">
                     <input type="hidden" name="csrf" value="{csrf}">
-                    <button type="submit" class="secondary sm">Run Selftest Now</button>
+                    <button type="submit" class="secondary sm"{st_btn_tip}>{btn_st}</button>
                   </form>
                   <form method="post" action="{admin_base}/lock/gc" style="display:inline;">
                     <input type="hidden" name="csrf" value="{csrf}">
-                    <button type="submit" class="secondary sm">Run Lock GC Now</button>
+                    <button type="submit" class="secondary sm"{gc_btn_tip}>{btn_gc}</button>
                   </form>
                 </div>
                 </div>"#,
+                heading = t(is_de, "Sync-Lock-Dienst", "Sync-Lock Service"),
+                enabled_lbl = t(is_de, "Aktiv", "Enabled"),
+                st_prefix = t(is_de, "Selbsttest", "Selftest"),
                 st_cls = if selftest_ok { "ok" } else { "err" },
-                st_lbl = if selftest_ok { "PASS" } else { "FAIL" },
+                st_lbl = if selftest_ok {
+                    t(is_de, "OK", "PASS")
+                } else {
+                    t(is_de, "FEHLER", "FAIL")
+                },
                 delegation_badge = delegation_badge,
                 delegation_warning_html = delegation_warning_html,
                 frozen_badge = frozen_badge,
                 st_ts = selftest_ts
-                    .map(|ts| format!("Last selftest: {}", escape_html(&format_utc_timestamp(ts))))
+                    .map(|ts| format!(
+                        "{}: {}",
+                        t(is_de, "Letzter Selbsttest", "Last selftest"),
+                        escape_html(&format_utc_timestamp(ts))
+                    ))
                     .unwrap_or_default(),
+                lbl_lock_pub = t(is_de, "Lock-Pubkey", "Lock Pubkey"),
+                btn_copy = t(is_de, "Kopieren", "Copy"),
+                lbl_deleg = t(is_de, "Delegation", "Delegation"),
+                lbl_inodes = t(is_de, "Lock-Einträge (Inodes)", "Lock Inodes"),
+                lbl_buckets = t(is_de, "Lock-Bereiche (Buckets)", "Lock Buckets"),
+                lbl_pow_base = t(is_de, "PoW-Basisbits", "PoW base bits"),
+                lbl_pow_tix = t(is_de, "Öffentliche PoW-Tickets", "Public PoW tickets"),
+                btn_st = t(is_de, "Selbsttest starten", "Run Selftest Now"),
+                btn_gc = t(is_de, "Lock-Bereinigung (GC) starten", "Run Lock GC Now"),
                 lock_pub = escape_html(lock_pub),
                 delegation = delegation_txt,
                 u_inodes = snapshot.lock_used_inodes,
@@ -714,9 +1344,9 @@ pub(crate) async fn render_overview_tab(
                 selftest_details = selftest_details,
                 pow_base = state.config.lock.pow_base_bits,
                 pow_tickets = if state.config.lock.allow_pow_tickets {
-                    "on"
+                    t(is_de, "an", "on")
                 } else {
-                    "off"
+                    t(is_de, "aus", "off")
                 },
                 ticket_bits = state.config.lock.ticket_pow_bits,
                 admin_base = escape_html(admin_base),
@@ -726,7 +1356,12 @@ pub(crate) async fn render_overview_tab(
         Err(e) => {
             let _ = write!(
                 body,
-                r#"<div class="alert err">Failed to load Sync-Lock info: {}</div>"#,
+                r#"<div class="alert err">{}: {}</div>"#,
+                t(
+                    is_de,
+                    "Sync-Lock-Informationen konnten nicht geladen werden",
+                    "Failed to load Sync-Lock info",
+                ),
                 escape_html(&sanitize_db_err_for_ui(&e))
             );
         }

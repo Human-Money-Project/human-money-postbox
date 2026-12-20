@@ -2692,3 +2692,170 @@ async fn register_page_de_en_and_always_visible_pow_card_keep_strict_csp() {
     assert!(!en_html.contains("new Worker"));
     assert!(!en_html.contains("fetch("));
 }
+
+async fn login_admin_session_cookie(srv: &TestServer, secret: &str) -> String {
+    let ticket = fetch_admin_login_ticket(&srv.client, &format!("{}/admin", srv.base_url)).await;
+    let login_resp = srv
+        .client
+        .post(format!("{}/admin/login", srv.base_url))
+        .form(&[("token", secret), ("ticket", ticket.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status().as_u16(), 303);
+    login_resp
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn test_admin_ui_default_en_auto_de_and_csp_clean_tooltips() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.security.admin_token_hash = hash_admin_token("pw-admin-help").unwrap();
+    let srv = TestServer::start(cfg).await;
+    let sess_cookie = login_admin_session_cookie(&srv, "pw-admin-help").await;
+
+    // Default GET /admin (no Accept-Language, no ?lang=) -> EN, no lang cookie, CSP-clean tooltips
+    let en_resp = srv
+        .client
+        .get(format!("{}/admin", srv.base_url))
+        .header(reqwest::header::COOKIE, &sess_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(en_resp.status().as_u16(), 200);
+    assert!(
+        en_resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .all(|v| !v.to_str().unwrap_or("").contains("humoco_admin_lang")),
+        "Default /admin without ?lang= must not emit humoco_admin_lang Set-Cookie"
+    );
+    let en_html = en_resp.text().await.unwrap();
+    assert!(en_html.contains("<html lang=\"en\">"));
+    assert!(en_html.contains("class=\"help-btn\""));
+    assert!(en_html.contains("data-tip="));
+    assert!(en_html.contains("id='admTip'"));
+    assert!(!en_html.contains("onclick="));
+    assert!(!en_html.contains("onmouseover="));
+
+    // Accept-Language: de-DE -> German overview automatically
+    let de_auto_html = srv
+        .client
+        .get(format!("{}/admin", srv.base_url))
+        .header(reqwest::header::COOKIE, &sess_cookie)
+        .header("Accept-Language", "de-DE,de;q=0.9,en;q=0.5")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(de_auto_html.contains("<html lang=\"de\">"));
+    assert!(de_auto_html.contains("Übersicht &amp; Sperren"));
+    assert!(de_auto_html.contains("Wartung jetzt starten"));
+    assert!(de_auto_html.contains("Einlösecodes"));
+    assert!(de_auto_html.contains("Prüfprotokoll"));
+}
+
+#[tokio::test]
+async fn test_admin_ui_lang_cookie_suspend_confirm_and_edit_banner() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let (_user_sk, user_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.security.admin_token_hash = hash_admin_token("pw-admin-help").unwrap();
+    cfg.mode.enable_public_registration = true;
+    cfg.mode.registration_gates = vec!["open".to_string()];
+    let srv = TestServer::start(cfg).await;
+    srv.state
+        .db
+        .register_or_upgrade_user(
+            &srv.state.config,
+            &user_pk,
+            "free",
+            None,
+            None,
+            "open",
+            unix_now(),
+        )
+        .unwrap();
+    let sess_cookie = login_admin_session_cookie(&srv, "pw-admin-help").await;
+
+    // Explicit ?tab=users&lang=de sets HttpOnly SameSite=Strict cookie & renders Suspend confirm + Edit banner
+    let users_de_resp = srv
+        .client
+        .get(format!("{}/admin?tab=users&lang=de", srv.base_url))
+        .header(reqwest::header::COOKIE, &sess_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(users_de_resp.status().as_u16(), 200);
+    let lang_cookie_header = users_de_resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .find_map(|v| {
+            let s = v.to_str().ok()?;
+            s.starts_with("humoco_admin_lang=de").then(|| s.to_string())
+        })
+        .expect("?lang=de must emit humoco_admin_lang=de cookie");
+    assert!(lang_cookie_header.contains("HttpOnly"));
+    assert!(lang_cookie_header.contains("SameSite=Strict"));
+    assert!(lang_cookie_header.contains("Path=/admin"));
+    let lang_cookie_kv = lang_cookie_header.split(';').next().unwrap().to_string();
+    let users_de_html = users_de_resp.text().await.unwrap();
+    assert!(users_de_html.contains("<html lang=\"de\">"));
+    assert!(users_de_html.contains("id=\"editUserBanner\""));
+    assert!(users_de_html.contains("id=\"cancelEditUserBtn\""));
+    assert!(users_de_html.contains("Sperren</button>"));
+    assert!(users_de_html.contains("data-confirm=\"Nutzer "));
+    assert!(users_de_html.contains("gespeicherte Daten bleiben erhalten"));
+
+    // Subsequent tab navigation with only the lang cookie stays DE
+    let codes_cookie_html = srv
+        .client
+        .get(format!("{}/admin?tab=codes", srv.base_url))
+        .header(
+            reqwest::header::COOKIE,
+            format!("{sess_cookie}; {lang_cookie_kv}"),
+        )
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(codes_cookie_html.contains("<html lang=\"de\">"));
+    assert!(codes_cookie_html.contains("Konto-Laufzeit nach Einlösung"));
+    assert!(codes_cookie_html.contains("Code einlösbar für"));
+
+    // Explicit ?lang=en overrides cookie and switches back to English
+    let back_en_resp = srv
+        .client
+        .get(format!("{}/admin?tab=codes&lang=en", srv.base_url))
+        .header(
+            reqwest::header::COOKIE,
+            format!("{sess_cookie}; {lang_cookie_kv}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(back_en_resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .any(|v| v.to_str().unwrap_or("").starts_with("humoco_admin_lang=en")));
+    let back_en_html = back_en_resp.text().await.unwrap();
+    assert!(back_en_html.contains("<html lang=\"en\">"));
+    assert!(back_en_html.contains("Account Duration After Redemption"));
+    assert!(back_en_html.contains("Code Redeemable For"));
+}

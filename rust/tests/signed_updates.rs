@@ -478,6 +478,36 @@ async fn admin_overview_renders_cached_update_banner_and_enforces_csrf_on_check(
     assert!(body.contains("Patches critical check"));
     assert!(body.contains("/admin/updates/check"));
 
+    // GET /admin with Accept-Language: de must show German heading & notes_de
+    let de_page_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/admin")
+                .header(header::COOKIE, &set_cookie)
+                .header(header::ACCEPT_LANGUAGE, "de-DE,de;q=0.9")
+                .body(Body::empty())
+                .expect("get admin de"),
+        )
+        .await
+        .expect("admin page de");
+    assert_eq!(de_page_resp.status(), StatusCode::OK);
+    let de_body = String::from_utf8(
+        de_page_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect de")
+            .to_bytes()
+            .to_vec(),
+    )
+    .expect("utf8 de");
+    assert!(de_body.contains("<html lang=\"de\">"));
+    assert!(de_body.contains("Sicherheits-Update verfügbar: v9.8.7"));
+    assert!(de_body.contains("Behebt kritischen Check"));
+    assert!(!de_body.contains("Patches critical check"));
+
     // Invalid CSRF must redirect to expired without updating state
     let csrf_resp = router
         .oneshot(

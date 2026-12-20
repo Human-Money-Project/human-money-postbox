@@ -262,6 +262,20 @@ pub(crate) fn layout_html_with_lang(
   .progress > span {{ display:block; height:100%; background:var(--acc); }}
   .progress.warn > span {{ background:var(--warn); }}
   .actions-cell {{ display:flex; flex-wrap:wrap; gap:.4rem; align-items:center; }}
+  .label-row {{ display:flex; align-items:center; gap:.35rem; margin-top:.75rem; margin-bottom:.25rem; }}
+  .label-row label {{ margin:0; }}
+  .heading-row {{ display:flex; align-items:center; flex-wrap:wrap; gap:.4rem; margin-bottom:.65rem; }}
+  .heading-row h2, .heading-row h3 {{ margin:0; }}
+  .help-btn {{ display:inline-flex; align-items:center; justify-content:center; width:19px; height:19px; min-height:19px; padding:0; margin:0 0 0 .2rem; border-radius:999px; border:1px solid var(--border); background:#0b1220; color:var(--muted); font-size:.75rem; font-weight:700; line-height:1; cursor:help; vertical-align:middle; flex-shrink:0; }}
+  .help-btn:hover, .help-btn:focus-visible, .help-btn[aria-expanded="true"] {{ border-color:var(--acc); color:var(--acc); }}
+  .badge[data-tip] {{ cursor:help; }}
+  #admTip {{ position:fixed; z-index:9999; max-width:min(340px, calc(100vw - 24px)); background:#0b1220; color:var(--text); border:1px solid var(--acc); border-radius:10px; padding:.6rem .75rem; font-size:.82rem; line-height:1.45; box-shadow:0 10px 28px rgba(0,0,0,.55); pointer-events:none; white-space:pre-line; }}
+  .lang-switch {{ display:inline-flex; align-items:center; gap:.3rem; font-size:.85rem; }}
+  .lang-switch a {{ color:var(--muted); text-decoration:none; padding:.2rem .45rem; border-radius:6px; border:1px solid transparent; }}
+  .lang-switch a.active {{ color:var(--text); font-weight:700; background:#1e293b; border-color:var(--border); }}
+  .edit-banner {{ display:none; align-items:center; justify-content:space-between; gap:.5rem; flex-wrap:wrap; padding:.5rem .75rem; margin-bottom:.6rem; border-radius:8px; background:#0c4a6e; border:1px solid var(--acc); color:#e0f2fe; font-size:.85rem; }}
+  .card-flash {{ animation:cardFlash .9s ease-out; }}
+  @keyframes cardFlash {{ 0% {{ border-color:var(--acc); box-shadow:0 0 0 2px rgba(56,189,248,.35); }} 100% {{ border-color:var(--border); box-shadow:none; }} }}
 </style>
 </head>
 <body>
@@ -376,7 +390,7 @@ struct RegisterQuery {
     lang: Option<String>,
 }
 
-fn prefer_german(query_lang: Option<&str>, headers: &HeaderMap) -> bool {
+pub(crate) fn prefer_german(query_lang: Option<&str>, headers: &HeaderMap) -> bool {
     if let Some(raw) = query_lang {
         let l = raw.trim().to_ascii_lowercase();
         if l == "de" {

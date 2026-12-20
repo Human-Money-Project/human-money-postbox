@@ -3,6 +3,7 @@
 pub mod admin_api;
 pub mod admin_cli;
 pub mod admin_ui;
+pub mod admin_ui_help;
 pub mod admin_ui_overview;
 pub mod config;
 pub mod crypto;

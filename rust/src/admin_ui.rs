@@ -8,6 +8,10 @@ use axum::routing::{get, post};
 use axum::{Form, Router};
 use serde::Deserialize;
 
+use crate::admin_ui_help::{
+    explicit_lang_param, extract_cookie_value, help_icon, render_lang_switch, resolve_admin_lang,
+    t, tip_attr, tooltip_js, ADMIN_LANG_COOKIE,
+};
 use crate::config::Config;
 use crate::crypto::{
     constant_time_eq_str, create_admin_login_ticket, generate_session_csrf_pair,
@@ -19,7 +23,7 @@ use crate::ratelimit::extract_client_ip;
 use crate::state::AppState;
 use crate::web_routes::{
     escape_html, format_bytes, format_short_pubkey, format_utc_timestamp, html_response_with_csp,
-    layout_html_with_width, parse_optional_positive_days, sanitize_db_err_for_ui, url_encode,
+    layout_html_with_lang, parse_optional_positive_days, sanitize_db_err_for_ui, url_encode,
 };
 
 const ADMIN_SESSION_COOKIE: &str = "humoco_admin_sess";
@@ -68,6 +72,8 @@ struct AdminPageQuery {
     friends_page: usize,
     #[serde(default)]
     e: String,
+    #[serde(default)]
+    lang: String,
 }
 
 pub(crate) fn admin_base_path(cfg: &Config) -> String {
@@ -137,19 +143,31 @@ fn cookie_should_be_secure(cfg: &Config, headers: &HeaderMap) -> bool {
 }
 
 fn extract_admin_session_cookie(headers: &HeaderMap) -> Option<String> {
-    for val in headers.get_all(header::COOKIE) {
-        let Ok(raw) = val.to_str() else {
-            continue;
-        };
-        for part in raw.split(';') {
-            if let Some((k, v)) = part.trim().split_once('=') {
-                if k.trim() == ADMIN_SESSION_COOKIE && !v.trim().is_empty() {
-                    return Some(v.trim().to_string());
-                }
-            }
-        }
+    extract_cookie_value(headers, ADMIN_SESSION_COOKIE)
+}
+
+fn attach_lang_cookie_if_explicit(
+    resp: &mut Response,
+    explicit_lang: Option<&'static str>,
+    cfg: &Config,
+    headers: &HeaderMap,
+    admin_base: &str,
+) {
+    let Some(lang_code) = explicit_lang else {
+        return;
+    };
+    let secure = if cookie_should_be_secure(cfg, headers) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "{}={}; Max-Age=31536000; HttpOnly; SameSite=Strict; Path={}{}",
+        ADMIN_LANG_COOKIE, lang_code, admin_base, secure
+    );
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, hv);
     }
-    None
 }
 
 fn verify_admin_cookie_and_csrf(
@@ -170,13 +188,33 @@ fn verify_admin_cookie_and_csrf(
     }
 }
 
-fn map_login_error_code(code: &str) -> Option<&'static str> {
+fn map_login_error_code(code: &str, is_de: bool) -> Option<&'static str> {
     match code {
-        "invalid" => Some("Invalid operator admin token."),
-        "rate" => Some("Too many failed login attempts. Please wait a few minutes."),
-        "expired" => Some("Your admin session has expired. Please sign in again."),
-        "ticket" => Some("Login form expired or invalid. Please try again."),
-        "too_fast" => Some("Please wait a moment and submit again."),
+        "invalid" => Some(t(
+            is_de,
+            "Ungültiges Betreiber-Admin-Token.",
+            "Invalid operator admin token.",
+        )),
+        "rate" => Some(t(
+            is_de,
+            "Zu viele fehlgeschlagene Anmeldeversuche. Bitte warte einige Minuten.",
+            "Too many failed login attempts. Please wait a few minutes.",
+        )),
+        "expired" => Some(t(
+            is_de,
+            "Deine Admin-Sitzung ist abgelaufen. Bitte melde dich erneut an.",
+            "Your admin session has expired. Please sign in again.",
+        )),
+        "ticket" => Some(t(
+            is_de,
+            "Anmeldeformular abgelaufen oder ungültig. Bitte versuche es erneut.",
+            "Login form expired or invalid. Please try again.",
+        )),
+        "too_fast" => Some(t(
+            is_de,
+            "Bitte warte einen kurzen Moment und sende das Formular erneut ab.",
+            "Please wait a moment and submit again.",
+        )),
         _ => None,
     }
 }
@@ -187,26 +225,55 @@ async fn admin_dashboard(
     Query(q): Query<AdminPageQuery>,
 ) -> Response {
     let nonce = random_hex(16);
+    let explicit_lang = explicit_lang_param(&q.lang);
+    let is_de = resolve_admin_lang(explicit_lang, &headers);
+    let admin_base = admin_base_path(&state.config);
 
     if state.config.security.admin_token_hash.trim().is_empty() {
-        let html = layout_html_with_width(
-            "Admin Setup Required",
+        let lang_switch = render_lang_switch(&admin_base, &[], is_de);
+        let locked_body = format!(
+            r#"<div style="display:flex;justify-content:flex-end;margin-bottom:.75rem;">{lang_switch}</div>
+            <div class="card"><h2>{title}</h2><p class="muted">{msg}</p></div>"#,
+            title = t(is_de, "Admin-Bereich gesperrt", "Admin Dashboard Locked"),
+            msg = t(
+                is_de,
+                "Richte zuerst <code>security.admin_token_hash</code> in <code>config.toml</code> ein (erzeugen mit <code>human-money-postbox hash-token</code>).",
+                "Configure <code>security.admin_token_hash</code> in <code>config.toml</code> (generate via <code>human-money-postbox hash-token</code>).",
+            )
+        );
+        let html = layout_html_with_lang(
+            t(
+                is_de,
+                "Admin-Einrichtung erforderlich",
+                "Admin Setup Required",
+            ),
             &state.config.mode.service_name,
             &state.config.mode.operator_contact,
-            r#"<div class="card"><h2>Admin Dashboard Locked</h2><p class="muted">Configure <code>security.admin_token_hash</code> in <code>config.toml</code> (generate via <code>human-money-postbox hash-token</code>).</p></div>"#,
+            &locked_body,
             860,
+            is_de,
         );
-        return admin_html_response(StatusCode::SERVICE_UNAVAILABLE, html, &nonce);
+        let mut resp = admin_html_response(StatusCode::SERVICE_UNAVAILABLE, html, &nonce);
+        attach_lang_cookie_if_explicit(
+            &mut resp,
+            explicit_lang,
+            &state.config,
+            &headers,
+            &admin_base,
+        );
+        return resp;
     }
 
-    let admin_base = admin_base_path(&state.config);
     let Some(sid) = extract_admin_session_cookie(&headers)
         .filter(|id| state.rate_limiter.validate_admin_session(id))
     else {
         let label_salt = state.db.admin_label_salt().unwrap_or_default();
         let login_ticket = create_admin_login_ticket(state.db.pepper(), unix_now());
-        let mut body = String::new();
-        if let Some(err_msg) = map_login_error_code(q.e.trim()) {
+        let lang_switch = render_lang_switch(&admin_base, &[], is_de);
+        let mut body = format!(
+            r#"<div style="display:flex;justify-content:flex-end;margin-bottom:.75rem;">{lang_switch}</div>"#
+        );
+        if let Some(err_msg) = map_login_error_code(q.e.trim(), is_de) {
             let _ = write!(
                 body,
                 r#"<div class="alert err" role="alert" aria-live="polite">{}</div>"#,
@@ -215,18 +282,20 @@ async fn admin_dashboard(
         }
         let _ = write!(
             body,
-            r#"<div class="card"><h2>Operator Admin Login</h2>
-            <p class="muted">Sign in with your configured operator token. Browser-encrypted user labels are derived locally in your browser via WebCrypto and never sent in plaintext.</p>
+            r#"<div class="card"><h2>{heading}</h2>
+            <p class="muted">{intro}</p>
             <form id="adminLoginForm" method="POST" action="{admin_base}/login" data-label-salt="{salt}">
               <input type="hidden" name="ticket" value="{ticket}">
-              <label for="admin-token-input">Operator Admin Token</label>
+              <label for="admin-token-input">{tok_lbl}</label>
               <input id="admin-token-input" type="password" name="token" required autofocus autocomplete="current-password">
-              <button id="adminLoginSubmit" type="submit">Sign In</button>
+              <p class="muted" style="margin:.4rem 0 0;font-size:.82rem;">{hint}</p>
+              <button id="adminLoginSubmit" type="submit">{btn_login}</button>
             </form></div>
             <script nonce="{nonce}">
             (function(){{
               var form=document.getElementById('adminLoginForm');
               if(!form)return;
+              var isDe=document.documentElement.lang==='de';
               form.addEventListener('submit',async function(ev){{
                 if(form.dataset.keyReady==='1')return;
                 var inp=document.getElementById('admin-token-input');
@@ -234,7 +303,7 @@ async fn admin_dashboard(
                 var salt=form.getAttribute('data-label-salt')||'';
                 if(!inp||!inp.value||!window.crypto||!window.crypto.subtle||!salt)return;
                 ev.preventDefault();
-                if(btn){{btn.disabled=true;btn.textContent='Deriving local label key...';}}
+                if(btn){{btn.disabled=true;btn.textContent=isDe?'Lokalen Notiz-Schlüssel ableiten...':'Deriving local label key...';}}
                 try{{
                   var enc=new TextEncoder();
                   var baseKey=await crypto.subtle.importKey('raw',enc.encode(inp.value.trim()),'PBKDF2',false,['deriveBits']);
@@ -248,22 +317,44 @@ async fn admin_dashboard(
               }});
             }})();
             </script>"#,
+            heading = t(is_de, "Betreiber-Anmeldung (Admin)", "Operator Admin Login"),
+            intro = t(
+                is_de,
+                "Melde dich mit deinem eingerichteten Admin-Token an. Private Nutzer-Notizen werden direkt in deinem Browser verschlüsselt (WebCrypto) und verlassen diesen niemals im Klartext.",
+                "Sign in with your configured operator token. Browser-encrypted user labels are derived locally in your browser via WebCrypto and never sent in plaintext.",
+            ),
+            tok_lbl = t(is_de, "Betreiber-Admin-Token (Operator Admin Token)", "Operator Admin Token"),
+            hint = t(
+                is_de,
+                "Dieses Token hast du bei der Server-Einrichtung festgelegt (in config.toml steht nur sein sicherer Hash unter security.admin_token_hash).",
+                "This is the secret token chosen during server setup (only its hash is stored in config.toml under security.admin_token_hash).",
+            ),
+            btn_login = t(is_de, "Anmelden", "Sign In"),
             admin_base = escape_html(&admin_base),
             salt = escape_html(&label_salt),
             ticket = escape_html(&login_ticket),
             nonce = escape_html(&nonce)
         );
-        return admin_html_response(
+        let mut resp = admin_html_response(
             StatusCode::OK,
-            layout_html_with_width(
-                "Admin Login",
+            layout_html_with_lang(
+                t(is_de, "Admin-Anmeldung", "Admin Login"),
                 &state.config.mode.service_name,
                 &state.config.mode.operator_contact,
                 &body,
                 860,
+                is_de,
             ),
             &nonce,
         );
+        attach_lang_cookie_if_explicit(
+            &mut resp,
+            explicit_lang,
+            &state.config,
+            &headers,
+            &admin_base,
+        );
+        return resp;
     };
 
     let csrf = generate_session_csrf_pair(state.db.pepper(), &sid);
@@ -287,13 +378,31 @@ async fn admin_dashboard(
             let _ = write!(
                 body,
                 r#"<div class="card">
-                <h3>Generated Redeem Codes ({count})</h3>
-                <p class="muted">Copy or download this batch now (codes are never placed in URLs).</p>
+                <h3>{title} ({count})</h3>
+                <p class="muted">{desc}</p>
                 <textarea id="newCodesBox" rows="{rows}" readonly style="font-family:monospace;">{codes}</textarea>
                 <div class="actions-cell" style="margin-top:.6rem;">
-                  <button type="button" class="secondary sm" id="copyAllCodesBtn">Copy All Codes</button>
-                  <button type="button" class="secondary sm" id="downloadCodesBtn">Download .txt</button>
+                  <button type="button" class="secondary sm"{copy_tip} id="copyAllCodesBtn">{btn_copy}</button>
+                  <button type="button" class="secondary sm"{dl_tip} id="downloadCodesBtn">{btn_dl}</button>
                 </div></div>"#,
+                title = t(is_de, "Erstellte Einlösecodes", "Generated Redeem Codes"),
+                desc = t(
+                    is_de,
+                    "Kopiere oder lade diese Liste jetzt herunter (Codes werden niemals in URLs abgelegt).",
+                    "Copy or download this batch now (codes are never placed in URLs).",
+                ),
+                copy_tip = tip_attr(
+                    is_de,
+                    "Kopiert alle neu erzeugten Codes zeilenweise in die Zwischenablage.",
+                    "Copies all newly generated codes line by line to your clipboard.",
+                ),
+                dl_tip = tip_attr(
+                    is_de,
+                    "Lädt die erzeugten Codes als einfache Textdatei (.txt) herunter.",
+                    "Downloads the generated codes as a plain text (.txt) file.",
+                ),
+                btn_copy = t(is_de, "Alle Codes kopieren", "Copy All Codes"),
+                btn_dl = t(is_de, "Als .txt herunterladen", "Download .txt"),
                 count = f.created_codes.len(),
                 rows = f.created_codes.len().clamp(2, 10),
                 codes = escape_html(&joined)
@@ -301,25 +410,62 @@ async fn admin_dashboard(
         }
     }
 
+    // Preserve active tab & filters when toggling DE | EN
+    let page_str = if q.page > 0 {
+        q.page.to_string()
+    } else {
+        String::new()
+    };
+    let friends_page_str = if q.friends_page > 0 {
+        q.friends_page.to_string()
+    } else {
+        String::new()
+    };
+    let preserved_params = [
+        ("tab", if tab == "overview" { "" } else { tab }),
+        ("q", q.q.as_str()),
+        ("status", q.status.as_str()),
+        ("sort", q.sort.as_str()),
+        ("code_filter", q.code_filter.as_str()),
+        ("page", page_str.as_str()),
+        ("friends_page", friends_page_str.as_str()),
+    ];
+    let lang_switch = render_lang_switch(&admin_base, &preserved_params, is_de);
+
     // Header bar + tabs
     let _ = write!(
         body,
         r#"<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.75rem;margin-bottom:1rem;">
           <div style="display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;">
-            <span class="badge ok">Authenticated Operator</span>
+            <span class="badge ok">{auth_lbl}</span>
             <span class="badge info">v{ver}</span>
           </div>
-          <form id="adminLogoutForm" method="POST" action="{admin_base}/logout" style="margin:0;">
-            <input type="hidden" name="csrf" value="{csrf}">
-            <button type="submit" class="secondary sm">Sign Out</button>
-          </form>
+          <div style="display:flex;flex-wrap:wrap;gap:.75rem;align-items:center;">
+            {lang_switch}
+            <form id="adminLogoutForm" method="POST" action="{admin_base}/logout" style="margin:0;">
+              <input type="hidden" name="csrf" value="{csrf}">
+              <button type="submit" class="secondary sm"{logout_tip}>{logout_lbl}</button>
+            </form>
+          </div>
         </div>
-        <nav class="tabs" aria-label="Admin Sections">
-          <a class="tab {ov_act}" href="{admin_base}">Overview &amp; Locks</a>
-          <a class="tab {us_act}" href="{admin_base}?tab=users">Users</a>
-          <a class="tab {cd_act}" href="{admin_base}?tab=codes">Redeem Codes</a>
-          <a class="tab {au_act}" href="{admin_base}?tab=audit">Audit Log</a>
+        <nav class="tabs" aria-label="{nav_aria}">
+          <a class="tab {ov_act}" href="{admin_base}">{tab_ov}</a>
+          <a class="tab {us_act}" href="{admin_base}?tab=users">{tab_us}</a>
+          <a class="tab {cd_act}" href="{admin_base}?tab=codes">{tab_cd}</a>
+          <a class="tab {au_act}" href="{admin_base}?tab=audit">{tab_au}</a>
         </nav>"#,
+        auth_lbl = t(is_de, "Angemeldeter Betreiber", "Authenticated Operator"),
+        logout_lbl = t(is_de, "Abmelden", "Sign Out"),
+        logout_tip = tip_attr(
+            is_de,
+            "Beendet deine Sitzung sofort und löscht den lokalen Notiz-Schlüssel aus diesem Browser-Tab.",
+            "Ends your session immediately and clears the local label encryption key from this browser tab.",
+        ),
+        nav_aria = t(is_de, "Admin-Bereiche", "Admin Sections"),
+        tab_ov = t(is_de, "Übersicht &amp; Sperren", "Overview &amp; Locks"),
+        tab_us = t(is_de, "Nutzer", "Users"),
+        tab_cd = t(is_de, "Einlösecodes", "Redeem Codes"),
+        tab_au = t(is_de, "Prüfprotokoll", "Audit Log"),
         ver = escape_html(env!("CARGO_PKG_VERSION")),
         admin_base = escape_html(&admin_base),
         csrf = escape_html(&csrf),
@@ -336,19 +482,21 @@ async fn admin_dashboard(
                 &admin_base,
                 &csrf,
                 now,
+                is_de,
                 &mut body,
             )
             .await
         }
-        "users" => render_users_tab(&state, &admin_base, &csrf, &q, now, &mut body),
-        "codes" => render_codes_tab(&state, &admin_base, &csrf, &q, now, &mut body),
-        "audit" => render_audit_tab(&state, &mut body),
+        "users" => render_users_tab(&state, &admin_base, &csrf, &q, now, is_de, &mut body),
+        "codes" => render_codes_tab(&state, &admin_base, &csrf, &q, now, is_de, &mut body),
+        "audit" => render_audit_tab(&state, is_de, &mut body),
         _ => {
             crate::admin_ui_overview::render_overview_tab(
                 &state,
                 &admin_base,
                 &csrf,
                 now,
+                is_de,
                 &mut body,
             )
             .await
@@ -356,11 +504,13 @@ async fn admin_dashboard(
     }
 
     let label_salt = state.db.admin_label_salt().unwrap_or_default();
+    let tip_js = tooltip_js();
     let _ = write!(
         body,
         r#"<div id="adminScriptConfig" data-salt="{salt}" data-admin-base="{admin_base}" style="display:none;"></div>
         <script nonce="{nonce}">
         (function(){{
+          var isDe=document.documentElement.lang==='de';
           var cfgEl=document.getElementById('adminScriptConfig');
           var salt=cfgEl?(cfgEl.getAttribute('data-salt')||''):'';
           var logoutForm=document.getElementById('adminLogoutForm');
@@ -372,14 +522,14 @@ async fn admin_dashboard(
           document.querySelectorAll('[data-copy]').forEach(function(btn){{
             btn.addEventListener('click',async function(){{
               var val=btn.getAttribute('data-copy')||'';
-              try{{await navigator.clipboard.writeText(val);var prev=btn.textContent;btn.textContent='Copied';setTimeout(function(){{btn.textContent=prev;}},1400);}}catch(e){{}}
+              try{{await navigator.clipboard.writeText(val);var prev=btn.textContent;btn.textContent=isDe?'Kopiert':'Copied';setTimeout(function(){{btn.textContent=prev;}},1400);}}catch(e){{}}
             }});
           }});
 
           // Confirm dialogs
           document.querySelectorAll('form[data-confirm]').forEach(function(f){{
             f.addEventListener('submit',function(ev){{
-              var msg=f.getAttribute('data-confirm')||'Confirm?';
+              var msg=f.getAttribute('data-confirm')||(isDe?'Wirklich ausführen?':'Confirm?');
               if(!window.confirm(msg))ev.preventDefault();
             }});
           }});
@@ -389,8 +539,9 @@ async fn admin_dashboard(
           var dlAll=document.getElementById('downloadCodesBtn');
           var codesBox=document.getElementById('newCodesBox');
           if(copyAll&&codesBox){{
+            var copyAllDefault=copyAll.textContent;
             copyAll.addEventListener('click',async function(){{
-              try{{await navigator.clipboard.writeText(codesBox.value);copyAll.textContent='Copied All';setTimeout(function(){{copyAll.textContent='Copy All Codes';}},1400);}}catch(e){{}}
+              try{{await navigator.clipboard.writeText(codesBox.value);copyAll.textContent=isDe?'Alle kopiert':'Copied All';setTimeout(function(){{copyAll.textContent=copyAllDefault;}},1400);}}catch(e){{}}
             }});
           }}
           if(dlAll&&codesBox){{
@@ -461,7 +612,7 @@ async fn admin_dashboard(
 
           if(!window.crypto||!window.crypto.subtle){{
             if(noCryptoNote)noCryptoNote.style.display='block';
-            if(plainInput){{plainInput.disabled=true;plainInput.placeholder='WebCrypto requires HTTPS or localhost';}}
+            if(plainInput){{plainInput.disabled=true;plainInput.placeholder=isDe?'WebCrypto benötigt HTTPS oder localhost':'WebCrypto requires HTTPS or localhost';}}
           }}
 
           async function refreshLabels(){{
@@ -473,18 +624,18 @@ async fn admin_dashboard(
               var encVal=el.getAttribute('data-enc-label')||'';
               var pk=el.getAttribute('data-pubkey')||'';
               if(!encVal){{el.textContent='';continue;}}
-              if(!currentKey){{el.textContent='Locked';anyLocked=true;continue;}}
+              if(!currentKey){{el.textContent=isDe?'Gesperrt (Token nötig)':'Locked';anyLocked=true;continue;}}
               try{{
                 var dec=await decryptWithKey(currentKey,pk,encVal);
-                if(dec===null){{el.textContent='Locked (other token)';anyLocked=true;}}
+                if(dec===null){{el.textContent=isDe?'Gesperrt (anderes Token)':'Locked (other token)';anyLocked=true;}}
                 else{{el.textContent=dec;el.setAttribute('data-plain-label',dec);}}
               }}catch(e){{
-                el.textContent='Locked (other token)';anyLocked=true;
+                el.textContent=isDe?'Gesperrt (anderes Token)':'Locked (other token)';anyLocked=true;
               }}
             }}
             if(plainInput&&window.crypto&&window.crypto.subtle){{
               plainInput.disabled=!currentKey;
-              plainInput.placeholder=currentKey?'Optional browser-encrypted note (name, invoice...)':'Unlock browser notes above first';
+              plainInput.placeholder=currentKey?(isDe?'Optionale verschlüsselte Notiz (Name, Rechnung...)':'Optional browser-encrypted note (name, invoice...)'):(isDe?'Zuerst Notizen oben entsperren':'Unlock browser notes above first');
             }}
             if(unlockBox&&(!currentKey||anyLocked)&&window.crypto&&window.crypto.subtle){{
               unlockBox.style.display='block';
@@ -535,7 +686,7 @@ async fn admin_dashboard(
                     }}
                   }}catch(e){{}}
                 }}
-                if(items.length===0){{window.alert('No labels matched that older token on this page.');reencBtn.disabled=false;return;}}
+                if(items.length===0){{window.alert(isDe?'Auf dieser Seite passen keine Notizen zu diesem alten Token.':'No labels matched that older token on this page.');reencBtn.disabled=false;return;}}
                 reencPayload.value=JSON.stringify(items);
                 oldTokInp.value='';
                 reencForm.submit();
@@ -581,10 +732,15 @@ async fn admin_dashboard(
             }});
           }}
 
-          // Edit button populates top form
+          // Edit button populates top form & shows clear edit banner
+          var editBanner=document.getElementById('editUserBanner');
+          var editBannerText=document.getElementById('editUserBannerText');
+          var cancelEditBtn=document.getElementById('cancelEditUserBtn');
+          var profileCard=document.getElementById('adminProfileCard');
           document.querySelectorAll('.edit-user-btn').forEach(function(btn){{
             btn.addEventListener('click',function(){{
               var pk=btn.getAttribute('data-pk')||'';
+              var shortPk=pk.length>12?(pk.slice(0,6)+'…'+pk.slice(-6)):pk;
               var prof=btn.getAttribute('data-prof')||'';
               var email=btn.getAttribute('data-email')||'';
               var lblCell=document.getElementById('lbl-'+pk);
@@ -592,18 +748,38 @@ async fn admin_dashboard(
               var fPk=document.getElementById('editPubkey');
               var fProf=document.getElementById('editProfile');
               var fExpMode=document.getElementById('editExpiryMode');
+              var fDur=document.getElementById('editDurationDays');
               var fEmail=document.getElementById('editEmail');
               if(fPk)fPk.value=pk;
               if(fProf&&prof)fProf.value=prof;
               if(fExpMode)fExpMode.value='keep';
+              if(fDur)fDur.value='';
               if(fEmail)fEmail.value=email;
               if(plainInput){{plainInput.value=plainLbl;}}
               if(labelActionInput)labelActionInput.value='keep';
               if(encLabelInput)encLabelInput.value='';
               labelModified=false;
-              if(fPk)fPk.scrollIntoView({{behavior:'smooth',block:'center'}});
+              if(editBanner&&editBannerText){{
+                editBannerText.textContent=(isDe?'Bearbeite Nutzer: ':'Editing user: ')+shortPk;
+                editBanner.style.display='flex';
+              }}
+              if(profileCard){{
+                profileCard.classList.remove('card-flash');
+                void profileCard.offsetWidth;
+                profileCard.classList.add('card-flash');
+                profileCard.scrollIntoView({{behavior:'smooth',block:'start'}});
+              }}
             }});
           }});
+          if(cancelEditBtn&&profileForm){{
+            cancelEditBtn.addEventListener('click',function(){{
+              profileForm.reset();
+              if(labelActionInput)labelActionInput.value='keep';
+              if(encLabelInput)encLabelInput.value='';
+              labelModified=false;
+              if(editBanner)editBanner.style.display='none';
+            }});
+          }}
 
           // Client-side label quick filter on current page
           var labelFilter=document.getElementById('clientLabelFilter');
@@ -620,24 +796,35 @@ async fn admin_dashboard(
               }});
             }});
           }}
+{tip_js}
         }})();
         </script>"#,
         salt = escape_html(&label_salt),
         admin_base = escape_html(&admin_base),
-        nonce = escape_html(&nonce)
+        nonce = escape_html(&nonce),
+        tip_js = tip_js
     );
 
-    admin_html_response(
+    let mut resp = admin_html_response(
         StatusCode::OK,
-        layout_html_with_width(
-            "Admin Dashboard",
+        layout_html_with_lang(
+            t(is_de, "Admin-Dashboard", "Admin Dashboard"),
             &state.config.mode.service_name,
             &state.config.mode.operator_contact,
             &body,
             1160,
+            is_de,
         ),
         &nonce,
-    )
+    );
+    attach_lang_cookie_if_explicit(
+        &mut resp,
+        explicit_lang,
+        &state.config,
+        &headers,
+        &admin_base,
+    );
+    resp
 }
 
 fn render_users_tab(
@@ -646,6 +833,7 @@ fn render_users_tab(
     csrf: &str,
     q: &AdminPageQuery,
     now: u64,
+    is_de: bool,
     body: &mut String,
 ) {
     let mut profile_opts = String::new();
@@ -659,22 +847,78 @@ fn render_users_tab(
         );
     }
 
+    let h_zk_card = help_icon(
+        is_de,
+        "Private Admin-Notizen (z. B. echter Name oder Rechnungsnummer) werden nur in deinem Browser verschlüsselt. Der Server kennt den Klartext nicht und kann sie nicht entschlüsseln. „Neu verschlüsseln“ ist nur nötig, wenn du das Admin-Token in config.toml geändert hast.",
+        "Private admin notes (e.g. real name or invoice #) are encrypted strictly inside your browser. This server never sees plaintext. Re-encryption is only needed after rotating the operator token in config.toml.",
+    );
+    let h_pubkey = help_icon(
+        is_de,
+        "Der öffentliche 64-stellige Hex-Sync-Schlüssel eines Nutzers. Nutzer finden ihn in der Human Money App unter Einstellungen → Synchronisation / Postbox.",
+        "The user's 64-character hex Sync Pubkey. Users can copy it in the Human Money App under Settings → Sync / Postbox.",
+    );
+    let h_profile = help_icon(
+        is_de,
+        "Bestimmt Speicherplatz, erlaubte Kanäle und Optionen gemäß [profiles] in config.toml.",
+        "Controls storage quota, allowed channels, and features as defined under [profiles] in config.toml.",
+    );
+    let h_email = help_icon(
+        is_de,
+        "Optional. Wird nur bei Profilen mit store_contact_email = true verschlüsselt gespeichert (z. B. für Rückfragen bei Bezahl-Konten).",
+        "Optional. Stored encrypted only on profiles with store_contact_email = true (e.g. for billing contact on paid profiles).",
+    );
+    let h_expiry_mode = help_icon(
+        is_de,
+        "• Setzen / Verlängern: setzt oder verlängert die Laufzeit um die angegebenen Tage.\n• Bestehendes Ablaufdatum behalten: ideal, wenn du nur Profil, E-Mail oder Notiz änderst.\n• Dauerhaft: kein Ablaufdatum.",
+        "• Set / Extend: sets or extends expiry by the entered number of days.\n• Keep Existing: ideal when only changing profile, email, or note.\n• Make Permanent: removes expiry completely.",
+    );
+    let h_duration = help_icon(
+        is_de,
+        "Anzahl Tage beim Setzen/Verlängern. Bleibt das Feld bei einem neuen Nutzer leer, wird das Konto dauerhaft (ohne Ablaufdatum) angelegt.",
+        "Number of days when setting or extending. Leave empty on a new user for permanent access (no expiry).",
+    );
+    let h_label = help_icon(
+        is_de,
+        "Wird lokal in deinem Browser mit deinem Admin-Token verschlüsselt, bevor es hochgeladen wird. Auf dem Server liegt nur unlesbarer Datenmüll.",
+        "Encrypted locally in your browser with your operator token before upload. Only unreadable ciphertext is stored on the server.",
+    );
+    let tip_unlock = tip_attr(
+        is_de,
+        "Leitet den lokalen Entschlüsselungsschlüssel nur in diesem Browser-Tab ab. Das Token wird dabei NICHT an den Server gesendet.",
+        "Derives the local decryption key inside this browser tab only. The token is NOT sent to the server here.",
+    );
+    let tip_reenc = tip_attr(
+        is_de,
+        "Entschlüsselt sichtbare Notizen auf dieser Seite lokal mit dem alten Token und verschlüsselt sie mit dem aktuellen Token neu.",
+        "Locally decrypts visible labels on this page using the old token and re-encrypts them under your current token.",
+    );
+    let tip_clear_lbl = tip_attr(
+        is_de,
+        "Markiert die Notiz zum Löschen (wird erst beim Klick auf „Nutzer speichern“ übernommen).",
+        "Marks this note to be cleared (applied when you click Save User).",
+    );
+    let tip_save = tip_attr(
+        is_de,
+        "Legt den Nutzer an oder speichert die geänderten Einstellungen sofort.",
+        "Creates the user or immediately saves the updated settings.",
+    );
+
     let _ = write!(
         body,
-        r#"<div id="noWebCryptoNote" class="alert warn" style="display:none;">Browser WebCrypto is unavailable (requires HTTPS or localhost). Zero-Knowledge admin labels are disabled in fail-closed mode and will not be sent in plaintext.</div>
+        r#"<div id="noWebCryptoNote" class="alert warn" style="display:none;">{no_wc}</div>
         <div id="labelUnlockBar" class="card" style="display:none;border-color:var(--warn);">
-          <h3>Unlock / Re-Encrypt Zero-Knowledge Labels</h3>
-          <p class="muted">Encrypted user labels stay local to your browser. Enter your operator token to unlock labels in this tab, or enter a previous token to re-encrypt older labels to your current token.</p>
+          <div class="heading-row"><h3>{zk_title}</h3>{h_zk_card}</div>
+          <p class="muted">{zk_desc}</p>
           <div class="row">
             <div>
-              <label for="unlockTokenInput">Operator Token (local only — never submitted here)</label>
-              <input id="unlockTokenInput" type="password" placeholder="Enter operator token to unlock">
-              <button type="button" class="secondary sm" id="unlockLabelsBtn">Unlock Labels Locally</button>
+              <label for="unlockTokenInput">{unlock_lbl}</label>
+              <input id="unlockTokenInput" type="password" placeholder="{unlock_ph}">
+              <button type="button" class="secondary sm"{tip_unlock} id="unlockLabelsBtn">{unlock_btn}</button>
             </div>
             <div>
-              <label for="reencryptOldToken">Rotated Token? Old Operator Token (local decrypt)</label>
-              <input id="reencryptOldToken" type="password" placeholder="Old token (optional)">
-              <button type="button" class="secondary sm" id="reencryptLabelsBtn">Re-Encrypt Visible Labels to Current Token</button>
+              <label for="reencryptOldToken">{reenc_lbl}</label>
+              <input id="reencryptOldToken" type="password" placeholder="{reenc_ph}">
+              <button type="button" class="secondary sm"{tip_reenc} id="reencryptLabelsBtn">{reenc_btn}</button>
               <form id="reencryptForm" method="POST" action="{admin_base}/users/reencrypt" style="display:none;">
                 <input type="hidden" name="csrf" value="{csrf}">
                 <input type="hidden" name="items_json" id="reencryptPayload" value="">
@@ -682,78 +926,215 @@ fn render_users_tab(
             </div>
           </div>
         </div>
-        <div class="card">
-          <h2>Assign / Edit Registered User</h2>
+        <div id="adminProfileCard" class="card">
+          <h2>{form_title}</h2>
+          <div id="editUserBanner" class="edit-banner" role="status" aria-live="polite">
+            <span id="editUserBannerText"></span>
+            <button type="button" id="cancelEditUserBtn" class="secondary sm">{btn_cancel}</button>
+          </div>
           <form id="adminProfileForm" method="POST" action="{admin_base}/users/profile">
             <input type="hidden" name="csrf" value="{csrf}">
             <input type="hidden" name="label_action" id="userLabelAction" value="keep">
             <input type="hidden" name="encrypted_admin_label" id="userLabelEncrypted" value="">
             <div class="row">
               <div>
-                <label for="editPubkey">Sync Pubkey (64 hex)</label>
-                <input id="editPubkey" name="pubkey" placeholder="64-hex key" required>
-                <label for="editProfile">Profile</label>
+                <div class="label-row"><label for="editPubkey">{lbl_pk}</label>{h_pubkey}</div>
+                <input id="editPubkey" name="pubkey" placeholder="{ph_pk}" required>
+                <div class="label-row"><label for="editProfile">{lbl_prof}</label>{h_profile}</div>
                 <select id="editProfile" name="profile">{profile_opts}</select>
-                <label for="editEmail">Contact Email (optional; stored encrypted only on profiles with store_contact_email)</label>
-                <input id="editEmail" name="contact_email" type="email" placeholder="Optional contact email">
+                <div class="label-row"><label for="editEmail">{lbl_email}</label>{h_email}</div>
+                <input id="editEmail" name="contact_email" type="email" placeholder="{ph_email}">
               </div>
               <div>
-                <label for="editExpiryMode">Expiry Mode</label>
+                <div class="label-row"><label for="editExpiryMode">{lbl_exp_mode}</label>{h_expiry_mode}</div>
                 <select id="editExpiryMode" name="expiry_mode">
-                  <option value="days">Set / Extend by Duration Days</option>
-                  <option value="keep">Keep Existing Expiry</option>
-                  <option value="permanent">Make Permanent (No Expiry)</option>
+                  <option value="days">{opt_days}</option>
+                  <option value="keep">{opt_keep}</option>
+                  <option value="permanent">{opt_perm}</option>
                 </select>
-                <label for="editDurationDays">Duration Days (when setting/extending; empty on new user = permanent)</label>
+                <div class="label-row"><label for="editDurationDays">{lbl_dur}</label>{h_duration}</div>
                 <input id="editDurationDays" name="duration_days" type="number" min="1" placeholder="365">
-                <label for="userLabelPlain">Zero-Knowledge Admin Label (browser-encrypted before upload)</label>
+                <div class="label-row"><label for="userLabelPlain">{lbl_zk}</label>{h_label}</div>
                 <div style="display:flex;gap:.4rem;align-items:center;">
-                  <input id="userLabelPlain" type="text" maxlength="400" placeholder="e.g. Local Bakery / Invoice #42">
-                  <button type="button" id="clearLabelBtn" class="secondary sm" title="Clear label">Clear</button>
+                  <input id="userLabelPlain" type="text" maxlength="400" placeholder="{ph_zk}">
+                  <button type="button" id="clearLabelBtn" class="secondary sm"{tip_clear_lbl}>{btn_clear}</button>
                 </div>
               </div>
             </div>
-            <button type="submit">Save User</button>
+            <button type="submit"{tip_save}>{btn_save}</button>
           </form>
         </div>"#,
+        no_wc = t(
+            is_de,
+            "Browser-WebCrypto ist nicht verfügbar (benötigt HTTPS oder localhost). Verschlüsselte Admin-Notizen sind sicherheitsbedingt deaktiviert und werden nicht im Klartext gesendet.",
+            "Browser WebCrypto is unavailable (requires HTTPS or localhost). Zero-Knowledge admin labels are disabled in fail-closed mode and will not be sent in plaintext.",
+        ),
+        zk_title = t(
+            is_de,
+            "Zero-Knowledge-Notizen entsperren / neu verschlüsseln",
+            "Unlock / Re-Encrypt Zero-Knowledge Labels",
+        ),
+        zk_desc = t(
+            is_de,
+            "Verschlüsselte Nutzer-Notizen bleiben lokal in deinem Browser. Gib dein aktuelles Admin-Token zum Entsperren ein — oder ein altes Token, um ältere Notizen auf das neue Token umzuschlüsseln.",
+            "Encrypted user labels stay local to your browser. Enter your operator token to unlock labels in this tab, or enter a previous token to re-encrypt older labels to your current token.",
+        ),
+        unlock_lbl = t(
+            is_de,
+            "Admin-Token (nur lokal — wird hier nicht gesendet)",
+            "Operator Token (local only — never submitted here)",
+        ),
+        unlock_ph = t(
+            is_de,
+            "Admin-Token zum Entsperren eingeben",
+            "Enter operator token to unlock",
+        ),
+        unlock_btn = t(is_de, "Notizen lokal entsperren", "Unlock Labels Locally"),
+        reenc_lbl = t(
+            is_de,
+            "Token geändert? Altes Admin-Token (lokale Entschlüsselung)",
+            "Rotated Token? Old Operator Token (local decrypt)",
+        ),
+        reenc_ph = t(is_de, "Altes Token (optional)", "Old token (optional)"),
+        reenc_btn = t(
+            is_de,
+            "Sichtbare Notizen neu verschlüsseln",
+            "Re-Encrypt Visible Labels to Current Token",
+        ),
+        form_title = t(
+            is_de,
+            "Registrierten Nutzer anlegen / bearbeiten",
+            "Assign / Edit Registered User",
+        ),
+        btn_cancel = t(is_de, "Abbrechen", "Cancel"),
+        lbl_pk = t(is_de, "Sync-Pubkey (64 Hex-Zeichen)", "Sync Pubkey (64 hex)"),
+        ph_pk = t(is_de, "64-stelliger Hex-Schlüssel", "64-hex key"),
+        lbl_prof = t(is_de, "Profil", "Profile"),
+        lbl_email = t(
+            is_de,
+            "Kontakt-E-Mail (optional; nur bei store_contact_email gespeichert)",
+            "Contact Email (optional; stored encrypted only on profiles with store_contact_email)",
+        ),
+        ph_email = t(is_de, "Optionale Kontakt-E-Mail", "Optional contact email"),
+        lbl_exp_mode = t(is_de, "Ablaufmodus", "Expiry Mode"),
+        opt_days = t(
+            is_de,
+            "Nach Tagen setzen / verlängern",
+            "Set / Extend by Duration Days",
+        ),
+        opt_keep = t(
+            is_de,
+            "Bestehendes Ablaufdatum behalten",
+            "Keep Existing Expiry",
+        ),
+        opt_perm = t(
+            is_de,
+            "Dauerhaft (kein Ablaufdatum)",
+            "Make Permanent (No Expiry)",
+        ),
+        lbl_dur = t(
+            is_de,
+            "Laufzeit in Tagen (leer bei neuem Nutzer = dauerhaft)",
+            "Duration Days (when setting/extending; empty on new user = permanent)",
+        ),
+        lbl_zk = t(
+            is_de,
+            "Private Admin-Notiz (im Browser verschlüsselt)",
+            "Zero-Knowledge Admin Label (browser-encrypted before upload)",
+        ),
+        ph_zk = t(
+            is_de,
+            "z. B. Bäckerei Müller / Rechnung #42",
+            "e.g. Local Bakery / Invoice #42",
+        ),
+        btn_clear = t(is_de, "Leeren", "Clear"),
+        btn_save = t(is_de, "Nutzer speichern", "Save User"),
         admin_base = escape_html(admin_base),
         csrf = escape_html(csrf),
         profile_opts = profile_opts
+    );
+
+    let h_filter = help_icon(
+        is_de,
+        "• Aktiv: normal nutzbar.\n• Gesperrt (Suspended): Zugriff pausiert/blockiert, Daten erhalten.\n• Kulanzfrist (Grace): Profil abgelaufen, noch in der Übergangsfrist.\n• Hybrid: sowohl App-Freund als auch registriertes Konto.",
+        "• Active: normal access.\n• Suspended: access paused/blocked, data preserved.\n• Grace Period: profile expired, currently in transition window.\n• Hybrid: both App Friend and registered account.",
+    );
+    let h_client_filter = help_icon(
+        is_de,
+        "Da der Server deine privaten Notizen nicht lesen kann, durchsucht dieses Feld direkt in deinem Browser die entschlüsselten Einträge der aktuell sichtbaren Seite (bis 50 Nutzer).",
+        "Because this server cannot read encrypted labels, this box filters only the decrypted rows currently loaded on this page (up to 50 users).",
     );
 
     // Search & filter bar
     let _ = write!(
         body,
         r#"<div class="card">
-        <h2>Registered Users</h2>
+        <h2>{heading}</h2>
         <form method="GET" action="{admin_base}" class="row" style="margin-bottom:.75rem;">
           <input type="hidden" name="tab" value="users">
           <div>
-            <label for="userSearchInput">Search (Pubkey prefix or Contact Email)</label>
-            <input id="userSearchInput" name="q" value="{q_val}" placeholder="Search pubkey or email...">
+            <label for="userSearchInput">{lbl_search}</label>
+            <input id="userSearchInput" name="q" value="{q_val}" placeholder="{ph_search}">
           </div>
           <div>
-            <label for="userStatusSelect">Filter</label>
+            <div class="label-row"><label for="userStatusSelect">{lbl_filter}</label>{h_filter}</div>
             <div style="display:flex;gap:.5rem;">
               <select id="userStatusSelect" name="status">
-                <option value="all" {s_all}>All Users</option>
-                <option value="active" {s_act}>Active</option>
-                <option value="suspended" {s_sus}>Suspended</option>
-                <option value="grace" {s_grc}>Grace Period</option>
-                <option value="hybrid" {s_hyb}>Hybrid (App Friend + Registered)</option>
+                <option value="all" {s_all}>{opt_all}</option>
+                <option value="active" {s_act}>{opt_act}</option>
+                <option value="suspended" {s_sus}>{opt_sus}</option>
+                <option value="grace" {s_grc}>{opt_grc}</option>
+                <option value="hybrid" {s_hyb}>{opt_hyb}</option>
               </select>
-              <select id="userSortSelect" name="sort" aria-label="Sort users">
-                <option value="created" {so_cre}>Sort: Created</option>
-                <option value="bytes" {so_byt}>Sort: Storage Used</option>
-                <option value="activity" {so_act}>Sort: Last Activity</option>
-                <option value="expiry" {so_exp}>Sort: Expiry</option>
+              <select id="userSortSelect" name="sort" aria-label="{aria_sort}">
+                <option value="created" {so_cre}>{so_cre_lbl}</option>
+                <option value="bytes" {so_byt}>{so_byt_lbl}</option>
+                <option value="activity" {so_act}>{so_act_lbl}</option>
+                <option value="expiry" {so_exp}>{so_exp_lbl}</option>
               </select>
-              <button type="submit" class="secondary sm" style="white-space:nowrap;">Apply</button>
+              <button type="submit" class="secondary sm" style="white-space:nowrap;">{btn_apply}</button>
             </div>
           </div>
         </form>
-        <label for="clientLabelFilter">Quick Filter Decrypted Labels on This Page</label>
-        <input id="clientLabelFilter" type="text" placeholder="Filter decrypted browser labels..." style="margin-bottom:.75rem;">"#,
+        <div class="label-row"><label for="clientLabelFilter">{lbl_cf}</label>{h_client_filter}</div>
+        <input id="clientLabelFilter" type="text" placeholder="{ph_cf}" style="margin-bottom:.75rem;">"#,
+        heading = t(is_de, "Registrierte Nutzer", "Registered Users"),
+        lbl_search = t(
+            is_de,
+            "Suche (Pubkey-Anfang oder Kontakt-E-Mail)",
+            "Search (Pubkey prefix or Contact Email)",
+        ),
+        ph_search = t(
+            is_de,
+            "Nach Pubkey oder E-Mail suchen...",
+            "Search pubkey or email...",
+        ),
+        lbl_filter = t(is_de, "Filter & Sortierung", "Filter"),
+        opt_all = t(is_de, "Alle Nutzer", "All Users"),
+        opt_act = t(is_de, "Aktiv", "Active"),
+        opt_sus = t(is_de, "Gesperrt (Suspended)", "Suspended"),
+        opt_grc = t(is_de, "Kulanzfrist (Grace)", "Grace Period"),
+        opt_hyb = t(
+            is_de,
+            "Hybrid (App-Freund + registriert)",
+            "Hybrid (App Friend + Registered)",
+        ),
+        aria_sort = t(is_de, "Nutzer sortieren", "Sort users"),
+        so_cre_lbl = t(is_de, "Sort.: Erstellt", "Sort: Created"),
+        so_byt_lbl = t(is_de, "Sort.: Speicherplatz", "Sort: Storage Used"),
+        so_act_lbl = t(is_de, "Sort.: Letzte Aktivität", "Sort: Last Activity"),
+        so_exp_lbl = t(is_de, "Sort.: Ablaufdatum", "Sort: Expiry"),
+        btn_apply = t(is_de, "Anwenden", "Apply"),
+        lbl_cf = t(
+            is_de,
+            "Schnellfilter für entschlüsselte Notizen auf dieser Seite",
+            "Quick Filter Decrypted Labels on This Page",
+        ),
+        ph_cf = t(
+            is_de,
+            "Entschlüsselte Browser-Notizen filtern...",
+            "Filter decrypted browser labels...",
+        ),
         admin_base = escape_html(admin_base),
         q_val = escape_html(&q.q),
         s_all = if q.status.is_empty() || q.status == "all" {
@@ -828,38 +1209,133 @@ fn render_users_tab(
             let clamped_page = page.min(total_pages);
             let start = (clamped_page - 1) * PAGE_SIZE;
 
-            body.push_str(r#"<div class="table-wrap"><table><thead><tr><th>Pubkey &amp; Label</th><th>Profile &amp; Expiry</th><th>Usage &amp; Activity</th><th>Status</th><th>Actions</th></tr></thead><tbody id="usersTableBody">"#);
+            let _ = write!(
+                body,
+                r#"<div class="table-wrap"><table><thead><tr><th>{c1}</th><th>{c2}</th><th>{c3}</th><th>{c4}</th><th>{c5}</th></tr></thead><tbody id="usersTableBody">"#,
+                c1 = t(is_de, "Pubkey &amp; Notiz", "Pubkey &amp; Label"),
+                c2 = t(is_de, "Profil &amp; Ablauf", "Profile &amp; Expiry"),
+                c3 = t(is_de, "Nutzung &amp; Aktivität", "Usage &amp; Activity"),
+                c4 = t(is_de, "Status", "Status"),
+                c5 = t(is_de, "Aktionen", "Actions"),
+            );
             if filtered.is_empty() {
-                body.push_str(
-                    r#"<tr><td colspan="5" class="muted">No matching registered users.</td></tr>"#,
+                let _ = write!(
+                    body,
+                    r#"<tr><td colspan="5" class="muted">{}</td></tr>"#,
+                    t(
+                        is_de,
+                        "Keine passenden registrierten Nutzer gefunden.",
+                        "No matching registered users.",
+                    )
                 );
             }
+            let tip_copy = tip_attr(
+                is_de,
+                "Kopiert den vollständigen 64-stelligen Pubkey in die Zwischenablage.",
+                "Copies the full 64-character pubkey to your clipboard.",
+            );
+            let tip_edit = tip_attr(
+                is_de,
+                "Lädt diesen Nutzer in das Formular oben, um Profil, Ablaufdatum, E-Mail oder Notiz zu ändern.",
+                "Loads this user into the form above to edit profile, expiry, email, or note.",
+            );
+            let tip_suspend = tip_attr(
+                is_de,
+                "Pausiert/blockiert den Zugriff sofort (auch Neu-Registrierung mit demselben Key). Gespeicherte Daten werden NICHT gelöscht und du kannst jederzeit wieder freischalten.",
+                "Pauses/blocks access immediately (including self re-registration). Stored data is NOT deleted and you can re-activate anytime.",
+            );
+            let tip_activate = tip_attr(
+                is_de,
+                "Hebt die Sperre sofort auf und stellt den Sync-Zugriff wieder her.",
+                "Lifts the suspension and restores sync access immediately.",
+            );
+            let tip_delete = tip_attr(
+                is_de,
+                "ENDGÜLTIG & UNWIDERRUFLICH: Löscht das Konto sowie alle Backups, Kontaktkarten, Medien und App-Freunde-Einträge. Blinde Sync-Locks bleiben unberührt.",
+                "PERMANENT & IRREVERSIBLE: deletes the account and all stored slots, media blobs, and App Friend entries. Blind Sync-Locks remain untouched.",
+            );
+            let tip_active_badge = tip_attr(
+                is_de,
+                "Normaler Zugriff auf die Postbox.",
+                "Normal postbox access.",
+            );
+            let tip_sus_badge = tip_attr(
+                is_de,
+                "Zugriff gesperrt. Daten bleiben gespeichert; kann über „Freischalten“ wieder aktiviert werden.",
+                "Access blocked. Data is preserved; can be re-enabled via Activate.",
+            );
+            let tip_grace_badge = tip_attr(
+                is_de,
+                "Kulanzfrist: Das bezahlte/befristete Profil ist abgelaufen. Vor dem Rückfall auf das Gratis-Profil läuft eine Übergangsfrist.",
+                "Grace period: time-limited profile expired. A transition window runs before downgrading to the free profile.",
+            );
+            let tip_hybrid_badge = tip_attr(
+                is_de,
+                "Dieser Nutzer ist sowohl registriert als auch als App-Freund eingetragen.",
+                "This user is both registered and listed as an App Friend.",
+            );
+            let tip_hmac = tip_attr(
+                is_de,
+                "Es wird nur ein anonymer Prüfwert (HMAC) zur Begrenzung von Mehrfach-Registrierungen gespeichert — keine Klartext-E-Mail.",
+                "Only an anonymous HMAC hash is stored to enforce per-email limits — no plaintext email.",
+            );
+
             for u in filtered.iter().skip(start).take(PAGE_SIZE) {
                 let short_pk = format_short_pubkey(&u.pubkey);
-                let next_status = if u.status == AccountStatus::Active {
-                    "suspended"
+                let is_active = u.status == AccountStatus::Active;
+                let next_status = if is_active { "suspended" } else { "active" };
+                let status_label = if is_active {
+                    t(is_de, "Sperren", "Suspend")
                 } else {
-                    "active"
+                    t(is_de, "Freischalten", "Activate")
                 };
-                let status_label = if u.status == AccountStatus::Active {
-                    "Suspend"
+                let status_tip = if is_active {
+                    &tip_suspend
                 } else {
-                    "Activate"
+                    &tip_activate
                 };
-                let status_badge = if u.status == AccountStatus::Active {
-                    r#"<span class="badge ok">Active</span>"#
+                let status_confirm = if is_active {
+                    format!(
+                        r#" data-confirm="{}""#,
+                        escape_html(&if is_de {
+                            format!(
+                                "Nutzer {short_pk} sperren? Der Zugriff wird sofort pausiert (gespeicherte Daten bleiben erhalten und die Sperre ist jederzeit rückgängig machbar)."
+                            )
+                        } else {
+                            format!(
+                                "Suspend user {short_pk}? Access is blocked immediately, stored data is preserved, and you can re-activate this account anytime."
+                            )
+                        })
+                    )
                 } else {
-                    r#"<span class="badge err">Suspended</span>"#
+                    String::new()
+                };
+                let status_badge = if is_active {
+                    format!(
+                        r#"<span class="badge ok"{tip_active_badge}>{}</span>"#,
+                        t(is_de, "Aktiv", "Active")
+                    )
+                } else {
+                    format!(
+                        r#"<span class="badge err"{tip_sus_badge}>{}</span>"#,
+                        t(is_de, "Gesperrt", "Suspended")
+                    )
                 };
                 let hybrid_badge = if u.is_admin_member {
-                    r#" <span class="badge info">Hybrid Friend</span>"#
+                    format!(
+                        r#" <span class="badge info"{tip_hybrid_badge}>{}</span>"#,
+                        t(is_de, "Hybrid-Freund", "Hybrid Friend")
+                    )
                 } else {
-                    ""
+                    String::new()
                 };
                 let grace_badge = if u.in_grace_period {
-                    r#" <span class="badge warn">Grace</span>"#
+                    format!(
+                        r#" <span class="badge warn"{tip_grace_badge}>{}</span>"#,
+                        t(is_de, "Kulanzfrist", "Grace")
+                    )
                 } else {
-                    ""
+                    String::new()
                 };
                 let email_info = u
                     .contact_email
@@ -867,7 +1343,9 @@ fn render_users_tab(
                     .map(|e| format!("<br><span class=\"muted\">{}</span>", escape_html(e)))
                     .unwrap_or_else(|| {
                         if u.has_email_hmac {
-                            "<br><span class=\"muted\">email_hmac (Zero-PII)</span>".to_string()
+                            format!(
+                                r#"<br><span class="muted"{tip_hmac}>email_hmac (Zero-PII)</span>"#
+                            )
                         } else {
                             String::new()
                         }
@@ -876,61 +1354,78 @@ fn render_users_tab(
                 let exp_txt = u
                     .valid_until
                     .map(format_utc_timestamp)
-                    .unwrap_or_else(|| "Permanent".to_string());
+                    .unwrap_or_else(|| t(is_de, "Dauerhaft", "Permanent").to_string());
                 let prof_note = if u.effective_profile != u.profile {
                     format!(
-                        "{} (stored: {})",
+                        "{} ({}: {})",
                         escape_html(&u.effective_profile),
+                        t(is_de, "gespeichert", "stored"),
                         escape_html(&u.profile)
                     )
                 } else {
                     escape_html(&u.effective_profile)
+                };
+                let delete_confirm = if is_de {
+                    format!(
+                        "Nutzer {short_pk} sowie ALLE gespeicherten Slots, Medien und App-Freunde-Einträge ENDGÜLTIG löschen?"
+                    )
+                } else {
+                    format!(
+                        "Permanently delete user {short_pk} and all stored slots, media, and app-friend entries?"
+                    )
                 };
                 let _ = write!(
                     body,
                     r#"<tr data-user-row="{pk}">
                     <td>
                       <code title="{pk}">{short_pk}</code>
-                      <button type="button" class="secondary sm" data-copy="{pk}">Copy</button>
+                      <button type="button" class="secondary sm"{tip_copy} data-copy="{pk}">{btn_copy}</button>
                       <div><strong id="lbl-{pk}" data-pubkey="{pk}" data-enc-label="{enc_lbl}"></strong></div>
                       {email_info}
                     </td>
-                    <td>{prof_note}{grace_badge}{hybrid_badge}<br><span class="muted">Expires: {exp_txt}</span><br><span class="muted">Gate: {gate}</span></td>
-                    <td>{used} ({slots} slots, {media} media)<br><span class="muted">Active: {act_ts}</span></td>
+                    <td>{prof_note}{grace_badge}{hybrid_badge}<br><span class="muted">{lbl_exp}: {exp_txt}</span><br><span class="muted">{lbl_gate}: {gate}</span></td>
+                    <td>{used} ({slots} slots, {media} media)<br><span class="muted">{lbl_act}: {act_ts}</span></td>
                     <td>{status_badge}</td>
                     <td>
                       <div class="actions-cell">
-                        <button type="button" class="secondary sm edit-user-btn" data-pk="{pk}" data-prof="{raw_prof}" data-email="{raw_email}">Edit</button>
-                        <form method="POST" action="{admin_base}/users/status" style="margin:0;">
+                        <button type="button" class="secondary sm edit-user-btn"{tip_edit} data-pk="{pk}" data-prof="{raw_prof}" data-email="{raw_email}">{btn_edit}</button>
+                        <form method="POST" action="{admin_base}/users/status" style="margin:0;"{status_confirm}>
                           <input type="hidden" name="csrf" value="{csrf}">
                           <input type="hidden" name="pubkey" value="{pk}">
                           <input type="hidden" name="status" value="{next_status}">
-                          <button type="submit" class="secondary sm">{status_label}</button>
+                          <button type="submit" class="secondary sm"{status_tip}>{status_label}</button>
                         </form>
-                        <form method="POST" action="{admin_base}/users/delete" style="margin:0;" data-confirm="Permanently delete user {short_pk} and all stored slots, media, and app-friend entries?">
+                        <form method="POST" action="{admin_base}/users/delete" style="margin:0;" data-confirm="{delete_confirm}">
                           <input type="hidden" name="csrf" value="{csrf}">
                           <input type="hidden" name="pubkey" value="{pk}">
-                          <button type="submit" class="danger sm">Delete</button>
+                          <button type="submit" class="danger sm"{tip_delete}>{btn_del}</button>
                         </form>
                       </div>
                     </td></tr>"#,
                     pk = escape_html(&u.pubkey),
                     short_pk = escape_html(&short_pk),
+                    btn_copy = t(is_de, "Kopieren", "Copy"),
                     enc_lbl = escape_html(enc_label_attr),
                     email_info = email_info,
                     prof_note = prof_note,
                     grace_badge = grace_badge,
                     hybrid_badge = hybrid_badge,
+                    lbl_exp = t(is_de, "Läuft ab", "Expires"),
                     exp_txt = escape_html(&exp_txt),
+                    lbl_gate = t(is_de, "Weg", "Gate"),
                     gate = escape_html(&u.registration_gate),
                     used = format_bytes(u.used_bytes),
                     slots = u.slot_count,
                     media = u.media_count,
+                    lbl_act = t(is_de, "Aktiv", "Active"),
                     act_ts =
                         escape_html(&format_utc_timestamp(u.last_activity_at.max(u.updated_at))),
                     status_badge = status_badge,
                     raw_prof = escape_html(&u.profile),
                     raw_email = escape_html(u.contact_email.as_deref().unwrap_or("")),
+                    btn_edit = t(is_de, "Bearbeiten", "Edit"),
+                    btn_del = t(is_de, "Löschen", "Delete"),
+                    delete_confirm = escape_html(&delete_confirm),
                     admin_base = escape_html(admin_base),
                     csrf = escape_html(csrf),
                     next_status = next_status,
@@ -950,12 +1445,18 @@ fn render_users_tab(
                 clamped_page,
                 total_pages,
                 total,
+                is_de,
             );
         }
         Err(e) => {
             let _ = write!(
                 body,
-                r#"<div class="alert err">Failed to load registered users: {}</div>"#,
+                r#"<div class="alert err">{}: {}</div>"#,
+                t(
+                    is_de,
+                    "Registrierte Nutzer konnten nicht geladen werden",
+                    "Failed to load registered users",
+                ),
                 escape_html(&sanitize_db_err_for_ui(&e))
             );
         }
@@ -964,7 +1465,25 @@ fn render_users_tab(
 
     // Read-only App Friends section
     if state.config.mode.enable_admin_app {
-        body.push_str(r#"<div class="card"><h2>App Friends (<code>ADMIN_MEMBERS</code> &mdash; Read-Only)</h2><p class="muted">Managed via the HuMoCo App Host Admin panel (<code>PUT ?members</code>). Note: Deleting a hybrid user above also clears their entries here, though the Admin App may re-push them on next sync if still trusted locally.</p>"#);
+        let h_friends = help_icon(
+            is_de,
+            "Freunde werden direkt in deiner Human Money App verwaltet und hier nur angezeigt (read-only). Ein Löschen oben entfernt zwar ihre Einträge hier, die App kann sie beim nächsten Sync aber erneut eintragen, solange sie dort vertraut sind.",
+            "App Friends are managed directly inside your Human Money App and shown here read-only. Deleting a hybrid user above clears their entries here, though the Admin App may re-push them on next sync if still trusted locally.",
+        );
+        let _ = write!(
+            body,
+            r#"<div class="card"><div class="heading-row"><h2>{title}</h2>{h_friends}</div><p class="muted">{desc}</p>"#,
+            title = t(
+                is_de,
+                "App-Freunde (<code>ADMIN_MEMBERS</code> &mdash; nur lesbar)",
+                "App Friends (<code>ADMIN_MEMBERS</code> &mdash; Read-Only)",
+            ),
+            desc = t(
+                is_de,
+                "Verwaltet über das Host-Admin-Panel der HuMoCo-App (<code>PUT ?members</code>). Hinweis: Das Löschen eines Hybrid-Nutzers oben leert seine Einträge hier ebenfalls, die App sendet sie jedoch ggf. neu, solange sie dort freigegeben sind.",
+                "Managed via the HuMoCo App Host Admin panel (<code>PUT ?members</code>). Note: Deleting a hybrid user above also clears their entries here, though the Admin App may re-push them on next sync if still trusted locally.",
+            )
+        );
         match state.db.list_admin_members_summary() {
             Ok(members) => {
                 let m_total = members.len();
@@ -973,27 +1492,75 @@ fn render_users_tab(
                 let m_clamped = m_page.min(m_pages);
                 let m_start = (m_clamped - 1) * PAGE_SIZE;
 
-                body.push_str(r#"<div class="table-wrap"><table><thead><tr><th>Stealth Pubkey</th><th>Channels</th><th>Usage</th><th>Flags</th></tr></thead><tbody>"#);
+                let _ = write!(
+                    body,
+                    r#"<div class="table-wrap"><table><thead><tr><th>{c1}</th><th>{c2}</th><th>{c3}</th><th>{c4}</th></tr></thead><tbody>"#,
+                    c1 = t(is_de, "Stealth-Pubkey", "Stealth Pubkey"),
+                    c2 = t(is_de, "Kanäle", "Channels"),
+                    c3 = t(is_de, "Nutzung", "Usage"),
+                    c4 = t(is_de, "Status-Markierungen", "Flags"),
+                );
                 if members.is_empty() {
-                    body.push_str(r#"<tr><td colspan="4" class="muted">No App Friends configured yet.</td></tr>"#);
+                    let _ = write!(
+                        body,
+                        r#"<tr><td colspan="4" class="muted">{}</td></tr>"#,
+                        t(
+                            is_de,
+                            "Noch keine App-Freunde eingetragen.",
+                            "No App Friends configured yet.",
+                        )
+                    );
                 }
+                let tip_copy = tip_attr(
+                    is_de,
+                    "Kopiert den Stealth-Pubkey in die Zwischenablage.",
+                    "Copies the stealth pubkey to your clipboard.",
+                );
+                let tip_hyb = tip_attr(
+                    is_de,
+                    "Sowohl über die App als Freund freigegeben als auch zusätzlich registriert.",
+                    "Both authorized via the App and registered as an account.",
+                );
+                let tip_sus = tip_attr(
+                    is_de,
+                    "Durch eine Sperre im Bereich „Registrierte Nutzer“ blockiert.",
+                    "Blocked because the matching registered account is suspended.",
+                );
+                let tip_fo = tip_attr(
+                    is_de,
+                    "Nur über die Admin-App als Freund freigegeben (nicht selbst registriert).",
+                    "Authorized solely as an App Friend (not separately registered).",
+                );
                 for m in members.iter().skip(m_start).take(PAGE_SIZE) {
                     let short_pk = format_short_pubkey(&m.pubkey);
                     let mut flags = String::new();
                     if m.is_registered {
-                        flags.push_str(r#"<span class="badge info">Hybrid Registered</span> "#);
+                        let _ = write!(
+                            flags,
+                            r#"<span class="badge info"{tip_hyb}>{}</span> "#,
+                            t(is_de, "Hybrid registriert", "Hybrid Registered")
+                        );
                     }
                     if m.is_suspended {
-                        flags.push_str(r#"<span class="badge err">Suspended (Blocked)</span>"#);
+                        let _ = write!(
+                            flags,
+                            r#"<span class="badge err"{tip_sus}>{}</span>"#,
+                            t(is_de, "Gesperrt (blockiert)", "Suspended (Blocked)")
+                        );
                     }
                     if flags.is_empty() {
-                        flags.push_str(r#"<span class="badge ok">Friend Only</span>"#);
+                        let _ = write!(
+                            flags,
+                            r#"<span class="badge ok"{tip_fo}>{}</span>"#,
+                            t(is_de, "Nur Freund", "Friend Only")
+                        );
                     }
                     let _ = write!(
                         body,
-                        r#"<tr><td><code title="{pk}">{short_pk}</code> <button type="button" class="secondary sm" data-copy="{pk}">Copy</button></td><td><code>{chs}</code></td><td>{used} ({slots} slots, {media} media)</td><td>{flags}</td></tr>"#,
+                        r#"<tr><td><code title="{pk}">{short_pk}</code> <button type="button" class="secondary sm"{tip_copy} data-copy="{pk}">{btn_copy}</button></td><td><code>{chs}</code></td><td>{used} ({slots} slots, {media} media)</td><td>{flags}</td></tr>"#,
                         pk = escape_html(&m.pubkey),
                         short_pk = escape_html(&short_pk),
+                        btn_copy = t(is_de, "Kopieren", "Copy"),
                         chs = escape_html(&m.channels.join(", ")),
                         used = format_bytes(m.used_bytes),
                         slots = m.slot_count,
@@ -1005,35 +1572,51 @@ fn render_users_tab(
                 if m_pages > 1 {
                     let _ = write!(
                         body,
-                        r#"<div class="pager"><span class="muted">Showing {}–{} of {} App Friends (page {} / {})</span><div style="display:flex;gap:.5rem;">"#,
-                        m_start + 1,
-                        (m_start + PAGE_SIZE).min(m_total),
-                        m_total,
-                        m_clamped,
-                        m_pages
+                        r#"<div class="pager"><span class="muted">{summary}</span><div style="display:flex;gap:.5rem;">"#,
+                        summary = if is_de {
+                            format!(
+                                "Zeige {}–{} von {} App-Freunden (Seite {} / {})",
+                                m_start + 1,
+                                (m_start + PAGE_SIZE).min(m_total),
+                                m_total,
+                                m_clamped,
+                                m_pages
+                            )
+                        } else {
+                            format!(
+                                "Showing {}–{} of {} App Friends (page {} / {})",
+                                m_start + 1,
+                                (m_start + PAGE_SIZE).min(m_total),
+                                m_total,
+                                m_clamped,
+                                m_pages
+                            )
+                        }
                     );
                     if m_clamped > 1 {
                         let _ = write!(
                             body,
-                            r#"<a class="btn secondary sm" href="{}?tab=users&q={}&status={}&sort={}&page={}&friends_page={}">Prev Friends</a>"#,
+                            r#"<a class="btn secondary sm" href="{}?tab=users&q={}&status={}&sort={}&page={}&friends_page={}">{}</a>"#,
                             escape_html(admin_base),
                             url_encode(&q.q),
                             url_encode(&q.status),
                             url_encode(&q.sort),
                             q.page.max(1),
-                            m_clamped - 1
+                            m_clamped - 1,
+                            t(is_de, "Vorherige Freunde", "Prev Friends")
                         );
                     }
                     if m_clamped < m_pages {
                         let _ = write!(
                             body,
-                            r#"<a class="btn secondary sm" href="{}?tab=users&q={}&status={}&sort={}&page={}&friends_page={}">Next Friends</a>"#,
+                            r#"<a class="btn secondary sm" href="{}?tab=users&q={}&status={}&sort={}&page={}&friends_page={}">{}</a>"#,
                             escape_html(admin_base),
                             url_encode(&q.q),
                             url_encode(&q.status),
                             url_encode(&q.sort),
                             q.page.max(1),
-                            m_clamped + 1
+                            m_clamped + 1,
+                            t(is_de, "Nächste Freunde", "Next Friends")
                         );
                     }
                     body.push_str("</div></div>");
@@ -1042,7 +1625,12 @@ fn render_users_tab(
             Err(e) => {
                 let _ = write!(
                     body,
-                    r#"<div class="alert err">Failed to load App Friends: {}</div>"#,
+                    r#"<div class="alert err">{}: {}</div>"#,
+                    t(
+                        is_de,
+                        "App-Freunde konnten nicht geladen werden",
+                        "Failed to load App Friends",
+                    ),
                     escape_html(&sanitize_db_err_for_ui(&e))
                 );
             }
@@ -1057,6 +1645,7 @@ fn render_codes_tab(
     csrf: &str,
     q: &AdminPageQuery,
     now: u64,
+    is_de: bool,
     body: &mut String,
 ) {
     let mut profile_opts = String::new();
@@ -1070,56 +1659,136 @@ fn render_codes_tab(
         );
     }
 
-    let _ = write!(
-        body,
-        r#"<div class="card">
-        <h2>Generate Redeem Codes</h2>
-        <form method="POST" action="{admin_base}/codes">
-          <input type="hidden" name="csrf" value="{csrf}">
-          <div class="row">
-            <div>
-              <label for="codeProfile">Profile</label>
-              <select id="codeProfile" name="profile">{profile_opts}</select>
-              <label for="codeCount">Count (1..100)</label>
-              <input id="codeCount" name="count" type="number" min="1" max="100" value="1">
-              <label for="codeDuration">Subscription Duration Days (empty = permanent)</label>
-              <input id="codeDuration" name="duration_days" type="number" min="1" placeholder="365">
-            </div>
-            <div>
-              <label for="codeMaxUses">Max Uses Per Code</label>
-              <input id="codeMaxUses" name="max_uses" type="number" min="1" value="1">
-              <label for="codeExpires">Code Redeemable For N Days (empty = never expires)</label>
-              <input id="codeExpires" name="expires_in_days" type="number" min="1" placeholder="30">
-              <label for="codePrefix">Custom Prefix (optional, e.g. SPRING26)</label>
-              <input id="codePrefix" name="prefix" maxlength="24" placeholder="Optional prefix">
-            </div>
-          </div>
-          <label for="codeNote">Note (optional, max 200 chars)</label>
-          <input id="codeNote" name="note" maxlength="200" placeholder="Optional campaign or order note">
-          <button type="submit">Create Codes</button>
-        </form></div>"#,
-        admin_base = escape_html(admin_base),
-        csrf = escape_html(csrf),
-        profile_opts = profile_opts
+    let h_codes_card = help_icon(
+        is_de,
+        "Einlösecodes schalten ein Nutzerprofil über /register frei (z. B. für Vereinsmitglieder oder bezahlte Abos). Die erzeugten Codes werden einmalig direkt oben angezeigt.",
+        "Redeem codes unlock a profile via /register (e.g. for members or paid plans). Generated codes are shown once in the box above right after creation.",
+    );
+    let h_dur = help_icon(
+        is_de,
+        "Wie lange das NUTZERKONTO nach dem Einlösen auf diesem Profil läuft. Leer = dauerhaft (kein Ablaufdatum).",
+        "How long the USER ACCOUNT keeps this profile after redeeming the code. Empty = permanent (no expiry).",
+    );
+    let h_exp = help_icon(
+        is_de,
+        "Bis wann der CODE selbst noch eingelöst werden kann (z. B. 30 Tage gültiger Aktionscode). Beeinflusst nicht die spätere Laufzeit bereits eingelöster Konten.",
+        "How long the CODE itself remains redeemable (e.g. a 30-day promo code). Does not shorten accounts that already redeemed it.",
+    );
+    let h_max_uses = help_icon(
+        is_de,
+        "1 = Einmal-Code für genau eine Person. Größere Zahl = Gruppen-/Vereins-Code für mehrere Personen.",
+        "1 = single-use personal code. Higher value = shared code that multiple users can redeem.",
+    );
+    let h_prefix = help_icon(
+        is_de,
+        "Optionales Kürzel am Anfang jedes Codes zur besseren Zuordnung (z. B. VEREIN26).",
+        "Optional prefix at the start of each generated code for easier identification (e.g. SPRING26).",
+    );
+    let h_note = help_icon(
+        is_de,
+        "Interne Kampagnen- oder Bestellnotiz. Achtung: Im Gegensatz zu Zero-Knowledge-Nutzernotizen wird diese Notiz im Klartext auf dem Server gespeichert — keine privaten Namen eintragen!",
+        "Internal campaign or order note. Note: unlike Zero-Knowledge user labels, this note is stored in plaintext on the server — avoid personal data.",
+    );
+    let tip_create = tip_attr(
+        is_de,
+        "Erstellt die gewünschte Anzahl Einlösecodes und zeigt sie einmalig zum Kopieren oder Herunterladen an.",
+        "Generates the requested batch of redeem codes and shows them once for copying or downloading.",
     );
 
     let _ = write!(
         body,
         r#"<div class="card">
-        <h2>Redeem Codes</h2>
+        <div class="heading-row"><h2>{heading}</h2>{h_codes_card}</div>
+        <form method="POST" action="{admin_base}/codes">
+          <input type="hidden" name="csrf" value="{csrf}">
+          <div class="row">
+            <div>
+              <label for="codeProfile">{lbl_prof}</label>
+              <select id="codeProfile" name="profile">{profile_opts}</select>
+              <label for="codeCount">{lbl_count}</label>
+              <input id="codeCount" name="count" type="number" min="1" max="100" value="1">
+              <div class="label-row"><label for="codeDuration">{lbl_dur}</label>{h_dur}</div>
+              <input id="codeDuration" name="duration_days" type="number" min="1" placeholder="365">
+            </div>
+            <div>
+              <div class="label-row"><label for="codeMaxUses">{lbl_max}</label>{h_max_uses}</div>
+              <input id="codeMaxUses" name="max_uses" type="number" min="1" value="1">
+              <div class="label-row"><label for="codeExpires">{lbl_exp}</label>{h_exp}</div>
+              <input id="codeExpires" name="expires_in_days" type="number" min="1" placeholder="30">
+              <div class="label-row"><label for="codePrefix">{lbl_prefix}</label>{h_prefix}</div>
+              <input id="codePrefix" name="prefix" maxlength="24" placeholder="{ph_prefix}">
+            </div>
+          </div>
+          <div class="label-row"><label for="codeNote">{lbl_note}</label>{h_note}</div>
+          <input id="codeNote" name="note" maxlength="200" placeholder="{ph_note}">
+          <button type="submit"{tip_create}>{btn_create}</button>
+        </form></div>"#,
+        heading = t(is_de, "Einlösecodes erstellen", "Generate Redeem Codes"),
+        lbl_prof = t(is_de, "Profil", "Profile"),
+        lbl_count = t(is_de, "Anzahl (1..100)", "Count (1..100)"),
+        lbl_dur = t(
+            is_de,
+            "Konto-Laufzeit nach Einlösung (Tage, leer = dauerhaft)",
+            "Account Duration After Redemption (Days, empty = permanent)",
+        ),
+        lbl_max = t(is_de, "Max. Nutzungen pro Code", "Max Uses Per Code"),
+        lbl_exp = t(
+            is_de,
+            "Code einlösbar für (Tage, leer = läuft nie ab)",
+            "Code Redeemable For (Days, empty = never expires)",
+        ),
+        lbl_prefix = t(
+            is_de,
+            "Eigenes Präfix (optional, z. B. VEREIN26)",
+            "Custom Prefix (optional, e.g. SPRING26)",
+        ),
+        ph_prefix = t(is_de, "Optionales Präfix", "Optional prefix"),
+        lbl_note = t(
+            is_de,
+            "Notiz (optional, max. 200 Zeichen, Klartext)",
+            "Note (optional, max 200 chars)",
+        ),
+        ph_note = t(
+            is_de,
+            "Optionale Aktions- oder Bestellnotiz",
+            "Optional campaign or order note",
+        ),
+        btn_create = t(is_de, "Codes erstellen", "Create Codes"),
+        admin_base = escape_html(admin_base),
+        csrf = escape_html(csrf),
+        profile_opts = profile_opts
+    );
+
+    let h_code_status = help_icon(
+        is_de,
+        "• Verfügbar: kann noch eingelöst werden.\n• Aufgebraucht: maximale Nutzungszahl erreicht.\n• Abgelaufen: Einlösefrist überschritten.",
+        "• Available: can still be redeemed.\n• Exhausted: max uses reached.\n• Expired: redemption deadline passed.",
+    );
+
+    let _ = write!(
+        body,
+        r#"<div class="card">
+        <div class="heading-row"><h2>{heading}</h2>{h_code_status}</div>
         <form method="GET" action="{admin_base}" style="display:flex;gap:.5rem;align-items:end;margin-bottom:.75rem;flex-wrap:wrap;">
           <input type="hidden" name="tab" value="codes">
           <div style="min-width:220px;">
-            <label for="codeFilterSelect">Status Filter</label>
+            <label for="codeFilterSelect">{lbl_filter}</label>
             <select id="codeFilterSelect" name="code_filter">
-              <option value="all" {f_all}>All Codes</option>
-              <option value="available" {f_av}>Available</option>
-              <option value="exhausted" {f_exh}>Exhausted</option>
-              <option value="expired" {f_exp}>Expired</option>
+              <option value="all" {f_all}>{opt_all}</option>
+              <option value="available" {f_av}>{opt_av}</option>
+              <option value="exhausted" {f_exh}>{opt_exh}</option>
+              <option value="expired" {f_exp}>{opt_exp}</option>
             </select>
           </div>
-          <button type="submit" class="secondary sm">Apply</button>
+          <button type="submit" class="secondary sm">{btn_apply}</button>
         </form>"#,
+        heading = t(is_de, "Einlösecodes", "Redeem Codes"),
+        lbl_filter = t(is_de, "Status-Filter", "Status Filter"),
+        opt_all = t(is_de, "Alle Codes", "All Codes"),
+        opt_av = t(is_de, "Verfügbar", "Available"),
+        opt_exh = t(is_de, "Aufgebraucht", "Exhausted"),
+        opt_exp = t(is_de, "Abgelaufen", "Expired"),
+        btn_apply = t(is_de, "Anwenden", "Apply"),
         admin_base = escape_html(admin_base),
         f_all = if q.code_filter.is_empty() || q.code_filter == "all" {
             "selected"
@@ -1165,53 +1834,117 @@ fn render_codes_tab(
             let clamped_page = page.min(total_pages);
             let start = (clamped_page - 1) * PAGE_SIZE;
 
-            body.push_str(r#"<div class="table-wrap"><table><thead><tr><th>Code</th><th>Profile &amp; Duration</th><th>Uses</th><th>Status &amp; Expiry</th><th>Note</th><th>Actions</th></tr></thead><tbody>"#);
+            let _ = write!(
+                body,
+                r#"<div class="table-wrap"><table><thead><tr><th>{c1}</th><th>{c2}</th><th>{c3}</th><th>{c4}</th><th>{c5}</th><th>{c6}</th></tr></thead><tbody>"#,
+                c1 = t(is_de, "Code", "Code"),
+                c2 = t(is_de, "Profil &amp; Laufzeit", "Profile &amp; Duration"),
+                c3 = t(is_de, "Nutzungen", "Uses"),
+                c4 = t(is_de, "Status &amp; Ablauf", "Status &amp; Expiry"),
+                c5 = t(is_de, "Notiz", "Note"),
+                c6 = t(is_de, "Aktionen", "Actions"),
+            );
             if filtered.is_empty() {
-                body.push_str(
-                    r#"<tr><td colspan="6" class="muted">No matching redeem codes.</td></tr>"#,
+                let _ = write!(
+                    body,
+                    r#"<tr><td colspan="6" class="muted">{}</td></tr>"#,
+                    t(
+                        is_de,
+                        "Keine passenden Einlösecodes gefunden.",
+                        "No matching redeem codes.",
+                    )
                 );
             }
+            let tip_copy = tip_attr(
+                is_de,
+                "Kopiert diesen Code in die Zwischenablage.",
+                "Copies this code to your clipboard.",
+            );
+            let tip_revoke = tip_attr(
+                is_de,
+                "Löscht diesen Code dauerhaft, sodass offene Nutzungen nicht mehr eingelöst werden können. Nutzer, die den Code bereits eingelöst haben, behalten ihr Konto.",
+                "Permanently deletes this code so remaining uses can no longer be redeemed. Users who already redeemed it keep their accounts.",
+            );
             for c in filtered.iter().skip(start).take(PAGE_SIZE) {
                 let is_expired = c.expires_at.is_some_and(|exp| now > exp);
                 let is_exhausted = c.used_count >= c.max_uses;
                 let st_badge = if is_expired {
-                    r#"<span class="badge warn">Expired</span>"#
+                    format!(
+                        r#"<span class="badge warn"{tip}>{}</span>"#,
+                        t(is_de, "Abgelaufen", "Expired"),
+                        tip = tip_attr(
+                            is_de,
+                            "Einlösefrist abgelaufen — nicht mehr einlösbar.",
+                            "Redemption window elapsed — no longer usable."
+                        )
+                    )
                 } else if is_exhausted {
-                    r#"<span class="badge err">Exhausted</span>"#
+                    format!(
+                        r#"<span class="badge err"{tip}>{}</span>"#,
+                        t(is_de, "Aufgebraucht", "Exhausted"),
+                        tip = tip_attr(
+                            is_de,
+                            "Maximale Nutzungszahl erreicht.",
+                            "Maximum number of uses reached."
+                        )
+                    )
                 } else {
-                    r#"<span class="badge ok">Available</span>"#
+                    format!(
+                        r#"<span class="badge ok"{tip}>{}</span>"#,
+                        t(is_de, "Verfügbar", "Available"),
+                        tip = tip_attr(
+                            is_de,
+                            "Kann noch über /register eingelöst werden.",
+                            "Can still be redeemed on /register."
+                        )
+                    )
                 };
                 let dur_txt = c
                     .duration_days
                     .map(|d| format!("{}d", d))
-                    .unwrap_or_else(|| "permanent".to_string());
+                    .unwrap_or_else(|| t(is_de, "dauerhaft", "permanent").to_string());
                 let exp_txt = c
                     .expires_at
                     .map(format_utc_timestamp)
-                    .unwrap_or_else(|| "Never".to_string());
+                    .unwrap_or_else(|| t(is_de, "Nie", "Never").to_string());
+                let revoke_confirm = if is_de {
+                    format!(
+                        "Einlösecode {} widerrufen und dauerhaft löschen? Bereits eingelöste Konten bleiben bestehen.",
+                        c.code
+                    )
+                } else {
+                    format!(
+                        "Revoke and permanently delete redeem code {}? Already redeemed accounts stay intact.",
+                        c.code
+                    )
+                };
                 let _ = write!(
                     body,
                     r#"<tr>
-                    <td><code>{code}</code> <button type="button" class="secondary sm" data-copy="{code}">Copy</button></td>
+                    <td><code>{code}</code> <button type="button" class="secondary sm"{tip_copy} data-copy="{code}">{btn_copy}</button></td>
                     <td>{prof} ({dur})</td>
                     <td>{used}/{max}</td>
-                    <td>{st_badge}<br><span class="muted">Expires: {exp}</span></td>
+                    <td>{st_badge}<br><span class="muted">{lbl_exp}: {exp}</span></td>
                     <td>{note}</td>
                     <td>
-                      <form method="POST" action="{admin_base}/codes/delete" style="margin:0;" data-confirm="Revoke and permanently delete redeem code {code}?">
+                      <form method="POST" action="{admin_base}/codes/delete" style="margin:0;" data-confirm="{revoke_confirm}">
                         <input type="hidden" name="csrf" value="{csrf}">
                         <input type="hidden" name="code" value="{code}">
-                        <button type="submit" class="danger sm">Revoke</button>
+                        <button type="submit" class="danger sm"{tip_revoke}>{btn_revoke}</button>
                       </form>
                     </td></tr>"#,
                     code = escape_html(&c.code),
+                    btn_copy = t(is_de, "Kopieren", "Copy"),
                     prof = escape_html(&c.profile),
                     dur = dur_txt,
                     used = c.used_count,
                     max = c.max_uses,
                     st_badge = st_badge,
+                    lbl_exp = t(is_de, "Gültig bis", "Expires"),
                     exp = escape_html(&exp_txt),
                     note = escape_html(c.note.as_deref().unwrap_or("")),
+                    revoke_confirm = escape_html(&revoke_confirm),
+                    btn_revoke = t(is_de, "Widerrufen", "Revoke"),
                     admin_base = escape_html(admin_base),
                     csrf = escape_html(csrf)
                 );
@@ -1224,12 +1957,18 @@ fn render_codes_tab(
                 clamped_page,
                 total_pages,
                 total,
+                is_de,
             );
         }
         Err(e) => {
             let _ = write!(
                 body,
-                r#"<div class="alert err">Failed to load redeem codes: {}</div>"#,
+                r#"<div class="alert err">{}: {}</div>"#,
+                t(
+                    is_de,
+                    "Einlösecodes konnten nicht geladen werden",
+                    "Failed to load redeem codes",
+                ),
                 escape_html(&sanitize_db_err_for_ui(&e))
             );
         }
@@ -1237,14 +1976,46 @@ fn render_codes_tab(
     body.push_str("</div>");
 }
 
-fn render_audit_tab(state: &AppState, body: &mut String) {
-    body.push_str(r#"<div class="card"><h2>Zero-PII Audit &amp; Maintenance Log (Latest 100)</h2><p class="muted">Records authenticated operator changes and non-empty maintenance runs without storing PII, plaintext labels, or secrets.</p>"#);
+fn render_audit_tab(state: &AppState, is_de: bool, body: &mut String) {
+    let h_audit = help_icon(
+        is_de,
+        "Häufige Aktionscodes:\n• login = Admin-Anmeldung\n• user_profile = Nutzer angelegt/geändert\n• user_status = gesperrt/freigeschaltet\n• user_delete = Konto gelöscht\n• codes_create / code_revoke = Codes erstellt/widerrufen\n• lock_selftest / lock_gc = Selbsttest / Lock-Bereinigung\n• maintenance = automatische oder manuelle Wartung\n• test_notification = Test-Benachrichtigung\n• labels_reencrypt = Notizen neu verschlüsselt",
+        "Common action codes:\n• login = admin sign-in\n• user_profile = user created/updated\n• user_status = suspended/activated\n• user_delete = account deleted\n• codes_create / code_revoke = codes created/revoked\n• lock_selftest / lock_gc = selftest / lock cleanup\n• maintenance = automatic or manual maintenance\n• test_notification = test alert sent\n• labels_reencrypt = labels re-encrypted",
+    );
+    let _ = write!(
+        body,
+        r#"<div class="card"><div class="heading-row"><h2>{title}</h2>{h_audit}</div><p class="muted">{desc}</p>"#,
+        title = t(
+            is_de,
+            "Zero-PII-Prüf- &amp; Wartungsprotokoll (letzte 100)",
+            "Zero-PII Audit &amp; Maintenance Log (Latest 100)",
+        ),
+        desc = t(
+            is_de,
+            "Zeichnet angemeldete Admin-Änderungen und Wartungsläufe auf, ohne personenbezogene Daten, Klartext-Notizen oder Geheimnisse zu speichern.",
+            "Records authenticated operator changes and non-empty maintenance runs without storing PII, plaintext labels, or secrets.",
+        ),
+    );
     match state.db.list_audit_log() {
         Ok(entries) => {
-            body.push_str(r#"<div class="table-wrap"><table><thead><tr><th>Time (UTC)</th><th>Actor</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead><tbody>"#);
+            let _ = write!(
+                body,
+                r#"<div class="table-wrap"><table><thead><tr><th>{c1}</th><th>{c2}</th><th>{c3}</th><th>{c4}</th><th>{c5}</th></tr></thead><tbody>"#,
+                c1 = t(is_de, "Zeit (UTC)", "Time (UTC)"),
+                c2 = t(is_de, "Akteur", "Actor"),
+                c3 = t(is_de, "Aktion", "Action"),
+                c4 = t(is_de, "Ziel", "Target"),
+                c5 = t(is_de, "Detail", "Detail"),
+            );
             if entries.is_empty() {
-                body.push_str(
-                    r#"<tr><td colspan="5" class="muted">No audit events recorded yet.</td></tr>"#,
+                let _ = write!(
+                    body,
+                    r#"<tr><td colspan="5" class="muted">{}</td></tr>"#,
+                    t(
+                        is_de,
+                        "Noch keine Protokolleinträge vorhanden.",
+                        "No audit events recorded yet.",
+                    )
                 );
             }
             for e in entries {
@@ -1263,7 +2034,12 @@ fn render_audit_tab(state: &AppState, body: &mut String) {
         Err(e) => {
             let _ = write!(
                 body,
-                r#"<div class="alert err">Failed to load audit log: {}</div>"#,
+                r#"<div class="alert err">{}: {}</div>"#,
+                t(
+                    is_de,
+                    "Prüfprotokoll konnte nicht geladen werden",
+                    "Failed to load audit log",
+                ),
                 escape_html(&sanitize_db_err_for_ui(&e))
             );
         }
@@ -1278,24 +2054,32 @@ fn render_pagination(
     page: usize,
     total_pages: usize,
     total_items: usize,
+    is_de: bool,
 ) {
+    let summary = if is_de {
+        format!("Seite {page} von {total_pages} ({total_items} Einträge)")
+    } else {
+        format!("Showing page {page} of {total_pages} ({total_items} item(s))")
+    };
     let _ = write!(
         body,
         r#"<div style="display:flex;justify-content:space-between;align-items:center;margin-top:.75rem;flex-wrap:wrap;gap:.5rem;">
-          <span class="muted">Showing page {page} of {total_pages} ({total_items} item(s))</span>
+          <span class="muted">{summary}</span>
           <div class="actions-cell">"#
     );
     if page > 1 {
         let _ = write!(
             body,
-            r#"<a class="btn secondary sm" href="{admin_base}?{base_query}&page={prev}">Previous</a>"#,
+            r#"<a class="btn secondary sm" href="{admin_base}?{base_query}&page={prev}">{}</a>"#,
+            t(is_de, "Zurück", "Previous"),
             prev = page - 1
         );
     }
     if page < total_pages {
         let _ = write!(
             body,
-            r#"<a class="btn secondary sm" href="{admin_base}?{base_query}&page={next}">Next</a>"#,
+            r#"<a class="btn secondary sm" href="{admin_base}?{base_query}&page={next}">{}</a>"#,
+            t(is_de, "Weiter", "Next"),
             next = page + 1
         );
     }
@@ -1441,11 +2225,17 @@ async fn admin_user_profile_submit(
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
+    let is_de = resolve_admin_lang(None, &headers);
     let Some(pk) = normalize_pubkey_hex(&form.pubkey) else {
         state.rate_limiter.set_admin_flash(
             &sid,
             true,
-            "Invalid pubkey format (expected 64 hex chars).".to_string(),
+            t(
+                is_de,
+                "Ungültiges Pubkey-Format (64 Hex-Zeichen erwartet).",
+                "Invalid pubkey format (expected 64 hex chars).",
+            )
+            .to_string(),
             Vec::new(),
         );
         return admin_tab_redirect(&state.config, "users");
@@ -1496,11 +2286,19 @@ async fn admin_user_profile_submit(
             state.rate_limiter.set_admin_flash(
                 &sid,
                 false,
-                format!(
-                    "Saved user {} on profile {}.",
-                    format_short_pubkey(&pk),
-                    form.profile.trim()
-                ),
+                if is_de {
+                    format!(
+                        "Nutzer {} mit Profil {} gespeichert.",
+                        format_short_pubkey(&pk),
+                        form.profile.trim()
+                    )
+                } else {
+                    format!(
+                        "Saved user {} on profile {}.",
+                        format_short_pubkey(&pk),
+                        form.profile.trim()
+                    )
+                },
                 Vec::new(),
             );
         }
@@ -1529,10 +2327,14 @@ async fn admin_user_status_submit(
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
+    let is_de = resolve_admin_lang(None, &headers);
     let Some(pk) = normalize_pubkey_hex(&form.pubkey) else {
-        state
-            .rate_limiter
-            .set_admin_flash(&sid, true, "Invalid pubkey.".to_string(), Vec::new());
+        state.rate_limiter.set_admin_flash(
+            &sid,
+            true,
+            t(is_de, "Ungültiger Pubkey.", "Invalid pubkey.").to_string(),
+            Vec::new(),
+        );
         return admin_tab_redirect(&state.config, "users");
     };
     let st = match form.status.as_str() {
@@ -1542,7 +2344,7 @@ async fn admin_user_status_submit(
             state.rate_limiter.set_admin_flash(
                 &sid,
                 true,
-                "Invalid status.".to_string(),
+                t(is_de, "Ungültiger Status.", "Invalid status.").to_string(),
                 Vec::new(),
             );
             return admin_tab_redirect(&state.config, "users");
@@ -1558,14 +2360,30 @@ async fn admin_user_status_submit(
                 &format!("status={:?}", st),
                 now,
             );
+            let status_txt = match st {
+                AccountStatus::Active => t(is_de, "aktiv (freigeschaltet)", "active"),
+                AccountStatus::Suspended => t(
+                    is_de,
+                    "gesperrt (Daten bleiben erhalten, jederzeit umkehrbar)",
+                    "suspended (data preserved, reversible)",
+                ),
+            };
             state.rate_limiter.set_admin_flash(
                 &sid,
                 false,
-                format!(
-                    "Updated user {} status to {:?}.",
-                    format_short_pubkey(&pk),
-                    st
-                ),
+                if is_de {
+                    format!(
+                        "Status von Nutzer {} geändert zu: {}.",
+                        format_short_pubkey(&pk),
+                        status_txt
+                    )
+                } else {
+                    format!(
+                        "Updated user {} status to {}.",
+                        format_short_pubkey(&pk),
+                        status_txt
+                    )
+                },
                 Vec::new(),
             );
         }
@@ -1593,10 +2411,14 @@ async fn admin_user_delete_submit(
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
+    let is_de = resolve_admin_lang(None, &headers);
     let Some(pk) = normalize_pubkey_hex(&form.pubkey) else {
-        state
-            .rate_limiter
-            .set_admin_flash(&sid, true, "Invalid pubkey.".to_string(), Vec::new());
+        state.rate_limiter.set_admin_flash(
+            &sid,
+            true,
+            t(is_de, "Ungültiger Pubkey.", "Invalid pubkey.").to_string(),
+            Vec::new(),
+        );
         return admin_tab_redirect(&state.config, "users");
     };
     match state.db.delete_account_as_admin(&pk) {
@@ -1612,23 +2434,40 @@ async fn admin_user_delete_submit(
                 unix_now(),
             );
             let extra = if outcome.deleted_admin_members > 0 {
-                format!(
-                    " Removed {} App Friend entry/entries (note: the Admin App may re-push if still trusted locally).",
-                    outcome.deleted_admin_members
-                )
+                if is_de {
+                    format!(
+                        " {} App-Freunde-Eintrag/-Einträge entfernt (Hinweis: Die Admin-App übermittelt sie ggf. neu, solange sie dort vertraut sind).",
+                        outcome.deleted_admin_members
+                    )
+                } else {
+                    format!(
+                        " Removed {} App Friend entry/entries (note: the Admin App may re-push if still trusted locally).",
+                        outcome.deleted_admin_members
+                    )
+                }
             } else {
                 String::new()
             };
             state.rate_limiter.set_admin_flash(
                 &sid,
                 false,
-                format!(
-                    "Deleted user {} ({} slot(s), {} media blob(s)).{}",
-                    format_short_pubkey(&pk),
-                    outcome.deleted_slots,
-                    outcome.deleted_media,
-                    extra
-                ),
+                if is_de {
+                    format!(
+                        "Nutzer {} endgültig gelöscht ({} Slot(s), {} Medien-Blob(s)).{}",
+                        format_short_pubkey(&pk),
+                        outcome.deleted_slots,
+                        outcome.deleted_media,
+                        extra
+                    )
+                } else {
+                    format!(
+                        "Deleted user {} ({} slot(s), {} media blob(s)).{}",
+                        format_short_pubkey(&pk),
+                        outcome.deleted_slots,
+                        outcome.deleted_media,
+                        extra
+                    )
+                },
                 Vec::new(),
             );
         }
@@ -1658,10 +2497,14 @@ async fn admin_user_label_submit(
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
+    let is_de = resolve_admin_lang(None, &headers);
     let Some(pk) = normalize_pubkey_hex(&form.pubkey) else {
-        state
-            .rate_limiter
-            .set_admin_flash(&sid, true, "Invalid pubkey.".to_string(), Vec::new());
+        state.rate_limiter.set_admin_flash(
+            &sid,
+            true,
+            t(is_de, "Ungültiger Pubkey.", "Invalid pubkey.").to_string(),
+            Vec::new(),
+        );
         return admin_tab_redirect(&state.config, "users");
     };
     let lbl = Some(form.encrypted_admin_label.as_str()).filter(|s| !s.trim().is_empty());
@@ -1678,7 +2521,14 @@ async fn admin_user_label_submit(
             state.rate_limiter.set_admin_flash(
                 &sid,
                 false,
-                format!("Updated encrypted label for {}.", format_short_pubkey(&pk)),
+                if is_de {
+                    format!(
+                        "Verschlüsselte Notiz für {} aktualisiert.",
+                        format_short_pubkey(&pk)
+                    )
+                } else {
+                    format!("Updated encrypted label for {}.", format_short_pubkey(&pk))
+                },
                 Vec::new(),
             );
         }
@@ -1712,13 +2562,19 @@ async fn admin_users_reencrypt_submit(
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
+    let is_de = resolve_admin_lang(None, &headers);
     let items: Vec<ReencryptItem> = match serde_json::from_str(&form.items_json) {
         Ok(v) => v,
         Err(_) => {
             state.rate_limiter.set_admin_flash(
                 &sid,
                 true,
-                "Invalid re-encryption payload.".to_string(),
+                t(
+                    is_de,
+                    "Ungültige Daten zum Neu-Verschlüsseln.",
+                    "Invalid re-encryption payload.",
+                )
+                .to_string(),
                 Vec::new(),
             );
             return admin_tab_redirect(&state.config, "users");
@@ -1751,10 +2607,17 @@ async fn admin_users_reencrypt_submit(
     state.rate_limiter.set_admin_flash(
         &sid,
         false,
-        format!(
-            "Re-encrypted {} user label(s) to the current operator token.",
-            updated
-        ),
+        if is_de {
+            format!(
+                "{} Nutzer-Notiz(en) mit dem aktuellen Admin-Token neu verschlüsselt.",
+                updated
+            )
+        } else {
+            format!(
+                "Re-encrypted {} user label(s) to the current operator token.",
+                updated
+            )
+        },
         Vec::new(),
     );
     admin_tab_redirect(&state.config, "users")
@@ -1787,6 +2650,7 @@ async fn admin_create_code_submit(
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
+    let is_de = resolve_admin_lang(None, &headers);
     let count = match form.count.trim() {
         "" => 1usize,
         raw => match raw.parse::<usize>() {
@@ -1795,7 +2659,12 @@ async fn admin_create_code_submit(
                 state.rate_limiter.set_admin_flash(
                     &sid,
                     true,
-                    "Code count must be between 1 and 100.".to_string(),
+                    t(
+                        is_de,
+                        "Die Anzahl der Codes muss zwischen 1 und 100 liegen.",
+                        "Code count must be between 1 and 100.",
+                    )
+                    .to_string(),
                     Vec::new(),
                 );
                 return admin_tab_redirect(&state.config, "codes");
@@ -1810,7 +2679,12 @@ async fn admin_create_code_submit(
                 state.rate_limiter.set_admin_flash(
                     &sid,
                     true,
-                    "Max uses must be >= 1.".to_string(),
+                    t(
+                        is_de,
+                        "Max. Nutzungen muss mindestens 1 sein.",
+                        "Max uses must be >= 1.",
+                    )
+                    .to_string(),
                     Vec::new(),
                 );
                 return admin_tab_redirect(&state.config, "codes");
@@ -1861,7 +2735,11 @@ async fn admin_create_code_submit(
             state.rate_limiter.set_admin_flash(
                 &sid,
                 false,
-                format!("Created {} redeem code(s).", codes.len()),
+                if is_de {
+                    format!("{} Einlösecode(s) erstellt.", codes.len())
+                } else {
+                    format!("Created {} redeem code(s).", codes.len())
+                },
                 codes,
             );
         }
@@ -1889,6 +2767,7 @@ async fn admin_delete_code_submit(
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
+    let is_de = resolve_admin_lang(None, &headers);
     match state.db.delete_redeem_code(&form.code) {
         Ok(true) => {
             let _ = state.db.append_audit_log(
@@ -1901,7 +2780,11 @@ async fn admin_delete_code_submit(
             state.rate_limiter.set_admin_flash(
                 &sid,
                 false,
-                format!("Revoked code {}.", form.code.trim()),
+                if is_de {
+                    format!("Code {} widerrufen.", form.code.trim())
+                } else {
+                    format!("Revoked code {}.", form.code.trim())
+                },
                 Vec::new(),
             );
         }
@@ -1909,7 +2792,12 @@ async fn admin_delete_code_submit(
             state.rate_limiter.set_admin_flash(
                 &sid,
                 true,
-                "Redeem code not found.".to_string(),
+                t(
+                    is_de,
+                    "Einlösecode nicht gefunden.",
+                    "Redeem code not found.",
+                )
+                .to_string(),
                 Vec::new(),
             );
         }
@@ -1931,11 +2819,17 @@ async fn admin_lock_selftest_submit(
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
+    let is_de = resolve_admin_lang(None, &headers);
     if !state.config.lock.enabled {
         state.rate_limiter.set_admin_flash(
             &sid,
             true,
-            "Sync-Lock service is disabled.".to_string(),
+            t(
+                is_de,
+                "Sync-Lock-Dienst ist deaktiviert.",
+                "Sync-Lock service is disabled.",
+            )
+            .to_string(),
             Vec::new(),
         );
         return admin_tab_redirect(&state.config, "overview");
@@ -1955,10 +2849,17 @@ async fn admin_lock_selftest_submit(
             state.rate_limiter.set_admin_flash(
                 &sid,
                 !report.all_passed,
-                format!(
-                    "Sync-Lock selftest completed: all_passed={}.",
-                    report.all_passed
-                ),
+                if is_de {
+                    format!(
+                        "Sync-Lock-Selbsttest abgeschlossen: alle bestanden = {}.",
+                        if report.all_passed { "ja" } else { "nein" }
+                    )
+                } else {
+                    format!(
+                        "Sync-Lock selftest completed: all_passed={}.",
+                        report.all_passed
+                    )
+                },
                 Vec::new(),
             );
         }
@@ -1988,6 +2889,7 @@ async fn admin_lock_gc_submit(
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
+    let is_de = resolve_admin_lang(None, &headers);
     let now = unix_now();
     let st = state.clone();
     let res = tokio::task::spawn_blocking(move || st.db.run_lock_gc(now)).await;
@@ -2003,10 +2905,17 @@ async fn admin_lock_gc_submit(
             state.rate_limiter.set_admin_flash(
                 &sid,
                 false,
-                format!(
-                    "Sync-Lock GC completed: {} bucket(s), {} entry/entries purged.",
-                    purged_buckets, purged_entries
-                ),
+                if is_de {
+                    format!(
+                        "Lock-Bereinigung (GC) abgeschlossen: {} Bereich(e), {} Eintrag/Einträge entfernt.",
+                        purged_buckets, purged_entries
+                    )
+                } else {
+                    format!(
+                        "Sync-Lock GC completed: {} bucket(s), {} entry/entries purged.",
+                        purged_buckets, purged_entries
+                    )
+                },
                 Vec::new(),
             );
         }
@@ -2019,7 +2928,12 @@ async fn admin_lock_gc_submit(
             state.rate_limiter.set_admin_flash(
                 &sid,
                 true,
-                "Lock GC task failed.".to_string(),
+                t(
+                    is_de,
+                    "Lock-Bereinigung fehlgeschlagen.",
+                    "Lock GC task failed.",
+                )
+                .to_string(),
                 Vec::new(),
             );
         }
@@ -2036,6 +2950,7 @@ async fn admin_maintenance_run_submit(
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
+    let is_de = resolve_admin_lang(None, &headers);
     let now = unix_now();
     let st = state.clone();
     let res = tokio::task::spawn_blocking(move || st.run_maintenance_tracked(now)).await;
@@ -2044,7 +2959,11 @@ async fn admin_maintenance_run_submit(
             state.rate_limiter.set_admin_flash(
                 &sid,
                 false,
-                format!("Maintenance completed: {}.", report.summary()),
+                if is_de {
+                    format!("Wartung abgeschlossen: {}.", report.summary())
+                } else {
+                    format!("Maintenance completed: {}.", report.summary())
+                },
                 Vec::new(),
             );
         }
@@ -2057,7 +2976,7 @@ async fn admin_maintenance_run_submit(
             state.rate_limiter.set_admin_flash(
                 &sid,
                 true,
-                "Maintenance task failed.".to_string(),
+                t(is_de, "Wartung fehlgeschlagen.", "Maintenance task failed.").to_string(),
                 Vec::new(),
             );
         }
@@ -2074,37 +2993,75 @@ async fn admin_updates_check_submit(
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
+    let is_de = resolve_admin_lang(None, &headers);
     let outcome = crate::update::run_update_check_pass(&state, unix_now(), true).await;
     let (is_err, msg) = match outcome {
         crate::update::UpdateCheckOutcome::Disabled => (
             true,
-            "Update checks are disabled in config.toml ([updates] enabled = false).".to_string(),
+            t(
+                is_de,
+                "Update-Prüfungen sind in config.toml deaktiviert ([updates] enabled = false).",
+                "Update checks are disabled in config.toml ([updates] enabled = false).",
+            )
+            .to_string(),
         ),
-        crate::update::UpdateCheckOutcome::SkippedInterval => {
-            (false, "Update check skipped.".to_string())
-        }
+        crate::update::UpdateCheckOutcome::SkippedInterval => (
+            false,
+            t(
+                is_de,
+                "Update-Prüfung übersprungen.",
+                "Update check skipped.",
+            )
+            .to_string(),
+        ),
         crate::update::UpdateCheckOutcome::CooldownActive { retry_after_secs } => (
             true,
-            format!(
-                "Please wait {}s before checking for updates again.",
-                retry_after_secs
-            ),
+            if is_de {
+                format!(
+                    "Bitte warte {}s vor der nächsten manuellen Update-Prüfung.",
+                    retry_after_secs
+                )
+            } else {
+                format!(
+                    "Please wait {}s before checking for updates again.",
+                    retry_after_secs
+                )
+            },
         ),
         crate::update::UpdateCheckOutcome::Updated { summary } => (
             false,
-            format!(
-                "Verified {}update available: v{} (installed: v{}).",
-                if summary.security { "security " } else { "" },
-                summary.version,
-                env!("CARGO_PKG_VERSION")
-            ),
+            if is_de {
+                format!(
+                    "Geprüftes {}Update verfügbar: v{} (installiert: v{}).",
+                    if summary.security { "Sicherheits-" } else { "" },
+                    summary.version,
+                    env!("CARGO_PKG_VERSION")
+                )
+            } else {
+                format!(
+                    "Verified {}update available: v{} (installed: v{}).",
+                    if summary.security { "security " } else { "" },
+                    summary.version,
+                    env!("CARGO_PKG_VERSION")
+                )
+            },
         ),
-        crate::update::UpdateCheckOutcome::UpToDate { version } => {
-            (false, format!("Server is up to date (v{}).", version))
-        }
-        crate::update::UpdateCheckOutcome::Failed { error } => {
-            (true, format!("Update check failed: {}", error))
-        }
+        crate::update::UpdateCheckOutcome::UpToDate { version } => (
+            false,
+            if is_de {
+                format!("Server ist aktuell (v{}).", version)
+            } else {
+                format!("Server is up to date (v{}).", version)
+            },
+        ),
+        crate::update::UpdateCheckOutcome::Failed { error } => (
+            true,
+            if is_de {
+                format!("Update-Prüfung fehlgeschlagen: {}", error)
+            } else {
+                format!("Update check failed: {}", error)
+            },
+        ),
     };
     state
         .rate_limiter
@@ -2121,11 +3078,17 @@ async fn admin_notifications_test_submit(
     let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
         return admin_redirect(&format!("{}?e=expired", base));
     };
+    let is_de = resolve_admin_lang(None, &headers);
     if !state.config.notifications.enabled {
         state.rate_limiter.set_admin_flash(
             &sid,
             true,
-            "Notifications are disabled in config.toml.".to_string(),
+            t(
+                is_de,
+                "Benachrichtigungen sind in config.toml deaktiviert.",
+                "Notifications are disabled in config.toml.",
+            )
+            .to_string(),
             Vec::new(),
         );
         return admin_tab_redirect(&state.config, "overview");
@@ -2142,7 +3105,11 @@ async fn admin_notifications_test_submit(
             state.rate_limiter.set_admin_flash(
                 &sid,
                 false,
-                format!("Test notification: {}", detail),
+                if is_de {
+                    format!("Test-Benachrichtigung: {}", detail)
+                } else {
+                    format!("Test notification: {}", detail)
+                },
                 Vec::new(),
             );
         }
@@ -2150,7 +3117,11 @@ async fn admin_notifications_test_submit(
             state.rate_limiter.set_admin_flash(
                 &sid,
                 true,
-                format!("Test notification failed: {}", err),
+                if is_de {
+                    format!("Test-Benachrichtigung fehlgeschlagen: {}", err)
+                } else {
+                    format!("Test notification failed: {}", err)
+                },
                 Vec::new(),
             );
         }
