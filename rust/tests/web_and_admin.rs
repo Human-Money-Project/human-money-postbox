@@ -2742,9 +2742,14 @@ async fn test_admin_ui_default_en_auto_de_and_csp_clean_tooltips() {
     );
     let en_html = en_resp.text().await.unwrap();
     assert!(en_html.contains("<html lang=\"en\">"));
+    assert!(en_html.contains("Storage &amp; Server Overview"));
+    assert!(en_html.contains("System, Maintenance &amp; Security Counters"));
     assert!(en_html.contains("class=\"help-btn\""));
     assert!(en_html.contains("data-tip="));
     assert!(en_html.contains("id='admTip'"));
+    assert!(en_html.contains("<span class=\"tip-wrap\" data-tip="));
+    assert!(en_html.contains("<th>Channel <button type=\"button\" class=\"help-btn\""));
+    assert!(!en_html.contains("?</button> <button type=\"button\" class=\"help-btn\""));
     assert!(!en_html.contains("onclick="));
     assert!(!en_html.contains("onmouseover="));
 
@@ -2761,6 +2766,8 @@ async fn test_admin_ui_default_en_auto_de_and_csp_clean_tooltips() {
         .await
         .unwrap();
     assert!(de_auto_html.contains("<html lang=\"de\">"));
+    assert!(de_auto_html.contains("Speicher &amp; Server-Übersicht"));
+    assert!(de_auto_html.contains("System, Wartung &amp; Sicherheitszähler"));
     assert!(de_auto_html.contains("Übersicht &amp; Sperren"));
     assert!(de_auto_html.contains("Wartung jetzt starten"));
     assert!(de_auto_html.contains("Einlösecodes"));

@@ -1901,7 +1901,17 @@ fn render_codes_tab(
                 };
                 let dur_txt = c
                     .duration_days
-                    .map(|d| format!("{}d", d))
+                    .map(|d| {
+                        if is_de {
+                            if d == 1 {
+                                "1 Tag".to_string()
+                            } else {
+                                format!("{} Tage", d)
+                            }
+                        } else {
+                            format!("{}d", d)
+                        }
+                    })
                     .unwrap_or_else(|| t(is_de, "dauerhaft", "permanent").to_string());
                 let exp_txt = c
                     .expires_at

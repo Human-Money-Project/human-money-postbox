@@ -268,7 +268,10 @@ pub(crate) fn layout_html_with_lang(
   .heading-row h2, .heading-row h3 {{ margin:0; }}
   .help-btn {{ display:inline-flex; align-items:center; justify-content:center; width:19px; height:19px; min-height:19px; padding:0; margin:0 0 0 .2rem; border-radius:999px; border:1px solid var(--border); background:#0b1220; color:var(--muted); font-size:.75rem; font-weight:700; line-height:1; cursor:help; vertical-align:middle; flex-shrink:0; }}
   .help-btn:hover, .help-btn:focus-visible, .help-btn[aria-expanded="true"] {{ border-color:var(--acc); color:var(--acc); }}
-  .badge[data-tip] {{ cursor:help; }}
+  .badge[data-tip], .muted[data-tip], .tip-wrap[data-tip] {{ cursor:help; }}
+  .muted[data-tip] {{ text-decoration:underline dotted; }}
+  .tip-wrap {{ display:inline-block; }}
+  .tip-wrap > button:disabled {{ pointer-events:none; }}
   #admTip {{ position:fixed; z-index:9999; max-width:min(340px, calc(100vw - 24px)); background:#0b1220; color:var(--text); border:1px solid var(--acc); border-radius:10px; padding:.6rem .75rem; font-size:.82rem; line-height:1.45; box-shadow:0 10px 28px rgba(0,0,0,.55); pointer-events:none; white-space:pre-line; }}
   .lang-switch {{ display:inline-flex; align-items:center; gap:.3rem; font-size:.85rem; }}
   .lang-switch a {{ color:var(--muted); text-decoration:none; padding:.2rem .45rem; border-radius:6px; border:1px solid transparent; }}

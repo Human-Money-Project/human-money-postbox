@@ -29,13 +29,18 @@ fn channel_explanation(ch: &str, is_de: bool) -> &'static str {
     match ch {
         "card" => t(
             is_de,
-            "Verschlüsselte Kontaktkarten und Profilinformationen.",
-            "Encrypted contact cards and profile details.",
+            "Verschlüsselte Kontaktkarten, Profilinformationen und öffentliche Angebote.",
+            "Encrypted contact cards, profile details, and public offers.",
         ),
         "card_delta" => t(
             is_de,
             "Kleine Differenz-Updates für Kontaktkarten.",
             "Small incremental updates for contact cards.",
+        ),
+        "wot" => t(
+            is_de,
+            "Verschlüsselte Vertrauensbewertungen für das Web of Trust.",
+            "Encrypted trust ratings for the Web of Trust.",
         ),
         "backup" => t(
             is_de,
@@ -62,11 +67,6 @@ fn channel_explanation(ch: &str, is_de: bool) -> &'static str {
             "Vertrauenssiegel für das Web of Trust.",
             "Trust seals for the Web of Trust.",
         ),
-        "ads" => t(
-            is_de,
-            "Verschlüsselte Marktplatz-Angebote.",
-            "Encrypted marketplace listings.",
-        ),
         _ => t(
             is_de,
             "Verschlüsselter Zero-Knowledge-Kanal (Inhalt für den Server unlesbar).",
@@ -77,25 +77,45 @@ fn channel_explanation(ch: &str, is_de: bool) -> &'static str {
 
 fn selftest_check_explanation(key: &str, is_de: bool) -> &'static str {
     match key {
-        "write_once_link" | "atomic_create" | "link" => t(
+        "sha3_256" => t(
             is_de,
-            "Prüft, dass Sperreinträge nur einmal erstellt und nicht still überschrieben werden können.",
-            "Checks that lock entries are strictly write-once and cannot be silently overwritten.",
+            "Prüft die eingebaute SHA3-256-Hashfunktion anhand eines festen Referenzwerts (FIPS-202-Selbsttest).",
+            "Verifies the built-in SHA3-256 hash function against a known reference digest (FIPS-202 KAT).",
         ),
-        "fsync" | "durability" => t(
+        "fsync" => t(
             is_de,
-            "Prüft, dass Daten dauerhaft auf die Festplatte geschrieben werden.",
-            "Checks that lock state is durably flushed to disk.",
+            "Prüft, dass Sperrdaten dauerhaft auf die Festplatte geschrieben werden (Schutz bei Stromausfall).",
+            "Checks that lock state is durably flushed to disk (crash/power-loss durability).",
         ),
-        "inodes" | "free_inodes" => t(
+        "storage_writable" => t(
             is_de,
-            "Prüft, ob noch genügend Dateisystem-Einträge (Inodes) frei sind.",
-            "Checks that enough filesystem inodes remain available.",
+            "Schreibprobe in die Datenbank (redb), um sicherzustellen, dass neue Sperren gespeichert werden können.",
+            "Write probe on the redb database confirming new locks can be persisted.",
         ),
-        "key_readable" | "lock_key" | "crypto" => t(
+        "inode_budget" => t(
             is_de,
-            "Prüft, dass der Lock-Signaturschlüssel vorhanden und funktionsfähig ist.",
-            "Checks that the lock signing key is present and usable.",
+            "Prüft, ob noch freie Kapazität für weitere Sperreinträge (Inode-Budget > 0) vorhanden ist.",
+            "Checks that remaining capacity exists for new lock entries (inode budget > 0).",
+        ),
+        "ext_sodium" => t(
+            is_de,
+            "Reine PHP-Prüfung auf die Krypto-Erweiterung ext-sodium. Bei der Rust-Version ist „not_applicable“ normal.",
+            "PHP-only check for the ext-sodium crypto extension. On the Rust daemon, not_applicable is normal.",
+        ),
+        "atomic_link_eexist" => t(
+            is_de,
+            "Reine PHP-Prüfung auf atomares Dateisystem-Write-Once (link()). Rust nutzt atomare redb-Transaktionen — „not_applicable“ ist normal.",
+            "PHP-only filesystem write-once check (link()). Rust uses atomic redb transactions — not_applicable is normal.",
+        ),
+        "ignore_user_abort" => t(
+            is_de,
+            "Reine PHP-Prüfung gegen Abbruch durch getrennte Client-Verbindungen. Bei Rust ist „not_applicable“ normal.",
+            "PHP-only guard against disconnected clients aborting a write. On Rust, not_applicable is normal.",
+        ),
+        "fastcgi_finish_request" => t(
+            is_de,
+            "Reine PHP-FPM-Prüfung für schnelle Antworten nach dem Sperrschreibvorgang. Bei Rust ist „not_applicable“ normal.",
+            "PHP-FPM check for flushing responses early after lock writes. On Rust, not_applicable is normal.",
         ),
         _ => t(
             is_de,
@@ -121,28 +141,26 @@ fn render_selftest_details(selftest: Option<&serde_json::Value>, is_de: bool) ->
             "fail" => "err",
             _ => "info",
         };
-        let tip = tip_attr(
-            is_de,
-            selftest_check_explanation(k, true),
-            selftest_check_explanation(k, false),
-        );
+        let badge_tip = if val == "not_applicable" {
+            tip_attr(
+                is_de,
+                "Diese Prüfung betrifft nur die PHP-Version und ist beim Rust-Server absichtlich nicht zutreffend.",
+                "This check only applies to the PHP runtime and is intentionally not applicable on the Rust daemon.",
+            )
+        } else {
+            String::new()
+        };
         let _ = write!(
             rows,
-            r#"<tr><td><code>{key}</code>{h}</td><td><span class="badge {badge}">{val}</span></td></tr>"#,
+            r#"<tr><td><code>{key}</code> {h}</td><td><span class="badge {badge}"{badge_tip}>{val}</span></td></tr>"#,
             key = escape_html(k),
-            h = if tip.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " {}",
-                    help_icon(
-                        is_de,
-                        selftest_check_explanation(k, true),
-                        selftest_check_explanation(k, false)
-                    )
-                )
-            },
+            h = help_icon(
+                is_de,
+                selftest_check_explanation(k, true),
+                selftest_check_explanation(k, false)
+            ),
             badge = badge,
+            badge_tip = badge_tip,
             val = escape_html(val)
         );
     }
@@ -580,7 +598,7 @@ pub(crate) async fn render_overview_tab(
     let _ = write!(
         body,
         r#"<div class="card">
-        <div class="heading-row"><h2>{heading}</h2>{h_channels}</div>
+        <h2>{heading}</h2>
         <div class="row">
           <div>
             <p><strong>{lbl_logical}:</strong> {used} / {max} ({total_pct}%) {h_logical}</p>
@@ -602,13 +620,13 @@ pub(crate) async fn render_overview_tab(
           </div>
         </div>
         <div class="table-wrap" style="margin-top:.75rem;">
-          <table><thead><tr><th>{col_ch}</th><th>{col_items}</th><th>{col_bytes}</th></tr></thead><tbody>{ch_rows}</tbody></table>
+          <table><thead><tr><th>{col_ch} {h_channels}</th><th>{col_items}</th><th>{col_bytes}</th></tr></thead><tbody>{ch_rows}</tbody></table>
         </div>
         </div>"#,
         heading = t(
             is_de,
-            "Speicher & Server-Übersicht",
-            "Storage & Server Overview"
+            "Speicher &amp; Server-Übersicht",
+            "Storage &amp; Server Overview"
         ),
         lbl_logical = t(is_de, "Logischer Speicher", "Logical Storage"),
         lbl_free = t(is_de, "Free-Pool (Gratis)", "Free Pool"),
@@ -817,8 +835,8 @@ pub(crate) async fn render_overview_tab(
           </div>"#,
         heading = t(
             is_de,
-            "System, Wartung & Sicherheitszähler",
-            "System, Maintenance & Security Counters",
+            "System, Wartung &amp; Sicherheitszähler",
+            "System, Maintenance &amp; Security Counters",
         ),
         lbl_uptime = t(is_de, "Laufzeit (Uptime)", "Uptime"),
         lbl_maint = t(is_de, "Letzte Wartung", "Last Maintenance"),
@@ -971,6 +989,25 @@ pub(crate) async fn render_overview_tab(
             "Disabled because [notifications] enabled = false is set in config.toml.",
         )
     };
+    let notif_btn_html = if ns.enabled {
+        format!(
+            r#"<button type="submit" class="secondary sm"{notif_btn_tip}>{btn_test}</button>"#,
+            btn_test = t(
+                is_de,
+                "Test-Benachrichtigung senden",
+                "Send Test Notification"
+            ),
+        )
+    } else {
+        format!(
+            r#"<span class="tip-wrap"{notif_btn_tip}><button type="submit" class="secondary sm" disabled>{btn_test}</button></span>"#,
+            btn_test = t(
+                is_de,
+                "Test-Benachrichtigung senden",
+                "Send Test Notification"
+            ),
+        )
+    };
     let _ = write!(
         body,
         r#"<div class="card">
@@ -988,7 +1025,7 @@ pub(crate) async fn render_overview_tab(
         {last_err_html}
         <form method="post" action="{admin_base}/notifications/test" style="margin-top:.5rem;">
           <input type="hidden" name="csrf" value="{csrf}">
-          <button type="submit" class="secondary sm"{notif_btn_tip}{disabled_attr}>{btn_test}</button>
+          {notif_btn_html}
         </form>
         </div>"#,
         heading = t(is_de, "Admin-Benachrichtigungen", "Admin Notifications"),
@@ -998,11 +1035,7 @@ pub(crate) async fn render_overview_tab(
         lbl_lang = t(is_de, "Sprache", "Language"),
         lbl_sched = t(is_de, "Berichtsintervall", "Report Schedule"),
         lbl_sent = t(is_de, "Zuletzt gesendet", "Last Sent"),
-        btn_test = t(
-            is_de,
-            "Test-Benachrichtigung senden",
-            "Send Test Notification"
-        ),
+        notif_btn_html = notif_btn_html,
         notif_badge = notif_badge,
         email_txt = email_txt,
         transport = escape_html(&state.config.email.transport),
@@ -1021,8 +1054,7 @@ pub(crate) async fn render_overview_tab(
             .unwrap_or_default(),
         last_err_html = last_err_html,
         admin_base = escape_html(admin_base),
-        csrf = escape_html(csrf),
-        disabled_attr = if ns.enabled { "" } else { " disabled" }
+        csrf = escape_html(csrf)
     );
 
     // Sync-Lock Card
@@ -1276,7 +1308,7 @@ pub(crate) async fn render_overview_tab(
             let _ = write!(
                 body,
                 r#"<div class="card">
-                <div class="heading-row"><h2>{heading} <span class="badge ok">{enabled_lbl}</span> {delegation_badge} <span class="badge {st_cls}">{st_prefix}: {st_lbl}</span> {frozen_badge} {h_frozen}</h2>{h_lock_svc}</div>
+                <div class="heading-row"><h2>{heading} {h_lock_svc} <span class="badge ok">{enabled_lbl}</span> {delegation_badge} <span class="badge {st_cls}">{st_prefix}: {st_lbl}</span> {frozen_badge} {h_frozen}</h2></div>
                 {delegation_warning_html}
                 <p class="muted">{st_ts}</p>
                 <p><strong>{lbl_lock_pub}:</strong> <code title="{lock_pub}">{lock_pub}</code> <button type="button" class="secondary sm"{copy_tip} data-copy="{lock_pub}">{btn_copy}</button></p>
