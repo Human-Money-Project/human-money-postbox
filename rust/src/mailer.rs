@@ -270,9 +270,13 @@ pub(crate) fn encode_rfc2047_utf8(s: &str) -> String {
 pub(crate) fn build_tls_connector() -> TlsConnector {
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("rustls ring provider supports safe TLS protocol versions")
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
     TlsConnector::from(Arc::new(config))
 }
 
@@ -628,6 +632,15 @@ mod tests {
         assert!(
             err4.contains("timed out"),
             "Expected timeout error, got: {err4}"
+        );
+    }
+
+    #[test]
+    fn build_tls_connector_does_not_panic_with_ring_provider() {
+        let connector = build_tls_connector();
+        assert!(
+            connector.config().alpn_protocols.is_empty(),
+            "SMTP TLS connector must not advertise unexpected ALPN protocols"
         );
     }
 }

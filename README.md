@@ -4,7 +4,7 @@
 
 # `human-money-postbox` — Human Money Postbox & Lock Server (Rust & PHP)
 
-**Version:** `0.4.8` · **Protocol:** `protocol_version = 1` · **License:** Apache-2.0
+**Version:** `0.4.9` · **Protocol:** `protocol_version = 1` · **License:** Apache-2.0
 
 </div>
 
@@ -32,6 +32,14 @@ cd human-money-postbox/rust
 cargo build --release
 ./target/release/human-money-postbox generate-config --admin-pubkey <64-hex-pubkey> --data-dir d-0000000000000000 > ../config.toml
 ./target/release/human-money-postbox serve --config ../config.toml
+```
+
+**Headless lock activation (without the app):** To enable online voucher protection without pairing an admin wallet, generate an operator keypair locally, put only `admin_pubkey` into `config.toml`, start the server, and activate the signed lock delegation:
+
+```bash
+./target/release/human-money-postbox admin-keygen --out-key admin.key
+# Add the printed admin_pubkey to [server] in config.toml and restart
+./target/release/human-money-postbox activate-lock --url https://sync.example.org --sk-file admin.key
 ```
 
 See [`config.example.toml`](config.example.toml) and [`docker/`](docker/) for production setups with Caddy Auto-HTTPS or `systemd`.

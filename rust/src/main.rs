@@ -11,6 +11,7 @@ use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use tracing::{error, info};
 
+use human_money_postbox::admin_cli;
 use human_money_postbox::build_router;
 use human_money_postbox::config::Config;
 use human_money_postbox::crypto::{
@@ -22,6 +23,7 @@ use human_money_postbox::crypto::{
     parse_member_message, random_hex, sha256_hex, unix_now, RevocationNotice,
     RevocationReplacementTarget,
 };
+use human_money_postbox::db::SyncDb;
 use human_money_postbox::locks::LockDelegation;
 use human_money_postbox::notifier;
 use human_money_postbox::state::AppState;
@@ -83,6 +85,21 @@ enum Commands {
         /// Simulated current Unix timestamp in seconds
         #[arg(long)]
         now_secs: u64,
+    },
+    /// Generate a fresh Ed25519 operator keypair for server.admin_pubkey and lock delegation
+    AdminKeygen {
+        /// Write the 64-hex secret key to this new file (mode 0600 on Unix; refuses to overwrite)
+        #[arg(long)]
+        out_key: Option<PathBuf>,
+    },
+    /// Fetch ?info, sign 5-field HUMOCO-LOCK-DELEGATE-V1 locally, upload PUT ?lock_delegate, and verify
+    ActivateLock {
+        /// Postbox base or /sync.php URL (https:// required except loopback http://)
+        #[arg(long)]
+        url: String,
+        /// Path to file containing the 64-hex admin secret key (reads from stdin if omitted; never passed as CLI arg)
+        #[arg(long)]
+        sk_file: Option<PathBuf>,
     },
 }
 
@@ -220,6 +237,8 @@ async fn main() {
         } => run_generate_config(mode, admin_pubkey, public_url, bind, data_dir),
         Commands::SignTest { action } => run_sign_test(action),
         Commands::LockGc { config, now_secs } => run_lock_gc(config, now_secs),
+        Commands::AdminKeygen { out_key } => admin_cli::run_admin_keygen(out_key),
+        Commands::ActivateLock { url, sk_file } => admin_cli::run_activate_lock(url, sk_file).await,
     };
 
     if exit_code != 0 {
@@ -258,6 +277,7 @@ async fn run_serve(config_opt: Option<PathBuf>, bind_override: Option<String>) -
             return 1;
         }
     };
+    log_startup_lock_state_warnings(&cfg, &state.db);
 
     let maint_state = state.clone();
     tokio::spawn(async move {
@@ -361,6 +381,74 @@ fn log_startup_config_warnings(cfg: &Config) {
     }
 }
 
+fn log_startup_lock_state_warnings(cfg: &Config, db: &SyncDb) {
+    if !cfg.lock.enabled {
+        return;
+    }
+    let expected_write_url = format!(
+        "{}/sync.php",
+        cfg.server.public_base_url.trim_end_matches('/')
+    );
+    let expected_read_url = cfg.read_url();
+    let current_lock_pub = db.lock_pubkey_hex().unwrap_or_default();
+    let del = match db.get_lock_delegation() {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(error = %e, "Failed to read lock.delegation state during startup check");
+            return;
+        }
+    };
+    let del_admin_hex = del.as_ref().map(|d| hex::encode(d.admin_pub));
+    let del_lock_hex = del.as_ref().map(|d| hex::encode(d.lock_pub));
+    let del_tuple = del
+        .as_ref()
+        .zip(del_admin_hex.as_deref())
+        .zip(del_lock_hex.as_deref())
+        .map(|((d, a), l)| (a, l, d.write_url.as_str(), d.read_url.as_str()));
+    match human_money_postbox::admin_cli::evaluate_delegation_health(
+        &cfg.server.admin_pubkey,
+        &current_lock_pub,
+        &expected_write_url,
+        &expected_read_url,
+        del_tuple,
+    ) {
+        human_money_postbox::admin_cli::DelegationHealth::AdminPubkeyMissing => {
+            tracing::warn!(
+                write_url = %expected_write_url,
+                "lock.enabled=true but server.admin_pubkey is empty — clients will reject online voucher protection as unverified. Run `human-money-postbox admin-keygen`, add admin_pubkey to config.toml, restart, then run `human-money-postbox activate-lock --url {}`.",
+                expected_write_url
+            );
+        }
+        human_money_postbox::admin_cli::DelegationHealth::Missing => {
+            tracing::warn!(
+                write_url = %expected_write_url,
+                "lock.enabled=true but lock.delegation is missing — clients will reject online voucher protection as unverified. Run `human-money-postbox activate-lock --url {}` (or pair via Human Money App -> Settings -> Own Postbox).",
+                expected_write_url
+            );
+        }
+        human_money_postbox::admin_cli::DelegationHealth::KeyMismatch => {
+            tracing::warn!(
+                write_url = %expected_write_url,
+                "lock.delegation keys do not match current server.admin_pubkey or lock_pub — clients will reject online voucher protection as unverified. Re-run `human-money-postbox activate-lock --url {}`.",
+                expected_write_url
+            );
+        }
+        human_money_postbox::admin_cli::DelegationHealth::UrlMismatch => {
+            if let Some(d) = del.as_ref() {
+                tracing::warn!(
+                    delegated_write_url = %d.write_url,
+                    expected_write_url = %expected_write_url,
+                    delegated_read_url = %d.read_url,
+                    expected_read_url = %expected_read_url,
+                    "lock.delegation URLs do not match current public_base_url/read_url — clients will reject online voucher protection as unverified. Re-run `human-money-postbox activate-lock --url {}`.",
+                    expected_write_url
+                );
+            }
+        }
+        human_money_postbox::admin_cli::DelegationHealth::Ok => {}
+    }
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -457,7 +545,17 @@ fn run_generate_config(
     }
 
     match toml::to_string_pretty(&cfg) {
-        Ok(s) => {
+        Ok(mut s) => {
+            if cfg.server.admin_pubkey.is_empty() {
+                s = s.replace(
+                    "admin_pubkey = \"\"",
+                    "# NOTE: Required to sign lock.delegation for online voucher protection.\n# Generate with: human-money-postbox admin-keygen --out-key admin.key\nadmin_pubkey = \"\"",
+                );
+                eprintln!(
+                    "NOTE: server.admin_pubkey is empty. For online voucher protection (lock delegation), run:\n  1. human-money-postbox admin-keygen --out-key admin.key\n  2. Put the printed admin_pubkey into config.toml under [server]\n  3. After starting the server: human-money-postbox activate-lock --url {} --sk-file admin.key",
+                    cfg.server.public_base_url.trim_end_matches('/')
+                );
+            }
             println!("{}", s);
             0
         }

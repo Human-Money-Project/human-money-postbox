@@ -92,3 +92,23 @@ Because `AnchorManifest` pins only your cryptographic keys (`admin_pub`, `lock_p
 - **Prefer SMTP over `sendmail` on Linux VPS:** The hardened `human-money-postbox.service` sets `NoNewPrivileges=true` and `RestrictSUIDSGID=true`, which blocks setgid helpers such as Postfix's `postdrop`. Use either an external SMTP provider (`starttls`/`tls`) or a loopback-only send-only Postfix + OpenDKIM relay (`127.0.0.1:25`, `smtp_tls_mode = "plain"`).
 - **Automated VPS helper:** On Debian/Ubuntu hosts with open outbound port `25` and no existing local MTA, run `sudo bash scripts/setup-mail-relay.sh --domain <your-domain>`.
 - **Mandatory deliverability records:** Configure **SPF** (`v=spf1 ip4:<server-ip> -all`), **DKIM** (generated public TXT record), **DMARC** (`v=DMARC1; p=quarantine;`), and **PTR/rDNS** pointing `<server-ip>` back to `<your-domain>`.
+
+---
+
+## 8. Headless Lock Activation Without the App
+
+Clients refuse to use a postbox for online double-spend protection (`unverified`) unless `lock.delegation` is signed by `server.admin_pubkey` and matches the live `write_url` and `read_url`. If you operate a public/community Rust postbox without pairing it as an "Own Postbox" inside `human-money-app`, activate the delegation with the built-in CLI:
+
+1. **Generate an operator keypair locally** (never place the secret key in `config.toml` or on an untrusted host):
+   ```bash
+   human-money-postbox admin-keygen --out-key admin.key
+   ```
+   The file is written with mode `0600` (on Unix) and refuses to overwrite existing files.
+2. **Configure `admin_pubkey`** under `[server]` in `config.toml` (with `[lock] enabled = true`) and start or restart the server.
+3. **Sign, upload, and verify the delegation** (reads the key from `--sk-file` or stdin — never passed as a CLI argument):
+   ```bash
+   human-money-postbox activate-lock --url https://sync.example.org --sk-file admin.key
+   ```
+   This fetches `GET ?info`, checks `drop_pub == admin_pub`, signs the 5-field `HUMOCO-LOCK-DELEGATE-V1` message with a strictly increasing `issued_at`, uploads it via signed `PUT ?lock_delegate`, and re-verifies the stored delegation via `GET ?info`.
+
+Startup logs and the `/admin` Sync-Lock card both warn explicitly whenever `server.admin_pubkey` is empty, `lock.delegation` is missing, or stored delegation URLs no longer match `public_base_url` / `read_url`.

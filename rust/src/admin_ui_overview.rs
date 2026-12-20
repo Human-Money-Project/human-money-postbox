@@ -220,7 +220,10 @@ pub(crate) async fn render_overview_tab(
             .iter()
             .map(|g| {
                 if g == "email" {
-                    format!("email (max {}/addr)", state.config.email.max_accounts_per_email)
+                    format!(
+                        "email (max {}/addr)",
+                        state.config.email.max_accounts_per_email
+                    )
                 } else {
                     g.clone()
                 }
@@ -457,13 +460,87 @@ pub(crate) async fn render_overview_tab(
             let selftest_ts = selftest_val
                 .and_then(|s| s.get("checked_at"))
                 .and_then(|v| v.as_u64());
-            let delegation_txt = match info.get("delegation").filter(|d| !d.is_null()) {
-                Some(d) => format!(
-                    "Delegated to <code>{}</code>",
-                    escape_html(d.get("write_url").and_then(|v| v.as_str()).unwrap_or("?"))
-                ),
-                None => "Not delegated".to_string(),
-            };
+            let expected_write_url = format!(
+                "{}/sync.php",
+                state.config.server.public_base_url.trim_end_matches('/')
+            );
+            let expected_read_url = state.config.read_url();
+            let del_obj = info.get("delegation").filter(|d| !d.is_null());
+            let del_write = del_obj
+                .and_then(|d| d.get("write_url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let del_tuple = del_obj.map(|d| {
+                (
+                    d.get("admin_pub").and_then(|v| v.as_str()).unwrap_or(""),
+                    d.get("lock_pub").and_then(|v| v.as_str()).unwrap_or(""),
+                    del_write,
+                    d.get("read_url").and_then(|v| v.as_str()).unwrap_or(""),
+                )
+            });
+            let (delegation_badge, delegation_txt, delegation_warning_html) =
+                match crate::admin_cli::evaluate_delegation_health(
+                    &state.config.server.admin_pubkey,
+                    lock_pub,
+                    &expected_write_url,
+                    &expected_read_url,
+                    del_tuple,
+                ) {
+                    crate::admin_cli::DelegationHealth::AdminPubkeyMissing if del_obj.is_some() => {
+                        (
+                            r#"<span class="badge warn">admin_pubkey missing</span>"#,
+                            format!("Delegated to <code>{}</code>", escape_html(del_write)),
+                            format!(
+                                r#"<div class="alert warn"><strong>Operator key missing:</strong> <code>server.admin_pubkey</code> is empty in <code>config.toml</code>. Clients reject online voucher protection as unverified. Run <code>human-money-postbox admin-keygen --out-key admin.key</code>, add <code>admin_pubkey</code> to <code>config.toml</code>, restart, then run <code>human-money-postbox activate-lock --url {} --sk-file admin.key</code>.</div>"#,
+                                escape_html(&expected_write_url)
+                            ),
+                        )
+                    }
+                    crate::admin_cli::DelegationHealth::AdminPubkeyMissing => (
+                        r#"<span class="badge warn">Delegation missing</span>"#,
+                        "Not delegated (<code>server.admin_pubkey</code> is empty)".to_string(),
+                        format!(
+                            r#"<div class="alert warn"><strong>Online voucher protection not yet activated:</strong> <code>server.admin_pubkey</code> is empty and <code>lock.delegation</code> is missing. Clients reject online protection as unverified.<br>1. Run locally: <code>human-money-postbox admin-keygen --out-key admin.key</code><br>2. Set <code>admin_pubkey</code> under <code>[server]</code> in <code>config.toml</code> and restart.<br>3. Run: <code>human-money-postbox activate-lock --url {} --sk-file admin.key</code></div>"#,
+                            escape_html(&expected_write_url)
+                        ),
+                    ),
+                    crate::admin_cli::DelegationHealth::Missing => (
+                        r#"<span class="badge warn">Delegation missing</span>"#,
+                        "Not delegated".to_string(),
+                        format!(
+                            r#"<div class="alert warn"><strong>Online voucher protection not yet activated:</strong> <code>lock.delegation</code> is missing. Clients will show this postbox as unverified for online vouchers.<br>Run: <code>human-money-postbox activate-lock --url {} --sk-file admin.key</code> (or pair via Human Money App &rarr; Settings &rarr; Own Postbox).</div>"#,
+                            escape_html(&expected_write_url)
+                        ),
+                    ),
+                    crate::admin_cli::DelegationHealth::KeyMismatch => (
+                        r#"<span class="badge warn">Delegation key mismatch</span>"#,
+                        format!(
+                            "Delegated to <code>{}</code> (stale key)",
+                            escape_html(del_write)
+                        ),
+                        format!(
+                            r#"<div class="alert warn"><strong>Delegation key mismatch:</strong> Saved delegation keys do not match current <code>server.admin_pubkey</code> or <code>lock_pub</code>. Clients reject online voucher protection as unverified until updated:<br><code>human-money-postbox activate-lock --url {} --sk-file admin.key</code></div>"#,
+                            escape_html(&expected_write_url)
+                        ),
+                    ),
+                    crate::admin_cli::DelegationHealth::UrlMismatch => (
+                        r#"<span class="badge warn">Delegation URL mismatch</span>"#,
+                        format!(
+                            "Delegated to <code>{}</code> (expected <code>{}</code>)",
+                            escape_html(del_write),
+                            escape_html(&expected_write_url)
+                        ),
+                        format!(
+                            r#"<div class="alert warn"><strong>Delegation URL mismatch:</strong> Saved delegation URLs do not match current <code>public_base_url</code> / <code>read_url</code>. Clients reject online voucher protection as unverified until updated:<br><code>human-money-postbox activate-lock --url {} --sk-file admin.key</code></div>"#,
+                            escape_html(&expected_write_url)
+                        ),
+                    ),
+                    crate::admin_cli::DelegationHealth::Ok => (
+                        r#"<span class="badge ok">Delegated</span>"#,
+                        format!("Delegated to <code>{}</code>", escape_html(del_write)),
+                        String::new(),
+                    ),
+                };
             let inode_pct = pct(snapshot.lock_used_inodes, snapshot.lock_max_inodes);
             let bucket_pct = pct(snapshot.lock_used_buckets, snapshot.lock_max_buckets);
             let frozen_badge = if snapshot.lock_frozen_buckets > 0 {
@@ -479,7 +556,8 @@ pub(crate) async fn render_overview_tab(
             let _ = write!(
                 body,
                 r#"<div class="card">
-                <h2>Sync-Lock Service <span class="badge ok">Enabled</span> <span class="badge {st_cls}">Selftest: {st_lbl}</span> {frozen_badge}</h2>
+                <h2>Sync-Lock Service <span class="badge ok">Enabled</span> {delegation_badge} <span class="badge {st_cls}">Selftest: {st_lbl}</span> {frozen_badge}</h2>
+                {delegation_warning_html}
                 <p class="muted">{st_ts}</p>
                 <p><strong>Lock Pubkey:</strong> <code title="{lock_pub}">{lock_pub}</code> <button type="button" class="secondary sm" data-copy="{lock_pub}">Copy</button></p>
                 <p><strong>Delegation:</strong> {delegation}</p>
@@ -508,6 +586,8 @@ pub(crate) async fn render_overview_tab(
                 </div>"#,
                 st_cls = if selftest_ok { "ok" } else { "err" },
                 st_lbl = if selftest_ok { "PASS" } else { "FAIL" },
+                delegation_badge = delegation_badge,
+                delegation_warning_html = delegation_warning_html,
                 frozen_badge = frozen_badge,
                 st_ts = selftest_ts
                     .map(|ts| format!("Last selftest: {}", escape_html(&format_utc_timestamp(ts))))
