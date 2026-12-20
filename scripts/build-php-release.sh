@@ -29,6 +29,9 @@ cp "${PHP_DIR}/robots.txt" "${STAGE_DIR}/robots.txt"
 cp "${PHP_DIR}/index.html" "${STAGE_DIR}/index.html"
 
 chmod 0644 "${STAGE_DIR}/"* "${STAGE_DIR}/.htaccess.example"
+# Normalize mtimes so local and CI builds produce identical SHA-256 hashes.
+ZIP_EPOCH="$(git -C "$ROOT_DIR" log -1 --format=%ct -- php/ 2>/dev/null || echo 1700000000)"
+touch -d "@${ZIP_EPOCH}" "${STAGE_DIR}/"* "${STAGE_DIR}/.htaccess.example"
 rm -f "$OUT_ZIP"
 
 (
