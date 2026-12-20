@@ -506,7 +506,14 @@ pub fn build_update_http_client(allow_loopback_http: bool) -> Result<reqwest::Cl
         .map_err(|e| format!("Failed to build update HTTP client: {}", e))
 }
 
-async fn fetch_manifest_bounded(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+async fn fetch_manifest_bounded(
+    client: &reqwest::Client,
+    url: &str,
+    allow_loopback_http: bool,
+) -> Result<Vec<u8>, String> {
+    let parsed = Url::parse(url).map_err(|_| format!("Invalid manifest URL '{}'", url))?;
+    check_redirect_allowed(&parsed, 0, allow_loopback_http)
+        .map_err(|reason| format!("Refusing manifest URL '{}': {}", url, reason))?;
     let mut resp = client
         .get(url)
         .send()
@@ -648,7 +655,7 @@ pub async fn run_update_check_with_urls(
     let mut errors = Vec::new();
 
     for url in urls {
-        match fetch_manifest_bounded(&client, url).await {
+        match fetch_manifest_bounded(&client, url, allow_loopback_http).await {
             Ok(bytes) => match verify_manifest_bytes(&bytes, active_pub_hex, backup_pub_hex) {
                 Ok((_key_id, payload)) => {
                     if payload.manifest_seq < current_highest {
@@ -756,7 +763,12 @@ pub fn run_verify_release_cli(
     pubkey_override: Option<String>,
     backup_pubkey_override: Option<String>,
 ) -> i32 {
-    let raw = match std::fs::read(&manifest_path) {
+    let raw = match File::open(&manifest_path).and_then(|f| {
+        let mut buf = Vec::new();
+        f.take((MAX_MANIFEST_BYTES + 1) as u64)
+            .read_to_end(&mut buf)?;
+        Ok(buf)
+    }) {
         Ok(b) => b,
         Err(e) => {
             eprintln!(
@@ -1093,5 +1105,14 @@ mod tests {
         let err = verify_local_file_against_artifact(&fp, &bad_size)
             .expect_err("size mismatch must fail");
         assert!(err.contains("size mismatch"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn fetch_manifest_rejects_non_https_initial_url() {
+        let client = build_update_http_client(false).expect("client");
+        let err = fetch_manifest_bounded(&client, "http://example.org/manifest.json", false)
+            .await
+            .expect_err("non-HTTPS initial URL must be rejected");
+        assert!(err.contains("non-HTTPS"), "got: {err}");
     }
 }

@@ -380,7 +380,6 @@ async fn run_serve(config_opt: Option<PathBuf>, bind_override: Option<String>) -
                     // Coalesce bursts of Self-Freeze events into a single notification pass.
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     notifier::run_notification_pass(&maint_state, unix_now()).await;
-                    update::run_update_check_pass(&maint_state, unix_now(), false).await;
                 }
             }
         }

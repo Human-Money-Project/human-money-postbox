@@ -368,6 +368,9 @@ case "\$url" in
   "https://github.com/Human-Money-Project/human-money-postbox/releases/latest/download/manifest-bad-bin.json")
     cp "${FIXTURE_DIR}/manifest-bad-bin.json" "\$out"
     ;;
+  "https://github.com/Human-Money-Project/human-money-postbox/releases/latest/download/manifest-corrupt.json")
+    printf 'not-valid-json' > "\$out"
+    ;;
   "https://github.com/Human-Money-Project/human-money-postbox/releases/download/v9.9.9/human-money-postbox-ok")
     cp "${FIXTURE_DIR}/bin-ok" "\$out"
     ;;
@@ -433,3 +436,13 @@ fi
 [[ "$(sha256sum "$UPD_TEST_BIN" | awk '{print $1}')" == "$ORIG_HASH" ]] || fail "Rollback did not restore original binary"
 [[ ! -e "${UPD_TEST_BIN}.prev" ]] || fail "Rollback left .prev behind"
 ok "Local signed updater automatically rolled back binary on failed restart"
+
+# 6d. Corrupt primary manifest (HTTP 200) automatically falls back to verified mirror URL
+PATH="${CURL_SHIM_DIR}:${PATH}" \
+HUMOCO_POSTBOX_BIN="$UPD_TEST_BIN" \
+HUMOCO_POSTBOX_CONFIG="$UPD_CFG" \
+HUMOCO_POSTBOX_PUBKEY="$MOCK_PUB" \
+HUMOCO_POSTBOX_BACKUP_PUBKEY="$MOCK_PUB" \
+HUMOCO_POSTBOX_MANIFEST_URLS="https://github.com/Human-Money-Project/human-money-postbox/releases/latest/download/manifest-corrupt.json https://github.com/Human-Money-Project/human-money-postbox/releases/latest/download/manifest-ok.json" \
+bash "$LOCAL_UPDATER" --mode native --skip-restart >/dev/null
+ok "Local signed updater fell back to mirror when primary returned corrupt HTTP 200 manifest"

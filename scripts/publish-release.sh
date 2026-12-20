@@ -141,10 +141,11 @@ export HUMOCO_RELEASE_KEY_PASSPHRASE
 # Verify decryption upfront before downloading release assets.
 node --input-type=module -e "
 import fs from 'node:fs';
-import { decryptPrivateKey } from '${SCRIPT_DIR}/postbox-release-manifest.mjs';
+import { pathToFileURL } from 'node:url';
+const mod = await import(pathToFileURL(process.argv[2]).href);
 const keyData = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
-decryptPrivateKey(keyData, process.env.HUMOCO_RELEASE_KEY_PASSPHRASE);
-" "$MANIFEST_KEY"
+mod.decryptPrivateKey(keyData, process.env.HUMOCO_RELEASE_KEY_PASSPHRASE);
+" "$MANIFEST_KEY" "${SCRIPT_DIR}/postbox-release-manifest.mjs"
 
 CURL_OPTS=(-fsSL --proto '=https' --tlsv1.2 --max-time 30)
 if [[ "$FORCE_IPV4" -eq 1 ]]; then

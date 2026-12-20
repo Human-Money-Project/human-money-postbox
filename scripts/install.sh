@@ -704,23 +704,14 @@ if [[ -z "$MODE" ]]; then
   fi
 fi
 
-MANIFEST_FILE="${TMP_DIR}/postbox-release-manifest.json"
-MANIFEST_OK=0
-for url in $MANIFEST_URLS; do
-  if fetch_url "$url" "$MANIFEST_FILE" 2>/dev/null; then
-    MANIFEST_OK=1
-    break
-  fi
-done
-if [[ "$MANIFEST_OK" -ne 1 ]]; then
-  echo "ERROR: Could not download postbox-release-manifest.json from any configured URL." >&2
-  exit 1
-fi
-
 VERIFY_EXTRA=()
 [[ "$ALLOW_SAME" -eq 1 ]] && VERIFY_EXTRA+=(--allow-same-version)
 [[ -n "${HUMOCO_POSTBOX_PUBKEY:-}" ]] && VERIFY_EXTRA+=(--pubkey "$HUMOCO_POSTBOX_PUBKEY")
 [[ -n "${HUMOCO_POSTBOX_BACKUP_PUBKEY:-}" ]] && VERIFY_EXTRA+=(--backup-pubkey "$HUMOCO_POSTBOX_BACKUP_PUBKEY")
+
+MANIFEST_FILE="${TMP_DIR}/postbox-release-manifest.json"
+MANIFEST_VERIFIED=0
+OUT=""
 
 if [[ "$MODE" == "docker" ]]; then
   COMPOSE_FILE="${DOCKER_DIR}/docker-compose.yml"
@@ -728,7 +719,23 @@ if [[ "$MODE" == "docker" ]]; then
   CURRENT_IMAGE="$(awk '/^[[:space:]]*image:[[:space:]]*ghcr\.io\// { sub(/^[[:space:]]*image:[[:space:]]*/, ""); sub(/[[:space:]]*$/, ""); print; exit }' "$COMPOSE_FILE")"
   [[ -n "$CURRENT_IMAGE" ]] || { echo "ERROR: Could not detect ghcr.io image in ${COMPOSE_FILE}." >&2; exit 1; }
 
-  OUT="$(docker run --rm -v "${MANIFEST_FILE}:/tmp/manifest.json:ro" "$CURRENT_IMAGE" verify-release --manifest /tmp/manifest.json --docker "${VERIFY_EXTRA[@]}")"
+  for url in $MANIFEST_URLS; do
+    if ! fetch_url "$url" "$MANIFEST_FILE" 2>/dev/null; then
+      echo "WARNING: Failed to download manifest from ${url}; trying next URL..." >&2
+      continue
+    fi
+    chmod 0644 "$MANIFEST_FILE"
+    if OUT="$(docker run --rm -v "${MANIFEST_FILE}:/tmp/manifest.json:ro" "$CURRENT_IMAGE" verify-release --manifest /tmp/manifest.json --docker ${VERIFY_EXTRA[@]+"${VERIFY_EXTRA[@]}"})"; then
+      MANIFEST_VERIFIED=1
+      break
+    fi
+    echo "WARNING: Manifest verification failed for ${url}; trying next URL..." >&2
+  done
+  if [[ "$MANIFEST_VERIFIED" -ne 1 ]]; then
+    echo "ERROR: Could not fetch and verify postbox-release-manifest.json from any configured URL." >&2
+    exit 1
+  fi
+
   STATUS="$(parse_kv "$OUT" "STATUS")"
   VER="$(parse_kv "$OUT" "VERSION")"
   IMG_DIGEST="$(parse_kv "$OUT" "DOCKER_IMAGE_DIGEST")"
@@ -756,9 +763,9 @@ if [[ "$MODE" == "docker" ]]; then
   if [[ "$SKIP_RESTART" -eq 0 ]]; then
     docker compose -f "$COMPOSE_FILE" up -d
     HEALTHY=0
-    for _ in $(seq 1 15); do
+    for _ in $(seq 1 25); do
       C_STATE="$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' human-money-postbox 2>/dev/null || echo missing)"
-      if [[ "$C_STATE" == "healthy" || "$C_STATE" == "running" ]]; then
+      if [[ "$C_STATE" == "healthy" ]] || docker exec human-money-postbox curl -sf --max-time 2 http://127.0.0.1:8080/health >/dev/null 2>&1; then
         HEALTHY=1
         break
       fi
@@ -788,7 +795,22 @@ case "$UNAME_ARCH" in
   *) echo "ERROR: Unsupported architecture: ${UNAME_ARCH}" >&2; exit 1 ;;
 esac
 
-OUT="$("$BIN_DEST" verify-release --manifest "$MANIFEST_FILE" --arch "$ARCH_KEY" "${VERIFY_EXTRA[@]}")"
+for url in $MANIFEST_URLS; do
+  if ! fetch_url "$url" "$MANIFEST_FILE" 2>/dev/null; then
+    echo "WARNING: Failed to download manifest from ${url}; trying next URL..." >&2
+    continue
+  fi
+  if OUT="$("$BIN_DEST" verify-release --manifest "$MANIFEST_FILE" --arch "$ARCH_KEY" ${VERIFY_EXTRA[@]+"${VERIFY_EXTRA[@]}"})"; then
+    MANIFEST_VERIFIED=1
+    break
+  fi
+  echo "WARNING: Manifest verification failed for ${url}; trying next URL..." >&2
+done
+if [[ "$MANIFEST_VERIFIED" -ne 1 ]]; then
+  echo "ERROR: Could not fetch and verify postbox-release-manifest.json from any configured URL." >&2
+  exit 1
+fi
+
 STATUS="$(parse_kv "$OUT" "STATUS")"
 VER="$(parse_kv "$OUT" "VERSION")"
 ASSET_URL="$(parse_kv "$OUT" "ASSET_URL")"
@@ -801,7 +823,7 @@ fi
 STAGE_BIN="${BIN_DEST}.new.$$"
 echo "Downloading verified Postbox v${VER} (${ARCH_KEY})..."
 fetch_url "$ASSET_URL" "$STAGE_BIN"
-"$BIN_DEST" verify-release --manifest "$MANIFEST_FILE" --arch "$ARCH_KEY" --file "$STAGE_BIN" "${VERIFY_EXTRA[@]}" >/dev/null
+"$BIN_DEST" verify-release --manifest "$MANIFEST_FILE" --arch "$ARCH_KEY" --file "$STAGE_BIN" ${VERIFY_EXTRA[@]+"${VERIFY_EXTRA[@]}"} >/dev/null
 chmod 0755 "$STAGE_BIN"
 
 HEALTH_BIND="$("$STAGE_BIN" check-config --print-bind --config "$CONF_FILE")"
@@ -870,7 +892,11 @@ if [[ "$UPDATE_ONLY" -eq 1 ]]; then
     fi
     if [[ "$SKIP_SYSTEMD" -eq 0 ]]; then
       if [[ "$VERSION" == "latest" && -z "$LOCAL_BINARY" && "$FROM_SOURCE" -eq 0 ]]; then
-        exec "$UPDATER_DEST" --mode docker --docker-dir "$DOCKER_DIR"
+        CURRENT_IMAGE="$(awk '/^[[:space:]]*image:[[:space:]]*ghcr\.io\// { sub(/^[[:space:]]*image:[[:space:]]*/, ""); sub(/[[:space:]]*$/, ""); print; exit }' "${DOCKER_DIR}/docker-compose.yml")"
+        if [[ -n "$CURRENT_IMAGE" ]] && docker run --rm "$CURRENT_IMAGE" verify-release --help >/dev/null 2>&1; then
+          exec "$UPDATER_DEST" --mode docker --docker-dir "$DOCKER_DIR"
+        fi
+        echo "NOTE: Bootstrapping signed Docker updater (current image predates verify-release)..."
       fi
       docker compose -f "${DOCKER_DIR}/docker-compose.yml" pull
       docker compose -f "${DOCKER_DIR}/docker-compose.yml" up -d
@@ -901,7 +927,14 @@ if [[ "$UPDATE_ONLY" -eq 1 ]]; then
   mv -f "${BIN_DEST}.tmp" "$BIN_DEST"
   echo "Updated binary at ${BIN_DEST}"
   if [[ "$SKIP_SYSTEMD" -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
-    systemctl restart human-money-postbox
+    if ! systemctl restart human-money-postbox; then
+      if [[ -f "${BIN_DEST}.prev" ]]; then
+        echo "ERROR: systemctl restart failed after update; rolling back binary (DB untouched)..." >&2
+        mv -f "${BIN_DEST}.prev" "$BIN_DEST"
+        systemctl restart human-money-postbox || true
+      fi
+      exit 1
+    fi
     if [[ -n "$HEALTH_BIND" ]]; then
       HEALTHY=0
       for _ in $(seq 1 10); do
