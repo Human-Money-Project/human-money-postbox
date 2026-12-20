@@ -176,6 +176,200 @@ fn render_selftest_details(selftest: Option<&serde_json::Value>, is_de: bool) ->
     )
 }
 
+fn render_lock_bootstrap_box(
+    cfg: &crate::config::Config,
+    admin_base: &str,
+    csrf: &str,
+    lock_pub: &str,
+    expected_write_url: &str,
+    now: u64,
+    is_de: bool,
+) -> String {
+    let cli_fallback = if is_de {
+        format!(
+            r#"<details id="lockBootstrapCliFallback" style="margin-top:.85rem;"><summary class="muted" style="cursor:pointer;">Alternative: Einrichtung per SSH / CLI (für <code>config.toml</code> oder ältere Browser)</summary><p class="muted" style="margin:.5rem 0;">Falls dein Browser kein Ed25519-WebCrypto unterstützt oder du den öffentlichen Schlüssel lieber direkt in <code>config.toml</code> hinterlegen möchtest:</p><p style="margin:.35rem 0;">1. Auf deinem eigenen Rechner: <code>human-money-postbox admin-keygen --out-key admin.key</code><br>2. Gedruckten <code>admin_pubkey</code> unter <code>[server]</code> in <code>config.toml</code> eintragen und Server neu starten.<br>3. Aktivieren: <code>human-money-postbox activate-lock --url {} --sk-file admin.key</code></p></details>"#,
+            escape_html(expected_write_url)
+        )
+    } else {
+        format!(
+            r#"<details id="lockBootstrapCliFallback" style="margin-top:.85rem;"><summary class="muted" style="cursor:pointer;">Alternative: Setup via SSH / CLI (for <code>config.toml</code> or older browsers)</summary><p class="muted" style="margin:.5rem 0;">If your browser does not support WebCrypto Ed25519 or you prefer storing the public key directly in <code>config.toml</code>:</p><p style="margin:.35rem 0;">1. On your own computer: <code>human-money-postbox admin-keygen --out-key admin.key</code><br>2. Put the printed <code>admin_pubkey</code> under <code>[server]</code> in <code>config.toml</code> and restart.<br>3. Activate: <code>human-money-postbox activate-lock --url {} --sk-file admin.key</code></p></details>"#,
+            escape_html(expected_write_url)
+        )
+    };
+
+    let (canonical_write, clean_read) = match crate::locks::validate_bootstrap_public_urls(cfg) {
+        Ok(urls) => urls,
+        Err(reason) => {
+            return if is_de {
+                format!(
+                    r#"<div class="alert warn"><strong>Online-Gutscheinschutz noch nicht aktiviert:</strong> Bevor du den Betreiber-Schlüssel hier einrichten kannst, muss zuerst die echte öffentliche Server-Adresse (<code>server.public_base_url</code>) in <code>config.toml</code> eingetragen und der Server neu gestartet werden.<br><span class="muted">Grund: {}</span>{cli_fallback}</div>"#,
+                    escape_html(&reason)
+                )
+            } else {
+                format!(
+                    r#"<div class="alert warn"><strong>Online voucher protection not yet activated:</strong> Before setting up the operator key here, set your real public server URL (<code>server.public_base_url</code>) in <code>config.toml</code> and restart the server.<br><span class="muted">Reason: {}</span>{cli_fallback}</div>"#,
+                    escape_html(&reason)
+                )
+            };
+        }
+    };
+
+    let host = url::Url::parse(&canonical_write)
+        .ok()
+        .and_then(|u| u.host_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "postbox".to_string());
+    let h_step1 = help_icon(
+        is_de,
+        "Erzeugt dein Schlüsselpaar lokal in deinem Browser. Der private Schlüssel wird als Backup-Datei heruntergeladen und niemals an diesen Server gesendet.",
+        "Generates your keypair locally in your browser. The private key is downloaded as a backup file and never sent to this server.",
+    );
+    let h_once = help_icon(
+        is_de,
+        "Einmalige Einrichtung: Nach dem Aktivieren sind öffentlicher Schlüssel und Vollmacht fest in der Datenbank gespeichert und über dieses Webinterface nicht mehr überschreibbar. Ein späterer Eintrag in der Konfigurationsdatei hat weiterhin Vorrang.",
+        "One-time setup: once activated, the public key and signed authorization are saved permanently in the database and cannot be overwritten via this web interface. A later entry in the config file still takes precedence.",
+    );
+
+    format!(
+        r#"<div id="lockBootstrapBox" class="alert warn" style="padding:1rem 1.1rem;" data-lock-pub="{lock_pub}" data-write-url="{write_url}" data-read-url="{read_url}" data-server-now="{now}" data-host="{host}">
+          <p style="margin:0 0 .45rem 0;"><strong>{title}</strong></p>
+          <p style="margin:0 0 .5rem 0;">{why_what}</p>
+          <details style="margin:0 0 .85rem 0;">
+            <summary class="muted" style="cursor:pointer;">{why_browser_summary}</summary>
+            <div class="muted" style="margin-top:.45rem;line-height:1.5;">
+              <p style="margin:0 0 .4rem 0;">{detail_already}</p>
+              <p style="margin:0 0 .4rem 0;">{detail_key_role}</p>
+              <p style="margin:0 0 .4rem 0;">{detail_local}</p>
+              <p style="margin:0;">{detail_apps}</p>
+            </div>
+          </details>
+          <div style="border-top:1px solid var(--border);padding-top:.75rem;">
+            <p style="margin:0 0 .3rem 0;"><strong>{s1_title}</strong> {h_step1}</p>
+            <p class="muted" style="margin:0 0 .4rem 0;">{s1_desc}</p>
+            <button type="button" id="lockGenKeyBtn" style="margin-top:.2rem;">{btn_gen}</button>
+          </div>
+          <div id="lockBootstrapKeyPanel" hidden style="margin-top:.85rem;padding:.75rem;border:1px solid var(--border);border-radius:8px;background:#0b1220;">
+            <p style="margin:0 0 .35rem 0;"><strong>{pub_lbl}:</strong> <code id="lockBootstrapPubOut"></code></p>
+            <p class="muted" style="margin:0 0 .45rem 0;">{backup_tip}</p>
+            <button type="button" id="lockRedownloadBtn" class="secondary sm">{btn_redl}</button>
+          </div>
+          <div id="lockBootstrapMsg" hidden style="margin-top:.75rem;margin-bottom:0;"></div>
+          <div style="border-top:1px solid var(--border);margin-top:.85rem;padding-top:.75rem;">
+            <p style="margin:0 0 .35rem 0;"><strong>{s2_title}</strong> {h_once}</p>
+            <p class="muted" style="margin:0 0 .5rem 0;">{s2_desc}</p>
+            <label style="display:flex;align-items:flex-start;gap:.5rem;margin:0 0 .65rem 0;cursor:pointer;font-weight:normal;color:var(--text);">
+              <input type="checkbox" id="lockBackupConfirmChk" style="margin-top:.2rem;">
+              <span>{chk_lbl}</span>
+            </label>
+            <form id="lockBootstrapForm" method="post" action="{admin_base}/lock/bootstrap" style="margin:0;">
+              <input type="hidden" name="csrf" value="{csrf}">
+              <input type="hidden" id="lockDelegationJsonInput" name="delegation_json" value="">
+              <button type="submit" id="lockActivateSubmitBtn" disabled style="margin-top:0;">{btn_activate}</button>
+            </form>
+          </div>
+          {cli_fallback}
+        </div>"#,
+        lock_pub = escape_html(lock_pub),
+        write_url = escape_html(&canonical_write),
+        read_url = escape_html(&clean_read),
+        now = now,
+        host = escape_html(&host),
+        title = t(
+            is_de,
+            "Online-Gutscheinschutz einmalig aktivieren (dauert ~30 Sekunden)",
+            "Activate online voucher protection once (~30 seconds)",
+        ),
+        why_what = t(
+            is_de,
+            "Postfach &amp; Backups laufen bereits mit einem automatischen vorläufigen „Namensschild“. Für <strong>Online-Gutscheine</strong> braucht dein Server zusätzlich eine einmalige, von dir unterschriebene <strong>Vollmacht (Delegation)</strong> für genau diesen Sperr-Schlüssel und genau diese Server-Adresse — der Server sieht dabei weiterhin niemals Beträge, Währungen oder Personen.",
+            "Mailbox sync &amp; backups already work using an automatic temporary identifier. For <strong>online vouchers</strong>, your server additionally needs a one-time signed <strong>authorization (delegation)</strong> from you confirming this exact lock key and server address — the server still never sees amounts, currencies, or identities.",
+        ),
+        why_browser_summary = t(
+            is_de,
+            "Warum ist das nötig?",
+            "Why is this needed?",
+        ),
+        detail_already = t(
+            is_de,
+            "<strong>1. Warum laufen Postfach &amp; Backups schon, Online-Gutscheine aber noch nicht?</strong> Für Kontaktkarten, verschlüsselte Backups und Nachrichten genügt ein automatisch erzeugter vorläufiger Ersatz-Schlüssel als eindeutiges „Namensschild“. Online-Gutscheine brauchen zusätzlich eine vom Betreiber unterschriebene Vollmacht (Delegation), die genau diesen Sperr-Schlüssel und genau diese Server-URL bestätigt.",
+            "<strong>1. Why do mailbox &amp; backups already work, while online vouchers do not?</strong> Contact cards, encrypted backups, and messages only need an automatically generated temporary key as a unique name tag. Online vouchers additionally need an operator-signed authorization (delegation) confirming this exact lock key and server URL.",
+        ),
+        detail_key_role = t(
+            is_de,
+            "<strong>2. Warum sind Betreiber-Schlüssel und Sperr-Schlüssel getrennt — und warum unterschreibt der Server nicht selbst?</strong> Der Sperr-Schlüssel liegt auf dem Server und stempelt im Alltag die Gutschein-Sperren. Der Betreiber-Schlüssel (Hauptschlüssel) gehört nur dir offline (z.&nbsp;B. im Passwort-Manager). Würde der Server seine Vollmacht selbst unterschreiben, gäbe es bei einem Server-Einbruch keine echte Trennung — und du hättest keinen eigenen Hauptschlüssel, um den Server später geordnet umzuziehen oder abzuschalten.",
+            "<strong>2. Why are operator key and lock key separate — and why doesn't the server sign itself?</strong> The lock key lives on the server and stamps everyday voucher locks. The operator key (master key) belongs solely to you offline (e.g. in a password manager). If the server signed its own authorization, a server breach would break key separation — and you would have no independent master key to cleanly move or retire the server later.",
+        ),
+        detail_local = t(
+            is_de,
+            "<strong>3. Was passiert genau beim Klick — und was ist bei Verlust?</strong> Das Schlüsselpaar wird ausschließlich lokal in deinem Browser erzeugt; der private Schlüssel verlässt dein Gerät niemals und wird nicht an den Server gesendet. Im Alltag brauchst du ihn nicht mehr — er gehört sicher in den Passwort-Manager (nur für späteren Domain-Umzug oder Abschaltung). Nach dem Aktivieren werden öffentlicher Schlüssel und Vollmacht einmalig und nicht überschreibbar in der Datenbank gespeichert (ein späterer Eintrag in der Konfigurationsdatei hat weiterhin Vorrang). Bei Verlust kann der Schlüssel über dieses Webinterface nicht einfach neu vergeben werden — sichere also unbedingt zuerst das Backup!",
+            "<strong>3. What happens on click — and what if the key is lost?</strong> The keypair is generated exclusively inside your browser; the private key never leaves your device and is never sent to the server. You will not need it in daily operation — store it safely in a password manager (only for a future domain move or retirement). After activation, the public key and signed authorization are stored once in the database and locked against overwriting (a later entry in the config file still takes precedence). If the private key is lost, it cannot be reset through this web panel — always verify your backup before activating!",
+        ),
+        detail_apps = t(
+            is_de,
+            "<strong>4. Was ändert sich für bereits verbundene Apps?</strong> Der bisherige vorläufige Ersatz-Schlüssel wechselt auf deinen neuen echten Betreiber-Schlüssel; der eigentliche Sperr-Schlüssel bleibt unverändert. Neue Nutzer merken nichts. Wer diesen Server vorher schon in der Human-Money-App gespeichert hatte, entfernt ihn dort einmal und fügt ihn neu hinzu. Bestehende Online-Gutscheine sind nicht betroffen, weil vorher noch keine freigegeben werden durften.",
+            "<strong>4. What changes for already-connected apps?</strong> The previous temporary key switches to your new real operator key while the server's lock key stays unchanged. New users notice nothing. Anyone who already added this server in the Human Money App beforehand simply removes it once and adds it again. Existing online vouchers are unaffected because none could be authorized before.",
+        ),
+        s1_title = t(
+            is_de,
+            "Schritt 1: Betreiber-Schlüssel lokal erzeugen &amp; sichern",
+            "Step 1: Generate &amp; back up operator key locally",
+        ),
+        s1_desc = t(
+            is_de,
+            "Erzeugt deinen Hauptschlüssel ausschließlich hier im Browser und lädt ihn direkt als Backup-Datei (<code>.key</code>) herunter — ohne Server-Upload und ohne SSH.",
+            "Creates your master key exclusively in this browser and downloads it directly as a backup file (<code>.key</code>) — no server upload and no SSH needed.",
+        ),
+        btn_gen = t(
+            is_de,
+            "1. Schlüssel erzeugen &amp; Backup herunterladen",
+            "1. Generate Key &amp; Download Backup",
+        ),
+        pub_lbl = t(
+            is_de,
+            "Dein öffentlicher Betreiber-Schlüssel",
+            "Your public operator key",
+        ),
+        backup_tip = t(
+            is_de,
+            "Speichere die heruntergeladene <code>.key</code>-Datei sofort sicher im Passwort-Manager oder auf einem USB-Stick. Im Alltag brauchst du sie nicht — nur für einen späteren Umzug oder eine Abschaltung. Bei Verlust kann sie hier nicht neu vergeben werden. Lade sie <strong>niemals</strong> auf diesen Server hoch.",
+            "Save the downloaded <code>.key</code> file right away in your password manager or on a USB stick. You won't need it in daily use — only for a future move or retirement. It cannot be reset here if lost. <strong>Never</strong> upload it to this server.",
+        ),
+        btn_redl = t(
+            is_de,
+            "Backup-Datei erneut herunterladen",
+            "Download backup file again",
+        ),
+        s2_title = t(
+            is_de,
+            "Schritt 2: Vollmacht aktivieren (einmalig)",
+            "Step 2: Activate authorization (one-time)",
+        ),
+        s2_desc = if is_de {
+            format!(
+                "Es werden <strong>nur</strong> dein öffentlicher Schlüssel und die unterschriebene Vollmacht für <code>{}</code> an den Server gesendet — niemals der private Schlüssel. Danach ist diese Einrichtung dauerhaft gesperrt.",
+                escape_html(&canonical_write)
+            )
+        } else {
+            format!(
+                "<strong>Only</strong> your public key and the signed authorization for <code>{}</code> are sent to this server — never the private key. Afterwards this setup is permanently locked.",
+                escape_html(&canonical_write)
+            )
+        },
+        chk_lbl = t(
+            is_de,
+            "Ich habe die heruntergeladene Schlüssel-Datei sicher auf meinem eigenen Gerät gespeichert.",
+            "I have safely saved the downloaded secret key file on my own device.",
+        ),
+        btn_activate = t(
+            is_de,
+            "2. Online-Gutscheinschutz jetzt aktivieren",
+            "2. Activate Online Voucher Protection Now",
+        ),
+        admin_base = escape_html(admin_base),
+        csrf = escape_html(csrf),
+        cli_fallback = cli_fallback
+    )
+}
+
 pub(crate) async fn render_overview_tab(
     state: &AppState,
     admin_base: &str,
@@ -1106,10 +1300,16 @@ pub(crate) async fn render_overview_tab(
                     d.get("read_url").and_then(|v| v.as_str()).unwrap_or(""),
                 )
             });
+            let effective_admin = state
+                .db
+                .effective_admin_pubkey(&state.config)
+                .unwrap_or_default();
+            let bootstrapped_from_db = state.config.server.admin_pubkey.is_empty()
+                && state.db.has_bootstrapped_admin_pubkey();
             // Keep exact EN badge markup (<span class="badge ok">Delegated</span>) for existing test compatibility
             let (delegation_badge, delegation_txt, delegation_warning_html) =
                 match crate::admin_cli::evaluate_delegation_health(
-                    &state.config.server.admin_pubkey,
+                    &effective_admin,
                     lock_pub,
                     &expected_write_url,
                     &expected_read_url,
@@ -1148,21 +1348,19 @@ pub(crate) async fn render_overview_tab(
                         ),
                         t(
                             is_de,
-                            "Nicht delegiert (<code>server.admin_pubkey</code> ist leer)",
-                            "Not delegated (<code>server.admin_pubkey</code> is empty)",
+                            "Nicht delegiert (noch kein Betreiber-Schlüssel hinterlegt)",
+                            "Not delegated (no operator key configured yet)",
                         )
                         .to_string(),
-                        if is_de {
-                            format!(
-                                r#"<div class="alert warn"><strong>Online-Gutscheinschutz noch nicht aktiviert:</strong> <code>server.admin_pubkey</code> ist leer und <code>lock.delegation</code> fehlt. Clients zeigen diesen Server als ungeprüft an.<br>1. Lokal ausführen: <code>human-money-postbox admin-keygen --out-key admin.key</code><br>2. <code>admin_pubkey</code> unter <code>[server]</code> in <code>config.toml</code> eintragen und neu starten.<br>3. Ausführen: <code>human-money-postbox activate-lock --url {} --sk-file admin.key</code></div>"#,
-                                escape_html(&expected_write_url)
-                            )
-                        } else {
-                            format!(
-                                r#"<div class="alert warn"><strong>Online voucher protection not yet activated:</strong> <code>server.admin_pubkey</code> is empty and <code>lock.delegation</code> is missing. Clients reject online protection as unverified.<br>1. Run locally: <code>human-money-postbox admin-keygen --out-key admin.key</code><br>2. Set <code>admin_pubkey</code> under <code>[server]</code> in <code>config.toml</code> and restart.<br>3. Run: <code>human-money-postbox activate-lock --url {} --sk-file admin.key</code></div>"#,
-                                escape_html(&expected_write_url)
-                            )
-                        },
+                        render_lock_bootstrap_box(
+                            &state.config,
+                            admin_base,
+                            csrf,
+                            lock_pub,
+                            &expected_write_url,
+                            now,
+                            is_de,
+                        ),
                     ),
                     crate::admin_cli::DelegationHealth::Missing => (
                         t(
@@ -1266,8 +1464,8 @@ pub(crate) async fn render_overview_tab(
             );
             let h_delegation = help_icon(
                 is_de,
-                "Bestätigung durch deinen Offline-/App-Betreiberschlüssel, dass genau dieser Server und diese URL für Online-Gutscheine autorisiert sind. Dein Hauptschlüssel liegt dabei niemals auf dem Server.",
-                "Signed authorization from your offline/app operator key proving this server and URL are authorized for online vouchers. Your master key never resides on the server.",
+                "Vom Betreiber unterschriebene Vollmacht, die genau diesen Sperr-Schlüssel und genau diese Server-URL bestätigt. Sperr-Schlüssel (auf dem Server für den Alltag) und Betreiber-Schlüssel (offline im Passwort-Manager für Umzug oder Abschaltung) bleiben getrennt. Wer den Server schon vor der Aktivierung in der App gespeichert hatte, entfernt ihn dort einmal und fügt ihn neu hinzu.",
+                "Operator-signed authorization confirming this exact lock key and server URL. This keeps the everyday server lock key separate from your offline master key (stored in a password manager for future moves or retirement). Anyone who added this server before activation simply removes and re-adds it once in the app.",
             );
             let h_frozen = help_icon(
                 is_de,
@@ -1305,6 +1503,33 @@ pub(crate) async fn render_overview_tab(
                 "Safe cleanup (Garbage Collection): deletes ONLY lock buckets whose expiry + 30-day grace period has fully elapsed. Active vouchers are never touched.",
             );
 
+            let admin_key_line_html = if bootstrapped_from_db && !effective_admin.is_empty() {
+                let h_db_key = help_icon(
+                    is_de,
+                    "Dieser Betreiber-Schlüssel wurde einmalig über /admin eingerichtet und ist nicht überschreibbar in der Datenbank gespeichert. Optional kannst du ihn zusätzlich in config.toml eintragen — die Konfigurationsdatei hat immer Vorrang.",
+                    "This operator key was configured once via /admin and is stored write-once in the database. Optionally, you can also add it to config.toml — the config file always takes precedence.",
+                );
+                let admin_copy_tip = tip_attr(
+                    is_de,
+                    "Kopiert den öffentlichen Betreiber-Schlüssel in die Zwischenablage.",
+                    "Copies the public operator key to your clipboard.",
+                );
+                format!(
+                    r#"<p><strong>{lbl}:</strong> <code title="{pk}">{pk}</code> <button type="button" class="secondary sm"{admin_copy_tip} data-copy="{pk}">{btn_copy}</button> {h_db_key}</p>"#,
+                    lbl = t(
+                        is_de,
+                        "Betreiber-Schlüssel (in DB gespeichert)",
+                        "Operator Pubkey (stored in DB)",
+                    ),
+                    pk = escape_html(&effective_admin),
+                    admin_copy_tip = admin_copy_tip,
+                    btn_copy = t(is_de, "Kopieren", "Copy"),
+                    h_db_key = h_db_key
+                )
+            } else {
+                String::new()
+            };
+
             let _ = write!(
                 body,
                 r#"<div class="card">
@@ -1312,6 +1537,7 @@ pub(crate) async fn render_overview_tab(
                 {delegation_warning_html}
                 <p class="muted">{st_ts}</p>
                 <p><strong>{lbl_lock_pub}:</strong> <code title="{lock_pub}">{lock_pub}</code> <button type="button" class="secondary sm"{copy_tip} data-copy="{lock_pub}">{btn_copy}</button></p>
+                {admin_key_line_html}
                 <p><strong>{lbl_deleg}:</strong> {delegation} {h_delegation}</p>
                 <div class="row">
                   <div>

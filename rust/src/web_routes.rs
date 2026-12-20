@@ -234,12 +234,14 @@ pub(crate) fn layout_html_with_lang(
   input, select, textarea {{ width:100%; padding:.6rem .75rem; background:#0b1220; border:1px solid var(--border); border-radius:8px; color:var(--text); font-size:.95rem; }}
   input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible {{ outline:2px solid var(--acc); outline-offset:2px; }}
   input[readonly] {{ opacity:.85; }}
+  input[type="checkbox"] {{ width:auto; padding:0; flex:0 0 auto; }}
   .row {{ display:grid; grid-template-columns:1fr 1fr; gap:1rem; }}
   @media(max-width:760px){{ .row{{ grid-template-columns:1fr; }} }}
   button,.btn {{ display:inline-flex; align-items:center; justify-content:center; gap:.35rem; margin-top:.75rem; min-height:40px; padding:.55rem .95rem; background:var(--acc); color:#062033; font-weight:600; border:0; border-radius:8px; cursor:pointer; text-decoration:none; font-size:.9rem; }}
   button.danger {{ background:var(--err); color:#fff; }}
   button.secondary,.btn.secondary {{ background:#334155; color:var(--text); }}
   button.sm,.btn.sm {{ margin-top:0; min-height:38px; padding:.35rem .65rem; font-size:.8rem; }}
+  button:disabled,.btn:disabled {{ opacity:.45; cursor:not-allowed; }}
   .badge {{ display:inline-block; padding:.2rem .55rem; border-radius:999px; font-size:.78rem; font-weight:600; }}
   .badge.ok {{ background:#14532d; color:#86efac; }}
   .badge.warn {{ background:#451a03; color:#fcd34d; }}

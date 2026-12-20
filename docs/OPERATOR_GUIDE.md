@@ -95,11 +95,24 @@ Because `AnchorManifest` pins only your cryptographic keys (`admin_pub`, `lock_p
 
 ---
 
-## 8. Headless Lock Activation Without the App
+## 8. Lock Activation (`/admin` Browser Setup & Headless CLI)
+
+Clients refuse to use a postbox for online double-spend protection (`unverified`) unless `lock.delegation` is signed by the server's operator key (`admin_pub`) and matches the live `write_url` and `read_url`.
+
+### Option A — One-Time Activation in `/admin` (No SSH Required)
+
+If neither `server.admin_pubkey` (in `config.toml`) nor a delegation (in `postbox.redb`) exists yet, the **Sync-Lock Service** card in `/admin` shows a guided **2-step activation box** (DE/EN) with plain-language explanations:
+
+1. **Generate & download locally:** Your browser generates an Ed25519 keypair via WebCrypto, downloads the 64-hex secret key backup (`.key`, compatible with `activate-lock --sk-file`), signs the 5-field `HUMOCO-LOCK-DELEGATE-V1` delegation locally, and self-verifies the signature. The secret key **never leaves your browser**.
+2. **Confirm & activate:** After confirming you saved the backup file offline, `/admin` submits **only** the public key and signed delegation via a CSRF-protected `POST /admin/lock/bootstrap` form. The server atomically stores both once inside `postbox.redb` (`SERVER_META["bootstrapped_admin_pubkey"]` + `lock_delegation`) and permanently locks `/admin` against overwriting them.
+
+> **Precedence:** If you ever set `server.admin_pubkey` in `config.toml` later, `config.toml` always takes precedence over the DB-bootstrapped key. Older browsers without WebCrypto Ed25519 automatically expand the CLI fallback below.
+
+### Option B — Headless CLI Activation
 
 > **Tip:** The interactive SSH installer ([`scripts/install.sh`](../scripts/install.sh)) automates all three steps below on new servers (`admin-keygen`, `config.toml`, `check-config`, and `activate-lock` once HTTPS is reachable).
 
-Clients refuse to use a postbox for online double-spend protection (`unverified`) unless `lock.delegation` is signed by `server.admin_pubkey` and matches the live `write_url` and `read_url`. If you operate a public/community Rust postbox without pairing it as an "Own Postbox" inside `human-money-app`, activate the delegation with the built-in CLI:
+If you prefer storing `admin_pubkey` directly in `config.toml` or operate a server without WebCrypto browser access, activate the delegation with the built-in CLI:
 
 1. **Generate an operator keypair locally** (never place the secret key in `config.toml` or on an untrusted host):
    ```bash
@@ -121,10 +134,11 @@ Startup logs and the `/admin` Sync-Lock card both warn explicitly whenever `serv
 
 - **No in-panel self-updater by design:** The running daemon stays locked down (`ProtectSystem=strict` / unprivileged container `USER humoco`) and never modifies its own executable or restarts itself.
 - **Passive `/admin` update check:** By default (`[updates] enabled = true`), the server fetches the offline-signed `postbox-release-manifest.json` every 24 hours from GitHub Releases (with fallback to `https://manifest.menschlich-miteinander.org/postbox-release-manifest.json`) without sending any server identifiers or user data. `/admin` reads the cached result in 0 ms and shows a copyable SSH command; `security: true` releases trigger a high-contrast banner and a one-shot alert via `[notifications]`. Set `[updates] enabled = false` for offline or air-gapped networks.
-- **1-command verified SSH update:** Servers installed with `install.sh` ship with `/usr/local/sbin/human-money-postbox-update`:
+- **1-command verified SSH update:** Servers installed with `install.sh` (from `v0.4.11` onward) ship with `/usr/local/sbin/human-money-postbox-update`:
   ```bash
   sudo human-money-postbox-update
   ```
+  *(Older servers installed before `v0.4.11` can run `sudo bash scripts/install.sh --update` once to install `/usr/local/sbin/human-money-postbox-update` without touching `config.toml` or `postbox.redb`.)*
   - **Native Linux:** Verifies the Ed25519 manifest signature (`HUMOCO-POSTBOX-RELEASE-MANIFEST-V1\n`) and exact binary size + `SHA-256` using the *already-installed* binary (`verify-release`), runs `check-config --print-bind` BEFORE stopping the service, atomically swaps the binary, polls `/health`, and rolls back **only the binary** (`.prev`) if startup fails.
   - **Docker Compose:** Verifies the signed `@sha256:...` image digest via `verify-release --docker`, pulls that exact digest, validates `config.toml`, updates `docker-compose.yml`, checks container health via `docker inspect`, and rolls back `docker-compose.yml` on failure.
 - **Lock DB safety:** Update rollbacks **never** touch or restore `postbox.redb` (see Section 1).

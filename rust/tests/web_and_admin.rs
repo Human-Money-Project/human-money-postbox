@@ -2866,3 +2866,497 @@ async fn test_admin_ui_lang_cookie_suspend_confirm_and_edit_banner() {
     assert!(back_en_html.contains("Account Duration After Redemption"));
     assert!(back_en_html.contains("Code Redeemable For"));
 }
+
+fn sign_test_lock_delegation(
+    admin_sk: &SigningKey,
+    lock_pub: [u8; 32],
+    write_url: &str,
+    read_url: &str,
+    issued_at: u64,
+) -> human_money_postbox::locks::LockDelegation {
+    use ed25519_dalek::Signer as _;
+    let admin_pub = admin_sk.verifying_key().to_bytes();
+    let msg = human_money_postbox::crypto::format_lock_delegate_signature_message(
+        &hex::encode(admin_pub),
+        &hex::encode(lock_pub),
+        write_url,
+        read_url,
+        issued_at,
+    );
+    let sig = admin_sk.sign(msg.as_bytes()).to_bytes();
+    human_money_postbox::locks::LockDelegation {
+        admin_pub,
+        lock_pub,
+        write_url: write_url.to_string(),
+        read_url: read_url.to_string(),
+        issued_at,
+        sig,
+    }
+}
+
+fn extract_admin_csrf(html: &str) -> String {
+    let marker = r#"name="csrf" value=""#;
+    html.split(marker)
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("csrf hidden input in /admin HTML")
+        .to_string()
+}
+
+fn base_bootstrap_test_config(admin_pw: &str) -> Config {
+    let mut cfg = Config::default();
+    cfg.server.admin_pubkey = String::new();
+    cfg.mode.enable_admin_app = false;
+    cfg.mode.enable_public_registration = true;
+    cfg.mode.registration_gates = vec!["code".to_string()];
+    cfg.lock.enabled = true;
+    cfg.security.admin_token_hash = hash_admin_token(admin_pw).unwrap();
+    cfg.security.ip_requests_per_minute = 5000;
+    cfg.security.pubkey_requests_per_minute = 5000;
+    cfg
+}
+
+#[tokio::test]
+async fn admin_lock_bootstrap_renders_ui_and_activates_once() {
+    let srv = TestServer::start(base_bootstrap_test_config("pw-bs-ui")).await;
+    let sess_cookie = login_admin_session_cookie(&srv, "pw-bs-ui").await;
+    let (admin_sk, admin_pk) = gen_keypair();
+
+    // Positive baseline: before bootstrap, ?info returns fallback drop_pub and null delegation
+    let info_before: serde_json::Value = srv
+        .client
+        .get(format!("{}/sync.php?info", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(info_before["drop_pub"].as_str(), Some(admin_pk.as_str()));
+    assert!(info_before["lock"]["delegation"].is_null());
+    let lock_pub_bytes = srv.state.db.lock_pubkey_bytes().unwrap();
+    let write_url = format!("{}/sync.php", srv.base_url);
+    let read_url = srv.state.config.read_url();
+
+    // /admin renders EN & DE 2-step bootstrap card with strict CSP intact
+    let en_resp = srv
+        .client
+        .get(format!("{}/admin", srv.base_url))
+        .header(reqwest::header::COOKIE, &sess_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(en_resp.status().as_u16(), 200);
+    let csp = en_resp
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(csp.contains("default-src 'none'") && csp.contains("form-action 'self'"));
+    let en_html = en_resp.text().await.unwrap();
+    assert!(en_html.contains("input[type=\"checkbox\"]"));
+    assert!(en_html.contains("id=\"lockBootstrapBox\""));
+    assert!(en_html.contains("Why is this needed?"));
+    assert!(en_html.contains("removes it once and adds it again"));
+    assert!(!en_html.contains("fallback_drop_pub"));
+    assert!(en_html.contains("1. Generate Key &amp; Download Backup"));
+    assert!(en_html.contains("2. Activate Online Voucher Protection Now"));
+    assert!(en_html.contains(&format!("activate-lock --url {}", write_url)));
+    let csrf = extract_admin_csrf(&en_html);
+
+    let de_html = srv
+        .client
+        .get(format!("{}/admin", srv.base_url))
+        .header(reqwest::header::COOKIE, &sess_cookie)
+        .header("Accept-Language", "de-DE,de;q=0.9")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(de_html.contains("Online-Gutscheinschutz einmalig aktivieren"));
+    assert!(de_html.contains("Warum ist das nötig?"));
+    assert!(de_html.contains("entfernt ihn dort einmal und fügt ihn neu hinzu"));
+    assert!(!de_html.contains("fallback_drop_pub"));
+    assert!(de_html.contains("1. Schlüssel erzeugen &amp; Backup herunterladen"));
+    assert!(de_html.contains("2. Online-Gutscheinschutz jetzt aktivieren"));
+
+    // Submit valid first bootstrap delegation via CSRF-protected POST form
+    let now = unix_now();
+    let del1 = sign_test_lock_delegation(&admin_sk, lock_pub_bytes, &write_url, &read_url, now);
+    let del1_json = serde_json::to_string(&del1).unwrap();
+    let post1 = srv
+        .client
+        .post(format!("{}/admin/lock/bootstrap", srv.base_url))
+        .header(reqwest::header::COOKIE, &sess_cookie)
+        .form(&[
+            ("csrf", csrf.as_str()),
+            ("delegation_json", del1_json.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post1.status().as_u16(), 303);
+
+    let after_html = srv
+        .client
+        .get(format!("{}/admin", srv.base_url))
+        .header(reqwest::header::COOKIE, &sess_cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(after_html.contains(r#"<span class="badge ok">Delegated</span>"#));
+    assert!(!after_html.contains("id=\"lockBootstrapBox\""));
+    assert!(after_html.contains("Operator Pubkey (stored in DB)"));
+    assert!(after_html.contains(&admin_pk));
+
+    let info_after: serde_json::Value = srv
+        .client
+        .get(format!("{}/sync.php?info", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info_after["drop_pub"].as_str(), Some(admin_pk.as_str()));
+    assert_eq!(
+        info_after["lock"]["delegation"]["admin_pub"].as_str(),
+        Some(admin_pk.as_str())
+    );
+    assert_eq!(
+        info_after["lock"]["delegation"]["write_url"].as_str(),
+        Some(write_url.as_str())
+    );
+    assert_eq!(
+        info_after["lock"]["delegation"]["read_url"].as_str(),
+        Some(read_url.as_str())
+    );
+}
+
+#[tokio::test]
+async fn admin_lock_bootstrap_blocks_overwrite_and_honors_config_precedence() {
+    let srv = TestServer::start(base_bootstrap_test_config("pw-bs-once")).await;
+    let sess_cookie = login_admin_session_cookie(&srv, "pw-bs-once").await;
+    let dash_html = srv
+        .client
+        .get(format!("{}/admin", srv.base_url))
+        .header(reqwest::header::COOKIE, &sess_cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = extract_admin_csrf(&dash_html);
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (other_sk, other_pk) = gen_keypair();
+    let lock_pub_bytes = srv.state.db.lock_pubkey_bytes().unwrap();
+    let write_url = format!("{}/sync.php", srv.base_url);
+    let read_url = srv.state.config.read_url();
+    let now = unix_now();
+
+    let del1 = sign_test_lock_delegation(&admin_sk, lock_pub_bytes, &write_url, &read_url, now);
+    srv.state
+        .db
+        .bootstrap_admin_pubkey_and_delegation(&srv.state.config, del1, now)
+        .expect("initial bootstrap must succeed");
+
+    // Second bootstrap attempt with another key MUST fail closed with 409 (both DB and HTTP)
+    let del2 = sign_test_lock_delegation(&other_sk, lock_pub_bytes, &write_url, &read_url, now + 1);
+    match srv
+        .state
+        .db
+        .bootstrap_admin_pubkey_and_delegation(&srv.state.config, del2.clone(), now + 1)
+        .expect_err("second bootstrap must fail closed with 409")
+    {
+        DbError::Http { status, .. } => assert_eq!(status, 409),
+        other => panic!("expected Http 409 on second bootstrap, got {other:?}"),
+    }
+    let del2_json = serde_json::to_string(&del2).unwrap();
+    let post2 = srv
+        .client
+        .post(format!("{}/admin/lock/bootstrap", srv.base_url))
+        .header(reqwest::header::COOKIE, &sess_cookie)
+        .form(&[
+            ("csrf", csrf.as_str()),
+            ("delegation_json", del2_json.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post2.status().as_u16(), 303);
+    assert_eq!(
+        srv.state
+            .db
+            .effective_admin_pubkey(&srv.state.config)
+            .as_deref(),
+        Some(admin_pk.as_str())
+    );
+    assert_eq!(
+        hex::encode(
+            srv.state
+                .db
+                .get_lock_delegation()
+                .unwrap()
+                .unwrap()
+                .admin_pub
+        ),
+        admin_pk
+    );
+
+    // Restart persistence + config.toml precedence (using RAII TempDir so redb unlocks cleanly)
+    let persist_dir = tempfile::TempDir::new().expect("create persist temp dir");
+    let persist_db_path = persist_dir.path().join("persist.redb");
+    let mut persist_cfg = base_bootstrap_test_config("pw-bs-persist");
+    persist_cfg.server.db_path = persist_db_path.clone();
+    persist_cfg.server.public_base_url = "https://persist.example.org".to_string();
+    let persist_db = human_money_postbox::db::SyncDb::open(&persist_db_path, "").unwrap();
+    let p_lock_pub = persist_db.lock_pubkey_bytes().unwrap();
+    let p_del = sign_test_lock_delegation(
+        &admin_sk,
+        p_lock_pub,
+        "https://persist.example.org/sync.php",
+        &persist_cfg.read_url(),
+        now,
+    );
+    persist_db
+        .bootstrap_admin_pubkey_and_delegation(&persist_cfg, p_del, now)
+        .expect("bootstrap on persist DB must succeed");
+    drop(persist_db);
+
+    let reopened = human_money_postbox::db::SyncDb::open(&persist_db_path, "").unwrap();
+    assert_eq!(
+        reopened.effective_admin_pubkey(&persist_cfg).as_deref(),
+        Some(admin_pk.as_str())
+    );
+    let mut override_cfg = persist_cfg;
+    override_cfg.server.admin_pubkey = other_pk.clone();
+    assert_eq!(
+        reopened.effective_admin_pubkey(&override_cfg).as_deref(),
+        Some(other_pk.as_str())
+    );
+    match reopened
+        .bootstrap_admin_pubkey_and_delegation(&override_cfg, del2, now + 10)
+        .expect_err("bootstrap must fail with 409 when config.toml sets admin_pubkey")
+    {
+        DbError::Http { status, .. } => assert_eq!(status, 409),
+        other => panic!("expected Http 409, got {other:?}"),
+    }
+    drop(reopened);
+    drop(persist_dir);
+}
+
+#[tokio::test]
+async fn admin_lock_bootstrap_key_authorizes_redelegation_and_revocation() {
+    use ed25519_dalek::Signer as _;
+
+    let srv = TestServer::start(base_bootstrap_test_config("pw-bs-auth")).await;
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (other_sk, other_pk) = gen_keypair();
+    let lock_pub_bytes = srv.state.db.lock_pubkey_bytes().unwrap();
+    let write_url = format!("{}/sync.php", srv.base_url);
+    let read_url = srv.state.config.read_url();
+    let now = unix_now();
+
+    let del1 = sign_test_lock_delegation(&admin_sk, lock_pub_bytes, &write_url, &read_url, now);
+    srv.state
+        .db
+        .bootstrap_admin_pubkey_and_delegation(&srv.state.config, del1, now)
+        .expect("initial bootstrap must succeed");
+
+    // Re-delegation signed by bootstrapped key -> 200; other key -> 403
+    let del_renew =
+        sign_test_lock_delegation(&admin_sk, lock_pub_bytes, &write_url, &read_url, now + 5);
+    let renew_body = serde_json::to_vec(&del_renew).unwrap();
+    let renew_ts = (now + 5) as i64;
+    let renew_nonce = random_hex(16);
+    let renew_msg = human_money_postbox::crypto::format_admin_put_lock_delegate_message(
+        renew_ts,
+        &renew_nonce,
+        &sha256_hex(&renew_body),
+    );
+    let renew_sig = hex::encode(admin_sk.sign(renew_msg.as_bytes()).to_bytes());
+    let r_renew = srv
+        .client
+        .put(format!("{}/sync.php?lock_delegate", srv.base_url))
+        .header("X-Drop-Pubkey", &admin_pk)
+        .header("X-Drop-Timestamp", renew_ts.to_string())
+        .header("X-Drop-Nonce", &renew_nonce)
+        .header("X-Drop-Signature", &renew_sig)
+        .body(renew_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_renew.status().as_u16(), 200);
+
+    let other_nonce = random_hex(16);
+    let other_msg = human_money_postbox::crypto::format_admin_put_lock_delegate_message(
+        renew_ts,
+        &other_nonce,
+        &sha256_hex(&renew_body),
+    );
+    let other_sig = hex::encode(other_sk.sign(other_msg.as_bytes()).to_bytes());
+    let r_other = srv
+        .client
+        .put(format!("{}/sync.php?lock_delegate", srv.base_url))
+        .header("X-Drop-Pubkey", &other_pk)
+        .header("X-Drop-Timestamp", renew_ts.to_string())
+        .header("X-Drop-Nonce", &other_nonce)
+        .header("X-Drop-Signature", &other_sig)
+        .body(renew_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_other.status().as_u16(), 403);
+
+    // PUT ?revoke signed by bootstrapped key -> 200
+    let mut notice = human_money_postbox::crypto::RevocationNotice {
+        drop_pub: admin_pk.clone(),
+        write_url,
+        issued_at: now + 6,
+        effective_at: now + 86_400,
+        replacement: None,
+        reason: Some("Planned sunset test".to_string()),
+        signature: String::new(),
+    };
+    let rev_msg = human_money_postbox::crypto::canonical_revocation_message(&notice);
+    notice.signature = hex::encode(admin_sk.sign(rev_msg.as_bytes()).to_bytes());
+    let rev_body = serde_json::to_vec(&notice).unwrap();
+    let rev_nonce = random_hex(16);
+    let rev_ts = (now + 6) as i64;
+    let rev_req_msg = human_money_postbox::crypto::format_admin_put_revoke_message(
+        rev_ts,
+        &rev_nonce,
+        &sha256_hex(&rev_body),
+    );
+    let rev_req_sig = hex::encode(admin_sk.sign(rev_req_msg.as_bytes()).to_bytes());
+    let r_rev = srv
+        .client
+        .put(format!("{}/sync.php?revoke", srv.base_url))
+        .header("X-Drop-Pubkey", &admin_pk)
+        .header("X-Drop-Timestamp", rev_ts.to_string())
+        .header("X-Drop-Nonce", &rev_nonce)
+        .header("X-Drop-Signature", &rev_req_sig)
+        .body(rev_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rev.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn admin_lock_bootstrap_rejects_bad_sig_wrong_url_and_placeholder_config() {
+    let mut cfg = Config::default();
+    cfg.server.admin_pubkey = String::new();
+    cfg.mode.enable_admin_app = false;
+    cfg.mode.enable_public_registration = true;
+    cfg.mode.registration_gates = vec!["code".to_string()];
+    cfg.lock.enabled = true;
+    cfg.security.admin_token_hash = hash_admin_token("pw-bootstrap-neg").unwrap();
+    let srv = TestServer::start(cfg).await;
+    let now = unix_now();
+    let (admin_sk, _admin_pk) = gen_keypair();
+    let lock_pub_bytes = srv.state.db.lock_pubkey_bytes().unwrap();
+    let write_url = format!("{}/sync.php", srv.base_url);
+    let read_url = srv.state.config.read_url();
+
+    // 1. Tampered signature -> 401
+    let mut bad_sig =
+        sign_test_lock_delegation(&admin_sk, lock_pub_bytes, &write_url, &read_url, now);
+    bad_sig.sig[0] ^= 0xff;
+    match srv
+        .state
+        .db
+        .bootstrap_admin_pubkey_and_delegation(&srv.state.config, bad_sig, now)
+        .expect_err("tampered signature must fail with 401")
+    {
+        DbError::Http { status, .. } => assert_eq!(status, 401),
+        other => panic!("expected Http 401, got {other:?}"),
+    }
+
+    // 2. Wrong write_url -> 400
+    let bad_url = sign_test_lock_delegation(
+        &admin_sk,
+        lock_pub_bytes,
+        "https://wrong.example.org/sync.php",
+        &read_url,
+        now,
+    );
+    match srv
+        .state
+        .db
+        .bootstrap_admin_pubkey_and_delegation(&srv.state.config, bad_url, now)
+        .expect_err("wrong write_url must fail with 400")
+    {
+        DbError::Http { status, .. } => assert_eq!(status, 400),
+        other => panic!("expected Http 400, got {other:?}"),
+    }
+
+    // 3. Wrong lock_pub -> 400
+    let mut wrong_lock_pub = lock_pub_bytes;
+    wrong_lock_pub[0] ^= 0xaa;
+    let bad_lock = sign_test_lock_delegation(&admin_sk, wrong_lock_pub, &write_url, &read_url, now);
+    match srv
+        .state
+        .db
+        .bootstrap_admin_pubkey_and_delegation(&srv.state.config, bad_lock, now)
+        .expect_err("wrong lock_pub must fail with 400")
+    {
+        DbError::Http { status, .. } => assert_eq!(status, 400),
+        other => panic!("expected Http 400, got {other:?}"),
+    }
+
+    // DB must remain completely untouched after rejected attempts
+    assert!(srv
+        .state
+        .db
+        .effective_admin_pubkey(&srv.state.config)
+        .is_none());
+    assert!(srv.state.db.get_lock_delegation().unwrap().is_none());
+
+    // 4. Placeholder domain sync.example.org -> 400 and UI hides interactive bootstrap box
+    let mut placeholder_cfg = Config::default();
+    placeholder_cfg.server.admin_pubkey = String::new();
+    placeholder_cfg.server.public_base_url = "https://sync.example.org".to_string();
+    placeholder_cfg.mode.enable_admin_app = false;
+    placeholder_cfg.mode.enable_public_registration = true;
+    placeholder_cfg.mode.registration_gates = vec!["code".to_string()];
+    placeholder_cfg.lock.enabled = true;
+    placeholder_cfg.security.admin_token_hash = hash_admin_token("pw-placeholder").unwrap();
+    let placeholder_srv = TestServer::start(placeholder_cfg).await;
+    let ph_del = sign_test_lock_delegation(
+        &admin_sk,
+        placeholder_srv.state.db.lock_pubkey_bytes().unwrap(),
+        "https://sync.example.org/sync.php",
+        &placeholder_srv.state.config.read_url(),
+        now,
+    );
+    match placeholder_srv
+        .state
+        .db
+        .bootstrap_admin_pubkey_and_delegation(&placeholder_srv.state.config, ph_del, now)
+        .expect_err("placeholder sync.example.org must fail with 400")
+    {
+        DbError::Http { status, .. } => assert_eq!(status, 400),
+        other => panic!("expected Http 400, got {other:?}"),
+    }
+    let ph_cookie = login_admin_session_cookie(&placeholder_srv, "pw-placeholder").await;
+    let ph_html = placeholder_srv
+        .client
+        .get(format!("{}/admin", placeholder_srv.base_url))
+        .header(reqwest::header::COOKIE, &ph_cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!ph_html.contains("id=\"lockBootstrapBox\""));
+    assert!(ph_html.contains("sync.example.org"));
+}

@@ -4,7 +4,7 @@
 
 # `human-money-postbox` — Human Money Postbox & Lock Server (Rust & PHP)
 
-**Version:** `0.4.12` · **Protocol:** `protocol_version = 1` · **License:** Apache-2.0
+**Version:** `0.4.13` · **Protocol:** `protocol_version = 1` · **License:** Apache-2.0
 
 </div>
 
@@ -43,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/Human-Money-Project/human-money-pos
 sudo human-money-postbox-update
 ```
 
-> Installed automatically by `install.sh` for both Native (`systemd`) and Docker Compose (pulls the verified `@sha256:...` digest). The `/admin` dashboard also checks silently once every 24h (zero telemetry; disable via `[updates] enabled = false`) and alerts once on `security: true` releases. Pass `--mode docker`, `--from-source`, or `--branch <ref>` to `install.sh` when needed; see [`docker/README.md`](docker/README.md) and [`docs/OPERATOR_GUIDE.md`](docs/OPERATOR_GUIDE.md) §9.
+> Installed automatically by `install.sh` for both Native (`systemd`) and Docker Compose (pulls the verified `@sha256:...` digest). On already-running servers without an operator key yet, simply open **`/admin`** and use the guided **one-time in-browser activation** (the Ed25519 secret key is generated and downloaded locally and never leaves your browser). The `/admin` dashboard also checks silently once every 24h (zero telemetry; disable via `[updates] enabled = false`) and alerts once on `security: true` releases. Pass `--mode docker`, `--from-source`, or `--branch <ref>` to `install.sh` when needed; see [`docker/README.md`](docker/README.md) and [`docs/OPERATOR_GUIDE.md`](docs/OPERATOR_GUIDE.md) §8–§9.
 
 **Maintainer offline release signing:** Reuses the existing `~/humoco-keys/release-v1.key.json` key (separate `HUMOCO-POSTBOX-RELEASE-MANIFEST-V1\n` domain prefix):
 

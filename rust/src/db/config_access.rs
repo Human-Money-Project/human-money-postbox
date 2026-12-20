@@ -389,9 +389,8 @@ impl SyncDb {
             }
         }
 
-        let is_lock_server_admin = cfg.lock.enabled
-            && !cfg.server.admin_pubkey.is_empty()
-            && pubkey == cfg.server.admin_pubkey;
+        let is_lock_server_admin =
+            cfg.lock.enabled && self.effective_admin_pubkey(cfg).as_deref() == Some(pubkey);
 
         let Some(access) = access else {
             let allowed_channels = if is_lock_server_admin {

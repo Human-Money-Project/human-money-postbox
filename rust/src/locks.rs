@@ -26,9 +26,10 @@ use crate::crypto::{
     verify_ed25519_hex,
 };
 use crate::db::{
-    AccountStatus, DbError, RegisteredUserRecord, SyncDb, ADMIN_MEMBERS, LOCK_BUCKETS,
-    LOCK_ENTRIES, LOCK_FILE_INDEX, LOCK_OUTPUT_CLAIMS, LOCK_QUARTER_INDEX, LOCK_TICKET_QUOTA,
-    NONCES, REGISTERED_USERS, SERVER_META,
+    AccountStatus, DbError, RegisteredUserRecord, SyncDb, ADMIN_MEMBERS,
+    BOOTSTRAPPED_ADMIN_PUBKEY_META, LOCK_BUCKETS, LOCK_ENTRIES, LOCK_FILE_INDEX,
+    LOCK_OUTPUT_CLAIMS, LOCK_QUARTER_INDEX, LOCK_TICKET_QUOTA, NONCES, REGISTERED_USERS,
+    SERVER_META,
 };
 
 pub(crate) const LOCK_KEY_META: &str = "lock_key";
@@ -315,6 +316,28 @@ pub(crate) fn remove_keys_with_prefix(
     Ok(count)
 }
 
+pub fn validate_bootstrap_public_urls(cfg: &Config) -> Result<(String, String), String> {
+    let raw_write = format!(
+        "{}/sync.php",
+        cfg.server.public_base_url.trim_end_matches('/')
+    );
+    let canonical_write = crate::admin_cli::canonicalize_write_url(&raw_write)?;
+    if let Ok(parsed) = url::Url::parse(&canonical_write) {
+        if parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("sync.example.org"))
+        {
+            return Err(
+                "server.public_base_url is still set to the placeholder 'sync.example.org'. Set your real https:// domain in config.toml and restart first."
+                    .to_string(),
+            );
+        }
+    }
+    let clean_read =
+        crate::admin_cli::validate_read_url_for_write_url(&canonical_write, &cfg.read_url())?;
+    Ok((canonical_write, clean_read))
+}
+
 impl SyncDb {
     pub fn lock_pubkey_bytes(&self) -> Result<[u8; 32], DbError> {
         let read_txn = self.raw_db().begin_read()?;
@@ -372,14 +395,14 @@ impl SyncDb {
         if !cfg.lock.enabled {
             return Err(DbError::http(404, "Lock channel is disabled"));
         }
-        if cfg.server.admin_pubkey.is_empty() {
+        let Some(effective_admin) = self.effective_admin_pubkey(cfg) else {
             return Err(DbError::http(
                 403,
                 "server.admin_pubkey must be configured to delegate lock key",
             ));
-        }
+        };
         let admin_pub_hex = hex::encode(del.admin_pub);
-        if admin_pub_hex != cfg.server.admin_pubkey {
+        if admin_pub_hex != effective_admin {
             return Err(DbError::http(
                 403,
                 "Delegation admin_pub does not match configured admin_pubkey",
@@ -425,6 +448,93 @@ impl SyncDb {
             meta.insert(LOCK_DELEGATION_META, encoded.as_slice())?;
         }
         write_txn.commit()?;
+        Ok(del)
+    }
+
+    /// Atomically persists an operator pubkey and its signed 5-field lock delegation
+    /// **once** inside `SERVER_META` when neither `config.toml` nor `postbox.redb` has
+    /// an operator key or delegation configured yet.
+    pub fn bootstrap_admin_pubkey_and_delegation(
+        &self,
+        cfg: &Config,
+        del: LockDelegation,
+        now_secs: u64,
+    ) -> Result<LockDelegation, DbError> {
+        if !cfg.lock.enabled {
+            return Err(DbError::http(404, "Lock channel is disabled"));
+        }
+        if !cfg.server.admin_pubkey.is_empty() {
+            return Err(DbError::http(
+                409,
+                "Operator key is already configured in config.toml",
+            ));
+        }
+        let (expected_write_url, expected_read_url) =
+            validate_bootstrap_public_urls(cfg).map_err(|msg| DbError::http(400, msg))?;
+
+        let lock_pub = self.lock_pubkey_bytes()?;
+        if del.lock_pub != lock_pub {
+            return Err(DbError::http(
+                400,
+                "Delegation lock_pub does not match this server's lock_pub",
+            ));
+        }
+        if !is_valid_lock_delegation_url(&del.write_url)
+            || !is_valid_lock_delegation_url(&del.read_url)
+        {
+            return Err(DbError::http(400, "Invalid lock delegation payload"));
+        }
+        if crate::admin_cli::normalize_url_for_compare(&del.write_url)
+            != crate::admin_cli::normalize_url_for_compare(&expected_write_url)
+            || crate::admin_cli::normalize_url_for_compare(&del.read_url)
+                != crate::admin_cli::normalize_url_for_compare(&expected_read_url)
+        {
+            return Err(DbError::http(
+                400,
+                "Delegation URLs do not match this server's configured public_base_url/read_url",
+            ));
+        }
+        if del.issued_at == 0
+            || del.issued_at > now_secs.saturating_add(7200)
+            || del.issued_at < now_secs.saturating_sub(3600)
+        {
+            return Err(DbError::http(
+                400,
+                "Delegation issued_at is outside the allowed clock window",
+            ));
+        }
+
+        let admin_pub_hex = hex::encode(del.admin_pub);
+        let lock_pub_hex = hex::encode(del.lock_pub);
+        let msg = format_lock_delegate_signature_message(
+            &admin_pub_hex,
+            &lock_pub_hex,
+            &del.write_url,
+            &del.read_url,
+            del.issued_at,
+        );
+        let sig_hex = hex::encode(del.sig);
+        if !verify_ed25519_hex(&admin_pub_hex, &sig_hex, msg.as_bytes()) {
+            return Err(DbError::http(401, "Invalid lock delegation signature"));
+        }
+
+        let write_txn = self.raw_db().begin_write()?;
+        {
+            let mut meta = write_txn.open_table(SERVER_META)?;
+            if meta.get(BOOTSTRAPPED_ADMIN_PUBKEY_META)?.is_some()
+                || meta.get(LOCK_DELEGATION_META)?.is_some()
+            {
+                return Err(DbError::http(
+                    409,
+                    "Operator key or lock delegation is already configured",
+                ));
+            }
+            let encoded = serde_json::to_vec(&del)?;
+            meta.insert(BOOTSTRAPPED_ADMIN_PUBKEY_META, admin_pub_hex.as_bytes())?;
+            meta.insert(LOCK_DELEGATION_META, encoded.as_slice())?;
+        }
+        write_txn.commit()?;
+        self.set_cached_bootstrapped_admin_pubkey(admin_pub_hex);
         Ok(del)
     }
 
@@ -691,8 +801,8 @@ impl SyncDb {
                         now_secs.saturating_add(crate::crypto::NONCE_TTL_SECS),
                     )?;
 
-                    let is_server_admin = !cfg.server.admin_pubkey.is_empty()
-                        && pubkey_hex == cfg.server.admin_pubkey;
+                    let is_server_admin =
+                        self.effective_admin_pubkey(cfg).as_deref() == Some(pubkey_hex);
                     let reg_rec: Option<RegisteredUserRecord> = match reg_table.get(pubkey_hex)? {
                         Some(g) => Some(serde_json::from_slice(g.value())?),
                         None => None,

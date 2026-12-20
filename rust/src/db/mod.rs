@@ -25,6 +25,7 @@ pub use types::*;
 
 pub(crate) const SERVER_META: TableDefinition<&str, &[u8]> = TableDefinition::new("server_meta");
 pub(crate) const ADMIN_LABEL_SALT_META: &str = "admin_label_salt";
+pub(crate) const BOOTSTRAPPED_ADMIN_PUBKEY_META: &str = "bootstrapped_admin_pubkey";
 pub(crate) const NOTIFICATIONS_STATE_META: &str = "notifications_state";
 pub(crate) const RELEASE_UPDATE_STATE_META: &str = "release_update_state";
 pub(crate) const AUDIT_LOG_META: &str = "audit_log";
@@ -61,6 +62,7 @@ pub struct SyncDb {
     db: Database,
     pepper: [u8; 32],
     fallback_drop_pub: String,
+    bootstrapped_admin_pubkey: parking_lot::RwLock<Option<String>>,
 }
 
 impl Drop for SyncDb {
@@ -87,6 +89,7 @@ impl SyncDb {
 
         let write_txn = db.begin_write()?;
         let mut pepper = [0u8; 32];
+        let mut bootstrapped_admin_pubkey: Option<String> = None;
         {
             let mut server_meta = write_txn.open_table(SERVER_META)?;
             let _ = write_txn.open_table(NONCES)?;
@@ -162,6 +165,36 @@ impl SyncDb {
                 let salt_hex = hex::encode(salt_bytes);
                 server_meta.insert(ADMIN_LABEL_SALT_META, salt_hex.as_bytes())?;
             }
+
+            if let Some(raw) = server_meta.get(BOOTSTRAPPED_ADMIN_PUBKEY_META)? {
+                let s = std::str::from_utf8(raw.value()).map_err(|_| {
+                    DbError::Backend(
+                        "Corrupted SERVER_META['bootstrapped_admin_pubkey']".to_string(),
+                    )
+                })?;
+                let pk = s.trim().to_ascii_lowercase();
+                if !crate::config::is_hex_exact(&pk, 64) {
+                    return Err(DbError::Backend(
+                        "Corrupted SERVER_META['bootstrapped_admin_pubkey']".to_string(),
+                    ));
+                }
+                let decoded = hex::decode(&pk).map_err(|_| {
+                    DbError::Backend(
+                        "Corrupted SERVER_META['bootstrapped_admin_pubkey']".to_string(),
+                    )
+                })?;
+                let arr: [u8; 32] = decoded.try_into().map_err(|_| {
+                    DbError::Backend(
+                        "Corrupted SERVER_META['bootstrapped_admin_pubkey']".to_string(),
+                    )
+                })?;
+                ed25519_dalek::VerifyingKey::from_bytes(&arr).map_err(|_| {
+                    DbError::Backend(
+                        "Corrupted SERVER_META['bootstrapped_admin_pubkey']".to_string(),
+                    )
+                })?;
+                bootstrapped_admin_pubkey = Some(pk);
+            };
         }
         write_txn.commit()?;
 
@@ -176,6 +209,7 @@ impl SyncDb {
             db,
             pepper,
             fallback_drop_pub,
+            bootstrapped_admin_pubkey: parking_lot::RwLock::new(bootstrapped_admin_pubkey),
         })
     }
 
@@ -187,12 +221,27 @@ impl SyncDb {
         &self.db
     }
 
-    pub fn effective_drop_pub(&self, cfg: &Config) -> String {
+    /// Returns the effective operator pubkey (`config.toml` always takes precedence over
+    /// the write-once DB-bootstrapped pubkey saved via `/admin`).
+    pub fn effective_admin_pubkey(&self, cfg: &Config) -> Option<String> {
         if !cfg.server.admin_pubkey.is_empty() {
-            cfg.server.admin_pubkey.clone()
+            Some(cfg.server.admin_pubkey.clone())
         } else {
-            self.fallback_drop_pub.clone()
+            self.bootstrapped_admin_pubkey.read().clone()
         }
+    }
+
+    pub fn has_bootstrapped_admin_pubkey(&self) -> bool {
+        self.bootstrapped_admin_pubkey.read().is_some()
+    }
+
+    pub(crate) fn set_cached_bootstrapped_admin_pubkey(&self, pubkey_hex: String) {
+        *self.bootstrapped_admin_pubkey.write() = Some(pubkey_hex);
+    }
+
+    pub fn effective_drop_pub(&self, cfg: &Config) -> String {
+        self.effective_admin_pubkey(cfg)
+            .unwrap_or_else(|| self.fallback_drop_pub.clone())
     }
 
     pub fn check_and_consume_nonce(&self, nonce_hex: &str, now_secs: u64) -> Result<bool, DbError> {

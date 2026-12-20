@@ -44,6 +44,7 @@ pub fn admin_ui_router(cfg: &Config) -> Router<AppState> {
         .route("/admin/users/reencrypt", post(admin_users_reencrypt_submit))
         .route("/admin/codes", post(admin_create_code_submit))
         .route("/admin/codes/delete", post(admin_delete_code_submit))
+        .route("/admin/lock/bootstrap", post(admin_lock_bootstrap_submit))
         .route("/admin/lock/selftest", post(admin_lock_selftest_submit))
         .route("/admin/lock/gc", post(admin_lock_gc_submit))
         .route("/admin/maintenance/run", post(admin_maintenance_run_submit))
@@ -795,6 +796,131 @@ async fn admin_dashboard(
                 row.style.display=(lblText.indexOf(q)!==-1||rowTxt.indexOf(q)!==-1)?'':'none';
               }});
             }});
+          }}
+          // One-time in-browser Ed25519 operator key bootstrap (private key never leaves browser)
+          var bsBox=document.getElementById('lockBootstrapBox');
+          if(bsBox){{
+            var bsLockPub=(bsBox.getAttribute('data-lock-pub')||'').trim().toLowerCase();
+            var bsWriteUrl=bsBox.getAttribute('data-write-url')||'';
+            var bsReadUrl=bsBox.getAttribute('data-read-url')||'';
+            var bsServerNow=parseInt(bsBox.getAttribute('data-server-now')||'0',10)||0;
+            var bsHost=(bsBox.getAttribute('data-host')||'postbox').replace(/[^a-zA-Z0-9._-]/g,'-');
+            var bsGenBtn=document.getElementById('lockGenKeyBtn');
+            var bsKeyPanel=document.getElementById('lockBootstrapKeyPanel');
+            var bsPubOut=document.getElementById('lockBootstrapPubOut');
+            var bsRedlBtn=document.getElementById('lockRedownloadBtn');
+            var bsConfirmChk=document.getElementById('lockBackupConfirmChk');
+            var bsDelInput=document.getElementById('lockDelegationJsonInput');
+            var bsSubmitBtn=document.getElementById('lockActivateSubmitBtn');
+            var bsForm=document.getElementById('lockBootstrapForm');
+            var bsMsg=document.getElementById('lockBootstrapMsg');
+            var bsCliDet=document.getElementById('lockBootstrapCliFallback');
+            var pendingSkHex=null;
+            var keyReady=false;
+            var bsFilename='humoco-postbox-admin-'+bsHost+'.key';
+
+            function bytesToHex(u8){{
+              var out='';
+              for(var i=0;i<u8.length;i++){{out+=u8[i].toString(16).padStart(2,'0');}}
+              return out;
+            }}
+            function extractEd25519SeedFromPkcs8(u8){{
+              var pat=[0x06,0x03,0x2b,0x65,0x70,0x04,0x22,0x04,0x20];
+              for(var i=0;i<=u8.length-pat.length-32&&i<=16;i++){{
+                var ok=true;
+                for(var j=0;j<pat.length;j++){{if(u8[i+j]!==pat[j]){{ok=false;break;}}}}
+                if(ok)return bytesToHex(u8.slice(i+pat.length,i+pat.length+32));
+              }}
+              throw new Error('Unsupported PKCS#8 Ed25519 export');
+            }}
+            function setBsMsg(text,isErr){{
+              if(!bsMsg)return;
+              bsMsg.textContent=text;
+              bsMsg.className='alert '+(isErr?'err':'ok');
+              bsMsg.hidden=false;
+            }}
+            function triggerKeyDownload(skHex){{
+              var blob=new Blob([skHex+'\n'],{{type:'text/plain;charset=utf-8'}});
+              var url=URL.createObjectURL(blob);
+              var a=document.createElement('a');
+              a.href=url;a.download=bsFilename;
+              document.body.appendChild(a);a.click();a.remove();
+              setTimeout(function(){{URL.revokeObjectURL(url);}},1000);
+            }}
+            function syncBsSubmit(){{
+              if(bsSubmitBtn){{bsSubmitBtn.disabled=!(keyReady&&bsConfirmChk&&bsConfirmChk.checked);}}
+            }}
+            function showCliFallback(msg){{
+              setBsMsg(msg,true);
+              if(bsCliDet){{bsCliDet.open=true;}}
+            }}
+
+            if(!window.crypto||!window.crypto.subtle){{
+              if(bsGenBtn)bsGenBtn.disabled=true;
+              showCliFallback(isDe?'Dein Browser unterstützt hier kein WebCrypto (HTTPS + aktueller Browser nötig). Nutze bitte die SSH/CLI-Alternative unten.':'Your browser does not expose WebCrypto here (HTTPS + modern browser required). Please use the SSH/CLI alternative below.');
+            }}else{{
+              if(bsGenBtn){{
+                bsGenBtn.addEventListener('click',async function(){{
+                  bsGenBtn.disabled=true;
+                  if(bsMsg)bsMsg.hidden=true;
+                  try{{
+                    var kp=await crypto.subtle.generateKey({{name:'Ed25519'}},true,['sign','verify']);
+                    var pkcs8=new Uint8Array(await crypto.subtle.exportKey('pkcs8',kp.privateKey));
+                    var rawPub=new Uint8Array(await crypto.subtle.exportKey('raw',kp.publicKey));
+                    if(rawPub.length!==32)throw new Error('Unexpected Ed25519 public key length');
+                    var skHex=extractEd25519SeedFromPkcs8(pkcs8);
+                    var adminPubHex=bytesToHex(rawPub);
+                    var issuedAt=Math.max(Math.floor(Date.now()/1000),bsServerNow,1);
+                    var delMsg='HUMOCO-LOCK-DELEGATE-V1\n'+adminPubHex+'\n'+bsLockPub+'\n'+bsWriteUrl+'\n'+bsReadUrl+'\n'+String(issuedAt);
+                    var msgBytes=new TextEncoder().encode(delMsg);
+                    var sigBytes=new Uint8Array(await crypto.subtle.sign({{name:'Ed25519'}},kp.privateKey,msgBytes));
+                    if(sigBytes.length!==64)throw new Error('Unexpected Ed25519 signature length');
+                    var selfOk=await crypto.subtle.verify({{name:'Ed25519'}},kp.publicKey,sigBytes,msgBytes);
+                    if(!selfOk)throw new Error('Local Ed25519 self-verification failed');
+                    var payload=JSON.stringify({{
+                      admin_pub:adminPubHex,
+                      lock_pub:bsLockPub,
+                      write_url:bsWriteUrl,
+                      read_url:bsReadUrl,
+                      issued_at:issuedAt,
+                      sig:bytesToHex(sigBytes)
+                    }});
+                    pendingSkHex=skHex;
+                    keyReady=true;
+                    if(bsDelInput)bsDelInput.value=payload;
+                    if(bsPubOut)bsPubOut.textContent=adminPubHex;
+                    if(bsKeyPanel)bsKeyPanel.hidden=false;
+                    triggerKeyDownload(pendingSkHex);
+                    setBsMsg(isDe?('Schlüssel erzeugt und als „'+bsFilename+'“ heruntergeladen. Prüfe die gespeicherte Datei, setze unten den Haken und klicke auf Schritt 2.'):('Key generated and downloaded as "'+bsFilename+'". Verify the saved file, tick the checkbox below, and click Step 2.'),false);
+                    syncBsSubmit();
+                  }}catch(e){{
+                    keyReady=false;pendingSkHex=null;
+                    if(bsDelInput)bsDelInput.value='';
+                    bsGenBtn.disabled=false;
+                    syncBsSubmit();
+                    showCliFallback(isDe?'Dieser Browser unterstützt Ed25519-WebCrypto noch nicht (z. B. ältere Version) oder hat die Erzeugung abgebrochen. Nutze einen aktuellen Chrome/Firefox/Safari oder die SSH/CLI-Alternative unten.':'This browser does not support WebCrypto Ed25519 yet or aborted key generation. Please use a current Chrome/Firefox/Safari or the SSH/CLI alternative below.');
+                  }}
+                }});
+              }}
+              if(bsRedlBtn){{
+                bsRedlBtn.addEventListener('click',function(){{
+                  if(pendingSkHex)triggerKeyDownload(pendingSkHex);
+                }});
+              }}
+              if(bsConfirmChk){{
+                bsConfirmChk.addEventListener('change',syncBsSubmit);
+              }}
+              if(bsForm){{
+                bsForm.addEventListener('submit',function(ev){{
+                  if(!keyReady||!bsDelInput||!bsDelInput.value||!bsConfirmChk||!bsConfirmChk.checked){{
+                    ev.preventDefault();
+                    return;
+                  }}
+                  if(bsSubmitBtn)bsSubmitBtn.disabled=true;
+                  pendingSkHex=null;
+                }});
+              }}
+            }}
           }}
 {tip_js}
         }})();
@@ -2818,6 +2944,119 @@ async fn admin_delete_code_submit(
         }
     }
     admin_tab_redirect(&state.config, "codes")
+}
+
+#[derive(Deserialize)]
+struct LockBootstrapForm {
+    csrf: String,
+    delegation_json: String,
+}
+
+async fn admin_lock_bootstrap_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<LockBootstrapForm>,
+) -> Response {
+    let base = admin_base_path(&state.config);
+    let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
+        return admin_redirect(&format!("{}?e=expired", base));
+    };
+    let is_de = resolve_admin_lang(None, &headers);
+    if !state.config.lock.enabled {
+        state.rate_limiter.set_admin_flash(
+            &sid,
+            true,
+            t(
+                is_de,
+                "Sync-Lock-Dienst ist deaktiviert.",
+                "Sync-Lock service is disabled.",
+            )
+            .to_string(),
+            Vec::new(),
+        );
+        return admin_tab_redirect(&state.config, "overview");
+    }
+    let raw_json = form.delegation_json.trim();
+    if raw_json.is_empty() || raw_json.len() > 16 * 1024 {
+        state.rate_limiter.set_admin_flash(
+            &sid,
+            true,
+            t(
+                is_de,
+                "Ungültige oder fehlende Delegations-Daten.",
+                "Invalid or missing delegation payload.",
+            )
+            .to_string(),
+            Vec::new(),
+        );
+        return admin_tab_redirect(&state.config, "overview");
+    }
+    let del: crate::locks::LockDelegation =
+        match crate::sync_routes::parse_json_strict(raw_json.as_bytes()) {
+            Ok(d) => d,
+            Err(_) => {
+                state.rate_limiter.set_admin_flash(
+                    &sid,
+                    true,
+                    t(
+                        is_de,
+                        "Delegations-JSON konnte nicht gelesen werden.",
+                        "Delegation JSON could not be parsed.",
+                    )
+                    .to_string(),
+                    Vec::new(),
+                );
+                return admin_tab_redirect(&state.config, "overview");
+            }
+        };
+    let now = unix_now();
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        st.db
+            .bootstrap_admin_pubkey_and_delegation(&st.config, del, now)
+    })
+    .await;
+    match res {
+        Ok(Ok(_saved)) => {
+            let _ = state.db.append_audit_log(
+                "admin_ui",
+                "lock_bootstrap",
+                "lock",
+                "bootstrapped admin_pubkey + delegation",
+                now,
+            );
+            state.rate_limiter.set_admin_flash(
+                &sid,
+                false,
+                t(
+                    is_de,
+                    "Online-Gutscheinschutz aktiviert! Dein Betreiber-Schlüssel und die unterschriebene Vollmacht wurden einmalig gespeichert. Bewahre die heruntergeladene Schlüssel-Datei dauerhaft sicher offline auf.",
+                    "Online voucher protection activated! Operator key and signed delegation were saved once. Keep your downloaded secret key file safely stored offline.",
+                )
+                .to_string(),
+                Vec::new(),
+            );
+        }
+        Ok(Err(e)) => {
+            state
+                .rate_limiter
+                .set_admin_flash(&sid, true, sanitize_db_err_for_ui(&e), Vec::new());
+        }
+        Err(_) => {
+            state.rate_limiter.set_admin_flash(
+                &sid,
+                true,
+                t(
+                    is_de,
+                    "Aktivierung fehlgeschlagen (interner Fehler).",
+                    "Activation task failed.",
+                )
+                .to_string(),
+                Vec::new(),
+            );
+        }
+    }
+    admin_tab_redirect(&state.config, "overview")
 }
 
 async fn admin_lock_selftest_submit(

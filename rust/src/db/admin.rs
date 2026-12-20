@@ -712,7 +712,7 @@ impl SyncDb {
             slot_count,
             channel_counts,
             channel_bytes,
-            admin_pubkey: cfg.server.admin_pubkey.clone(),
+            admin_pubkey: self.effective_admin_pubkey(cfg).unwrap_or_default(),
             max_members: cfg.mode.max_admin_members,
             max_user_bytes,
             admin_members_count: admin_unique_pks.len(),

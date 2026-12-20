@@ -323,7 +323,7 @@ async fn handle_get_status(state: &AppState, headers: &HeaderMap) -> Response {
     let Ok((pubkey, ts, nonce, sig)) = extract_drop_auth_headers(headers) else {
         return json_error(StatusCode::BAD_REQUEST, "Missing or invalid auth headers");
     };
-    if state.config.server.admin_pubkey.is_empty() || pubkey != state.config.server.admin_pubkey {
+    if state.db.effective_admin_pubkey(&state.config).as_deref() != Some(pubkey.as_str()) {
         return json_error(StatusCode::FORBIDDEN, "Admin pubkey required");
     }
     let now = unix_now();
@@ -644,11 +644,10 @@ async fn handle_put_revoke(state: &AppState, headers: &HeaderMap, body: Body) ->
         .trim_end_matches('/')
         .to_ascii_lowercase();
     let expected_write_url = format!("{}/sync.php", base);
-    if let Err(err) = verify_revocation_notice(
-        &notice,
-        &state.config.server.admin_pubkey,
-        &expected_write_url,
-    ) {
+    let Some(effective_admin) = state.db.effective_admin_pubkey(&state.config) else {
+        return json_error(StatusCode::FORBIDDEN, "Admin pubkey required");
+    };
+    if let Err(err) = verify_revocation_notice(&notice, &effective_admin, &expected_write_url) {
         return json_error(StatusCode::BAD_REQUEST, &err);
     }
 
@@ -1110,7 +1109,7 @@ where
             "Missing or invalid auth headers",
         ));
     };
-    if state.config.server.admin_pubkey.is_empty() || pubkey != state.config.server.admin_pubkey {
+    if state.db.effective_admin_pubkey(&state.config).as_deref() != Some(pubkey.as_str()) {
         return Err(json_error(StatusCode::FORBIDDEN, "Admin pubkey required"));
     }
     let now = unix_now();

@@ -476,8 +476,9 @@ fn log_startup_lock_state_warnings(cfg: &Config, db: &SyncDb) {
         .zip(del_admin_hex.as_deref())
         .zip(del_lock_hex.as_deref())
         .map(|((d, a), l)| (a, l, d.write_url.as_str(), d.read_url.as_str()));
+    let effective_admin = db.effective_admin_pubkey(cfg).unwrap_or_default();
     match human_money_postbox::admin_cli::evaluate_delegation_health(
-        &cfg.server.admin_pubkey,
+        &effective_admin,
         &current_lock_pub,
         &expected_write_url,
         &expected_read_url,
@@ -486,7 +487,7 @@ fn log_startup_lock_state_warnings(cfg: &Config, db: &SyncDb) {
         human_money_postbox::admin_cli::DelegationHealth::AdminPubkeyMissing => {
             tracing::warn!(
                 write_url = %expected_write_url,
-                "lock.enabled=true but server.admin_pubkey is empty — clients will reject online voucher protection as unverified. Run `human-money-postbox admin-keygen`, add admin_pubkey to config.toml, restart, then run `human-money-postbox activate-lock --url {}`.",
+                "lock.enabled=true but server.admin_pubkey is empty — clients will reject online voucher protection as unverified. Open /admin for guided 1-time browser activation, or run `human-money-postbox admin-keygen`, add admin_pubkey to config.toml, restart, then run `human-money-postbox activate-lock --url {}`.",
                 expected_write_url
             );
         }
