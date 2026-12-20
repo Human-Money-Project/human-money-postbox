@@ -52,12 +52,21 @@ enum Commands {
     },
     /// Generate an Argon2id or SHA-256 hash for security.admin_token_hash / api_bearer_token_hash
     HashToken {
-        /// Plaintext token to hash (if omitted, generates a random 32-byte token)
+        /// Plaintext token to hash (if omitted and --stdin is not set, generates a random 32-byte token)
         #[arg(long)]
         token: Option<String>,
+        /// Read plaintext token from stdin (avoids exposing secret in process list)
+        #[arg(long)]
+        stdin: bool,
         /// Output sha256:<hex> format instead of Argon2id (useful for high-rate webhook bearer tokens)
         #[arg(long)]
         sha256: bool,
+    },
+    /// Validate a config.toml file without starting the server
+    CheckConfig {
+        /// Path to TOML configuration file (or set HUMOCO_SYNC_CONFIG)
+        #[arg(short, long)]
+        config: Option<PathBuf>,
     },
     /// Print a ready-to-edit config.toml template
     GenerateConfig {
@@ -227,7 +236,12 @@ async fn main() {
     let cli = Cli::parse();
     let exit_code = match cli.command {
         Commands::Serve { config, bind } => run_serve(config, bind).await,
-        Commands::HashToken { token, sha256 } => run_hash_token(token, sha256),
+        Commands::HashToken {
+            token,
+            stdin,
+            sha256,
+        } => run_hash_token(token, stdin, sha256),
+        Commands::CheckConfig { config } => run_check_config(config),
         Commands::GenerateConfig {
             mode,
             admin_pubkey,
@@ -474,9 +488,26 @@ async fn shutdown_signal() {
     info!("Shutdown signal received, draining server");
 }
 
-fn run_hash_token(token_opt: Option<String>, use_sha256: bool) -> i32 {
-    let generated = token_opt.is_none();
-    let raw_owned = token_opt.unwrap_or_else(|| random_hex(32));
+fn run_hash_token(token_opt: Option<String>, from_stdin: bool, use_sha256: bool) -> i32 {
+    if token_opt.is_some() && from_stdin {
+        eprintln!("Cannot pass both --token and --stdin");
+        return 1;
+    }
+    let mut generated = false;
+    let raw_owned: zeroize::Zeroizing<String> = if from_stdin {
+        use std::io::BufRead;
+        let mut buf = zeroize::Zeroizing::new(String::new());
+        if let Err(e) = std::io::stdin().lock().read_line(&mut buf) {
+            eprintln!("Failed to read token from stdin: {}", e);
+            return 1;
+        }
+        buf
+    } else if let Some(t) = token_opt {
+        zeroize::Zeroizing::new(t)
+    } else {
+        generated = true;
+        zeroize::Zeroizing::new(random_hex(32))
+    };
     let raw = raw_owned.trim();
     if raw.is_empty() {
         eprintln!("Token cannot be empty");
@@ -498,6 +529,22 @@ fn run_hash_token(token_opt: Option<String>, use_sha256: bool) -> i32 {
                 eprintln!("{}", e);
                 1
             }
+        }
+    }
+}
+
+fn run_check_config(config_opt: Option<PathBuf>) -> i32 {
+    let config_path = config_opt
+        .or_else(|| std::env::var_os("HUMOCO_SYNC_CONFIG").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("config.toml"));
+    match Config::load_from_path(&config_path) {
+        Ok(_) => {
+            println!("Configuration OK: {}", config_path.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("Configuration error: {}", e);
+            1
         }
     }
 }

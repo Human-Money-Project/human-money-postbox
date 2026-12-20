@@ -522,3 +522,154 @@ async fn admin_ui_overview_shows_key_mismatch_and_url_mismatch_badges() {
     );
     handle.abort();
 }
+
+#[test]
+fn hash_token_stdin_hashes_without_cli_arg_and_rejects_empty() {
+    use human_money_postbox::crypto::TokenVerifierCache;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_human-money-postbox");
+    let secret = "S3cr3t-P@ss!\\with\"quotes&dollar$";
+
+    let mut child = Command::new(bin)
+        .args(["hash-token", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hash-token --stdin");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(format!("{secret}\n").as_bytes())
+        .expect("write stdin");
+    let out = child.wait_with_output().expect("wait");
+    assert!(
+        out.status.success(),
+        "hash-token --stdin failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(
+        hash.starts_with("$argon2id$"),
+        "expected Argon2id hash, got: {hash}"
+    );
+    assert!(
+        TokenVerifierCache::default().verify_token(&hash, secret),
+        "generated hash must verify original secret"
+    );
+
+    let mut empty_child = Command::new(bin)
+        .args(["hash-token", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn empty hash-token --stdin");
+    empty_child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"   \n")
+        .expect("write empty stdin");
+    let empty_out = empty_child.wait_with_output().expect("wait empty");
+    assert!(!empty_out.status.success(), "empty stdin must fail");
+    assert!(
+        String::from_utf8_lossy(&empty_out.stderr).contains("Token cannot be empty"),
+        "unexpected empty stderr: {}",
+        String::from_utf8_lossy(&empty_out.stderr)
+    );
+
+    let conflict_out = Command::new(bin)
+        .args(["hash-token", "--stdin", "--token", "abc"])
+        .output()
+        .expect("run conflict");
+    assert!(!conflict_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict_out.stderr).contains("Cannot pass both"),
+        "unexpected conflict stderr: {}",
+        String::from_utf8_lossy(&conflict_out.stderr)
+    );
+
+    let eof_child = Command::new(bin)
+        .args(["hash-token", "--stdin"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn eof hash-token --stdin");
+    let eof_out = eof_child.wait_with_output().expect("wait eof");
+    assert!(!eof_out.status.success(), "zero-byte EOF stdin must fail");
+    assert!(
+        String::from_utf8_lossy(&eof_out.stderr).contains("Token cannot be empty"),
+        "unexpected EOF stderr: {}",
+        String::from_utf8_lossy(&eof_out.stderr)
+    );
+}
+
+#[test]
+fn check_config_accepts_valid_and_rejects_invalid_toml() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_human-money-postbox");
+    let dir = TempDir::new().expect("tempdir");
+
+    let gen_out = Command::new(bin)
+        .args(["generate-config", "--mode", "public"])
+        .output()
+        .expect("generate-config");
+    assert!(
+        gen_out.status.success(),
+        "generate-config failed: {}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+    let valid_path = dir.path().join("valid.toml");
+    fs::write(&valid_path, &gen_out.stdout).expect("write valid config");
+
+    let ok_out = Command::new(bin)
+        .args(["check-config", "--config"])
+        .arg(&valid_path)
+        .output()
+        .expect("check-config valid");
+    assert!(
+        ok_out.status.success(),
+        "expected valid config OK, stderr={}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ok_out.stdout).contains("Configuration OK"),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&ok_out.stdout)
+    );
+
+    let invalid_path = dir.path().join("invalid.toml");
+    let broken =
+        String::from_utf8_lossy(&gen_out.stdout).replace("https://sync.example.org", "not-a-url");
+    fs::write(&invalid_path, broken.as_bytes()).expect("write invalid config");
+
+    let bad_out = Command::new(bin)
+        .args(["check-config", "--config"])
+        .arg(&invalid_path)
+        .output()
+        .expect("check-config invalid");
+    assert!(!bad_out.status.success(), "invalid config must fail");
+    assert!(
+        String::from_utf8_lossy(&bad_out.stderr).contains("Configuration error"),
+        "unexpected invalid stderr: {}",
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
+
+    let missing_out = Command::new(bin)
+        .args(["check-config", "--config"])
+        .arg(dir.path().join("does-not-exist.toml"))
+        .output()
+        .expect("check-config missing");
+    assert!(!missing_out.status.success(), "missing config must fail");
+    assert!(
+        String::from_utf8_lossy(&missing_out.stderr).contains("Configuration error"),
+        "unexpected missing stderr: {}",
+        String::from_utf8_lossy(&missing_out.stderr)
+    );
+}

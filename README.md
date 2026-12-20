@@ -4,7 +4,7 @@
 
 # `human-money-postbox` — Human Money Postbox & Lock Server (Rust & PHP)
 
-**Version:** `0.4.9` · **Protocol:** `protocol_version = 1` · **License:** Apache-2.0
+**Version:** `0.4.10` · **Protocol:** `protocol_version = 1` · **License:** Apache-2.0
 
 </div>
 
@@ -23,7 +23,29 @@ See also [`docs/OPERATOR_GUIDE.md`](docs/OPERATOR_GUIDE.md), [`php/README.md`](p
 
 ---
 
-## Quick Start: Rust Daemon
+## Quick Start: Rust Server (1-Command SSH Installer)
+
+Set up a complete, production-ready Linux server (Debian, Ubuntu, Fedora, Rocky/Alma, Arch, openSUSE, Alpine) directly over SSH — interactively guiding you through **Native (`systemd`) vs. Docker Compose**, **domain & `/admin` password**, **headless `admin-keygen` & `activate-lock`**, **email setup** (external SMTP, local Postfix+OpenDKIM on Debian/Ubuntu, or invite-codes/PoW only), **firewall (`ufw`/`firewalld`)**, and **automatic Caddy Let's Encrypt HTTPS**:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Human-Money-Project/human-money-postbox/dev/scripts/install.sh -o install.sh && sudo bash install.sh
+```
+
+Direct piping also works interactively (prompts read from `/dev/tty`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Human-Money-Project/human-money-postbox/dev/scripts/install.sh | sudo bash
+```
+
+**Update later (preserves `config.toml` and database):**
+
+```bash
+sudo bash install.sh --update
+```
+
+> Pass `--mode docker` to force Docker Compose (requires Docker + `docker compose`), `--from-source` to compile locally if no release binary is published yet, or `--branch <ref>` to target another branch/tag. See [`docker/README.md`](docker/README.md) for details.
+
+### Manual Build from Source
 
 ```bash
 git clone https://github.com/Human-Money-Project/humoco-proto.git
@@ -31,10 +53,11 @@ git clone https://github.com/Human-Money-Project/human-money-postbox.git
 cd human-money-postbox/rust
 cargo build --release
 ./target/release/human-money-postbox generate-config --admin-pubkey <64-hex-pubkey> --data-dir d-0000000000000000 > ../config.toml
+./target/release/human-money-postbox check-config --config ../config.toml
 ./target/release/human-money-postbox serve --config ../config.toml
 ```
 
-**Headless lock activation (without the app):** To enable online voucher protection without pairing an admin wallet, generate an operator keypair locally, put only `admin_pubkey` into `config.toml`, start the server, and activate the signed lock delegation:
+**Headless lock activation (without the app):** If you set up manually without `install.sh`, generate an operator keypair locally, put only `admin_pubkey` into `config.toml`, start the server, and activate the signed lock delegation:
 
 ```bash
 ./target/release/human-money-postbox admin-keygen --out-key admin.key
@@ -42,7 +65,7 @@ cargo build --release
 ./target/release/human-money-postbox activate-lock --url https://sync.example.org --sk-file admin.key
 ```
 
-See [`config.example.toml`](config.example.toml) and [`docker/`](docker/) for production setups with Caddy Auto-HTTPS or `systemd`.
+See [`config.example.toml`](config.example.toml) and [`docker/`](docker/) for custom production setups.
 
 ---
 

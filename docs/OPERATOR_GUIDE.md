@@ -97,6 +97,8 @@ Because `AnchorManifest` pins only your cryptographic keys (`admin_pub`, `lock_p
 
 ## 8. Headless Lock Activation Without the App
 
+> **Tip:** The interactive SSH installer ([`scripts/install.sh`](../scripts/install.sh)) automates all three steps below on new servers (`admin-keygen`, `config.toml`, `check-config`, and `activate-lock` once HTTPS is reachable).
+
 Clients refuse to use a postbox for online double-spend protection (`unverified`) unless `lock.delegation` is signed by `server.admin_pubkey` and matches the live `write_url` and `read_url`. If you operate a public/community Rust postbox without pairing it as an "Own Postbox" inside `human-money-app`, activate the delegation with the built-in CLI:
 
 1. **Generate an operator keypair locally** (never place the secret key in `config.toml` or on an untrusted host):

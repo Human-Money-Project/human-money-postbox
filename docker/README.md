@@ -1,6 +1,6 @@
 # Human Money Postbox Server (Rust) — Deployment Guide
 
-Choose **Option A (Docker + Caddy)** for a self-contained container stack with automatic Let's Encrypt HTTPS, or **Option B (`install.sh` + `systemd`)** for a bare-metal Linux VPS (Debian / Ubuntu).
+Choose **Option A (Docker + Caddy)** for a self-contained container stack with automatic Let's Encrypt HTTPS, or **Option B (`install.sh`)** for an interactive multi-distro Linux VPS setup (native `systemd` or Docker Compose).
 
 ---
 
@@ -29,17 +29,17 @@ docker compose pull && docker compose up -d
 
 ---
 
-## Option B: Linux VPS (`scripts/install.sh` + `systemd`)
+## Option B: Interactive Multi-Distro Installer (`scripts/install.sh`)
 
-1. Download or copy `install.sh` (and optionally your `config.toml` in the same folder).
-2. Run as root:
-   ```bash
-   sudo bash install.sh
-   ```
-   The installer verifies the SHA-256 checksum, creates system user `humoco-postbox`, installs `/usr/local/bin/human-money-postbox` + `systemd` service, prompts for domain & optional admin password (via `hash-token`), and optionally sets up official Caddy + Let's Encrypt if ports 80/443 are free.
-   If ports 80/443 are already used by nginx/Apache/Caddy, existing services are left untouched and a 3-line reverse-proxy snippet is printed.
+Run directly over SSH (works on Debian, Ubuntu, Fedora, Rocky/Alma, Arch, openSUSE, and Alpine; supports both Native `systemd` and Docker Compose when Docker is installed):
 
-**Update binary only (preserves `config.toml` and database):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/Human-Money-Project/human-money-postbox/dev/scripts/install.sh -o install.sh && sudo bash install.sh
+```
+
+The interactive wizard guides you through mode selection (`native` or `docker`), domain & `/admin` password (hashed securely via `hash-token --stdin`), headless `admin-keygen` + automatic `activate-lock`, email setup (external SMTP, local Postfix+OpenDKIM on Debian/Ubuntu, or invite-codes/PoW only), config validation (`check-config`), `systemd`/Docker autostart, `ufw`/`firewalld`/SELinux setup, and automatic Caddy + Let's Encrypt HTTPS. If ports 80/443 are already used by nginx/Apache/Caddy, existing services are left untouched and Caddy + Nginx reverse-proxy snippets are printed.
+
+**Update binary or Docker image only (preserves `config.toml` and database):**
 ```bash
 sudo bash install.sh --update
 ```
