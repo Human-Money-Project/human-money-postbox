@@ -283,6 +283,36 @@ impl RateLimiter {
             .is_some()
     }
 
+    pub fn reset_registration_subnets(&self) -> usize {
+        let mut guard = self.subnet_registrations.lock();
+        let cleared = guard.len();
+        guard.clear();
+        cleared
+    }
+
+    pub fn blocked_registration_subnets_today(&self) -> usize {
+        self.blocked_registration_subnets_at(unix_now())
+    }
+
+    pub(crate) fn blocked_registration_subnets_at(&self, now_secs: u64) -> usize {
+        let day_bucket = now_secs / 86_400;
+        let guard = self.subnet_registrations.lock();
+        guard
+            .iter()
+            .filter(|(k, entry)| {
+                if entry.day_bucket != day_bucket {
+                    return false;
+                }
+                let limit = if k.starts_with("v6:") {
+                    self.max_ipv6_48_per_day
+                } else {
+                    self.max_ipv4_24_per_day
+                };
+                limit > 0 && entry.count >= limit
+            })
+            .count()
+    }
+
     pub fn allow_admin_auth_ip(&self, ip: IpAddr) -> bool {
         self.allow_admin_auth_ip_at(ip, unix_now())
     }
@@ -693,6 +723,11 @@ pub fn extract_client_ip(
     peer_ip
 }
 
+pub fn seconds_until_next_utc_day(now_secs: u64) -> u64 {
+    let rem = 86_400 - (now_secs % 86_400);
+    rem.max(60)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -999,5 +1034,30 @@ mod tests {
             assert!(rl.consume_admin_login_ticket(key, now + 600 + i as u64, now));
         }
         assert!(rl.used_admin_login_tickets.lock().len() <= MAX_USED_ADMIN_LOGIN_TICKETS);
+    }
+
+    #[test]
+    fn reset_registration_subnets_clears_blocked_count_and_unblocks() {
+        let rl = RateLimiter::new(100, 100, 2, 2);
+        let ip = IpAddr::from([203, 0, 113, 42]);
+        let ip_same_subnet = IpAddr::from([203, 0, 113, 99]);
+
+        assert!(rl.check_and_record_registration_subnet(ip));
+        assert_eq!(rl.blocked_registration_subnets_today(), 0);
+        assert!(rl.check_and_record_registration_subnet(ip_same_subnet));
+        assert_eq!(rl.blocked_registration_subnets_today(), 1);
+        assert!(rl.try_reserve_registration_subnet(ip).is_none());
+
+        let cleared = rl.reset_registration_subnets();
+        assert_eq!(cleared, 1);
+        assert_eq!(rl.blocked_registration_subnets_today(), 0);
+        assert!(rl.try_reserve_registration_subnet(ip).is_some());
+    }
+
+    #[test]
+    fn seconds_until_next_utc_day_has_minimum_60s_floor() {
+        assert_eq!(seconds_until_next_utc_day(86_400 * 10), 86_400);
+        assert_eq!(seconds_until_next_utc_day(86_400 * 10 + 3600), 82_800);
+        assert_eq!(seconds_until_next_utc_day(86_400 * 10 - 15), 60);
     }
 }

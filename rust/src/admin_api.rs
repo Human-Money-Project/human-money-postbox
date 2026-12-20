@@ -117,6 +117,10 @@ async fn authorize_admin_api(
     {
         state.rate_limiter.record_admin_auth_failure(ip);
         state.metrics.inc_admin_auth_failure();
+        state.metrics.record_security_event(
+            crate::metrics::SecurityEventKind::AdminAuthFail,
+            Some("api"),
+        );
         tracing::warn!(%ip, "Rejected invalid admin API bearer token");
         // Strictly after the Argon2 semaphore permit has been dropped.
         if !state.admin_auth_fail_delay.is_zero() {

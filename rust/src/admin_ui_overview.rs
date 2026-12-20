@@ -1075,6 +1075,22 @@ pub(crate) async fn render_overview_tab(
         "Furthest calendar quarter until which currently active vouchers rely on this server's blind lock. Needed when planning a host relocation or orderly shutdown (sunset).",
     );
 
+    let tip_reg_lim = tip_attr(
+        is_de,
+        "Abgelehnte Neuregistrierungen wegen erreichtem Tageslimit pro Netzwerk-Bereich (HTTP 429 daily_registration_limit).",
+        "Rejected new registrations due to the daily per-subnet registration limit (HTTP 429 daily_registration_limit).",
+    );
+    let tip_blocked_sub = tip_attr(
+        is_de,
+        "Anzahl der Netzwerk-Bereiche (/24 bzw. /48), die heute ihr Tages-Registrierungslimit ausgeschöpft haben.",
+        "Number of subnets (/24 or /48) that have reached their daily registration limit today.",
+    );
+    let blocked_cls = if ops.blocked_registration_subnets_today > 0 {
+        "warn"
+    } else {
+        "info"
+    };
+
     let _ = write!(
         body,
         r#"
@@ -1082,10 +1098,16 @@ pub(crate) async fn render_overview_tab(
             <p><strong>{lbl_cnt}</strong> {h_counters}</p>
             <p>
               <span class="badge info"{tip_rl}>{lbl_rl}: {c_rl}</span>
+              <span class="badge info"{tip_reg_lim}>{lbl_reg_lim}: {c_reg_lim}</span>
+              <span class="badge {blocked_cls}"{tip_blocked_sub}>{lbl_blocked_sub}: {c_blocked_sub}</span>
               <span class="badge info"{tip_auth}>{lbl_auth}: {c_auth}</span>
               <span class="badge info"{tip_mail}>{lbl_mail}: {c_mail}</span>
               <span class="badge info"{tip_conf}>{lbl_conf}: {c_conf}</span>
             </p>
+            <form method="post" action="{admin_base}/ratelimit/reset-registrations" style="margin:8px 0 10px 0">
+              <input type="hidden" name="csrf" value="{csrf}">
+              <button type="submit" class="secondary sm">{btn_reset_reg}</button>
+            </form>
             <p class="muted"><strong>{lbl_sunset}:</strong> <code>{latest_q}</code> {h_sunset}</p>
             <p class="muted">{sunset_note}</p>
           </div>
@@ -1097,6 +1119,13 @@ pub(crate) async fn render_overview_tab(
             "Zero-PII Counters (since start):",
         ),
         lbl_rl = t(is_de, "429 Tempolimits", "429 Rate Limits"),
+        lbl_reg_lim = t(is_de, "Registrierungs-Tageslimits", "Reg Daily Limits"),
+        lbl_blocked_sub = t(is_de, "Heute blockierte Netze", "Blocked Subnets Today"),
+        btn_reset_reg = t(
+            is_de,
+            "Tages-Registrierungslimit zurücksetzen",
+            "Reset Daily Registration Limit",
+        ),
         lbl_auth = t(is_de, "Admin-Fehllogins", "Admin Auth Fails"),
         lbl_mail = t(is_de, "Mail/Webhook-Fehler", "Mail/Webhook Fails"),
         lbl_conf = t(is_de, "Lock-Konflikte", "Lock Conflicts"),
@@ -1110,12 +1139,182 @@ pub(crate) async fn render_overview_tab(
             "Abschaltung &amp; Server-Umzug (<code>PUT ?revoke</code> / <code>PUT ?lock_delegate</code>) werden direkt in der <em>Human Money App</em> signiert, damit dein Betreiber-Schlüssel niemals auf diesem Server liegt.",
             "Sunset &amp; server relocation (<code>PUT ?revoke</code> / <code>PUT ?lock_delegate</code>) are signed from the <em>Human Money App</em> so the operator signing key never resides on this server.",
         ),
+        admin_base = escape_html(admin_base),
+        csrf = escape_html(csrf),
         c_rl = ops.rate_limited_requests,
+        c_reg_lim = ops.registration_limit_hits,
+        c_blocked_sub = ops.blocked_registration_subnets_today,
         c_auth = ops.admin_auth_failures,
         c_mail = ops.mail_failures,
         c_conf = ops.lock_conflicts,
         latest_q = escape_html(&latest_q)
     );
+
+    // Server-Wide Activity Card (Zero-PII, RAM 168h ring buffer)
+    if let Some(ref act) = ops.activity {
+        let activity_label = |key: &str| -> &'static str {
+            match key {
+                "total" => t(is_de, "Gesamt", "Total"),
+                "lock" => t(is_de, "Online-Schutz (Locks)", "Blind Locks"),
+                "post" => t(is_de, "Briefkasten (Post)", "Inbox (Post)"),
+                "card" => t(is_de, "Kontaktkarten", "Contact Cards"),
+                "backup" => t(is_de, "Sicherungen", "Backups"),
+                "wot" => t(is_de, "Web of Trust", "Web of Trust"),
+                "media" => t(is_de, "Medien", "Media"),
+                "seal" => t(is_de, "Siegel", "Seals"),
+                "register" => t(is_de, "Registrierungen", "Registrations"),
+                _ => t(is_de, "Sonstiges", "Other"),
+            }
+        };
+        let fmt_avg = |avg: Option<f64>| -> String {
+            match avg {
+                Some(v) => format!("{:.1}", v),
+                None => "–".to_string(),
+            }
+        };
+        let h_act = help_icon(
+            is_de,
+            "Zählt nur gültige, erfolgreich beantwortete Kanal-Anfragen (2xx/304) im Arbeitsspeicher — ohne IP-Adressen, Schlüssel oder Inhalte. Keine Health-Checks, Admin-Aufrufe oder 404-Bots.",
+            "Counts only valid, successful channel requests (2xx/304) in RAM — no IP addresses, keys, or payloads. Excludes health checks, admin requests, and 404 bots.",
+        );
+        let h_avg = help_icon(
+            is_de,
+            "Gleitender Tages-Durchschnitt der letzten 7 Tage. Wird ehrlich erst ab 24 Stunden Server-Laufzeit berechnet.",
+            "Rolling daily average over the last 7 days. Shown honestly once uptime reaches at least 24 hours.",
+        );
+        let _ = write!(
+            body,
+            r#"
+        <div class="card">
+          <h3>{title} {h_act}</h3>
+          <table>
+            <thead>
+              <tr><th>{th_area}</th><th>{th_24h}</th><th>{th_7d} {h_avg}</th><th>{th_total}</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>{lbl_tot}</strong></td>
+                <td><strong>{tot_24}</strong></td>
+                <td><strong>{tot_avg}</strong></td>
+                <td><strong>{tot_all}</strong></td>
+              </tr>"#,
+            title = t(
+                is_de,
+                "Serverweite Aktivität (RAM, Zero-PII)",
+                "Server-Wide Activity (RAM, Zero-PII)",
+            ),
+            th_area = t(is_de, "Bereich", "Category"),
+            th_24h = t(is_de, "Letzte 24 Std.", "Last 24h"),
+            th_7d = t(is_de, "Ø / Tag (7 Tage)", "Avg / Day (7d)"),
+            th_total = t(is_de, "Gesamt (seit Start)", "Total (since start)"),
+            lbl_tot = activity_label("total"),
+            tot_24 = act.total.last_24h,
+            tot_avg = fmt_avg(act.total.daily_avg_7d),
+            tot_all = act.total.total
+        );
+        for row in &act.categories {
+            let _ = write!(
+                body,
+                "<tr><td>{lbl}</td><td>{c24}</td><td>{avg}</td><td>{all}</td></tr>",
+                lbl = activity_label(&row.key),
+                c24 = row.last_24h,
+                avg = fmt_avg(row.daily_avg_7d),
+                all = row.total
+            );
+        }
+        body.push_str("</tbody></table></div>");
+    }
+
+    // In-Memory Security & Limit Events Card (Zero-PII, last 30 coalesced entries)
+    {
+        let h_ev = help_icon(
+            is_de,
+            "Die letzten 30 zusammengefassten Limit- und Sicherheitsereignisse seit Serverstart (nur im Arbeitsspeicher, garantiert ohne IP-Adressen oder Nutzer-Schlüssel).",
+            "Last 30 coalesced limit and security events since startup (RAM only, strictly without IP addresses or user keys).",
+        );
+        let _ = write!(
+            body,
+            r#"
+        <div class="card">
+          <h3>{title} {h_ev}</h3>"#,
+            title = t(
+                is_de,
+                "Sicherheits- &amp; Limit-Ereignisse (RAM, letzte 30)",
+                "Security &amp; Limit Events (RAM, last 30)",
+            )
+        );
+        if ops.security_events.is_empty() {
+            let _ = write!(
+                body,
+                r#"<p class="muted">{}</p>"#,
+                t(
+                    is_de,
+                    "Keine Ereignisse seit Serverstart.",
+                    "No events since server startup.",
+                )
+            );
+        } else {
+            body.push_str(r#"<table><thead><tr>"#);
+            let _ = write!(
+                body,
+                "<th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>",
+                t(is_de, "Zeit (UTC)", "Time (UTC)"),
+                t(is_de, "Ereignis", "Event"),
+                t(is_de, "Anzahl", "Count")
+            );
+            for ev in &ops.security_events {
+                let kind_label = match ev.kind {
+                    crate::metrics::SecurityEventKind::RegSubnetLimit => match ev.detail.as_deref()
+                    {
+                        Some("pow") => t(
+                            is_de,
+                            "Registrierungs-Tageslimit (Rechenaufgabe)",
+                            "Daily registration limit (PoW)",
+                        ),
+                        Some("email") => t(
+                            is_de,
+                            "Registrierungs-Tageslimit (E-Mail)",
+                            "Daily registration limit (email)",
+                        ),
+                        Some("open") => t(
+                            is_de,
+                            "Registrierungs-Tageslimit (Offen)",
+                            "Daily registration limit (open)",
+                        ),
+                        _ => t(
+                            is_de,
+                            "Registrierungs-Tageslimit",
+                            "Daily registration limit",
+                        ),
+                    },
+                    crate::metrics::SecurityEventKind::IpRateLimit => {
+                        t(is_de, "Minuten-Tempolimit (429)", "Per-minute rate limit (429)")
+                    }
+                    crate::metrics::SecurityEventKind::AdminAuthFail => {
+                        match ev.detail.as_deref() {
+                            Some("api") => t(is_de, "Admin-Fehllogin (API)", "Admin auth fail (API)"),
+                            Some("web") => t(is_de, "Admin-Fehllogin (Web)", "Admin auth fail (Web)"),
+                            _ => t(is_de, "Admin-Fehllogin", "Admin auth fail"),
+                        }
+                    }
+                    crate::metrics::SecurityEventKind::RegLimitReset => t(
+                        is_de,
+                        "Tages-Registrierungslimit zurückgesetzt",
+                        "Daily registration limit reset",
+                    ),
+                };
+                let _ = write!(
+                    body,
+                    "<tr><td class=\"muted\">{}</td><td>{}</td><td>×{}</td></tr>",
+                    escape_html(&format_utc_timestamp(ev.last_ts)),
+                    kind_label,
+                    ev.count
+                );
+            }
+            body.push_str("</tbody></table>");
+        }
+        body.push_str("</div>");
+    }
 
     // Notifications Card
     let ns = &ops.notifications;

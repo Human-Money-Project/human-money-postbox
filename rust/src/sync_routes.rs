@@ -150,8 +150,9 @@ async fn handle_sync_endpoint(
     let client_ip = extract_client_ip(peer_addr, &headers, state.config.server.trusted_proxy_hops);
 
     let query_params = parse_query_map(&uri);
+    let activity_cat = classify_sync_activity(&method, &query_params, &headers);
 
-    match method {
+    let resp = match method {
         Method::GET => {
             if query_params.is_empty() && accept_allows_html(&headers) {
                 crate::web_routes::render_sync_landing_html_response(&state)
@@ -235,6 +236,72 @@ async fn handle_sync_endpoint(
             }
         }
         _ => method_not_allowed(),
+    };
+    if let Some(cat) = activity_cat {
+        let status = resp.status();
+        if status.is_success() || status == StatusCode::NOT_MODIFIED {
+            state.metrics.record_activity(cat);
+        }
+    }
+    resp
+}
+
+fn classify_sync_activity(
+    method: &Method,
+    query_params: &BTreeMap<String, String>,
+    headers: &HeaderMap,
+) -> Option<crate::metrics::ActivityCategory> {
+    use crate::metrics::{activity_category_from_channel, ActivityCategory};
+    match *method {
+        Method::GET => {
+            if (query_params.contains_key("post_salt")
+                && query_params.contains_key("slot")
+                && query_params.len() == 2)
+                || (query_params.contains_key("post_inbox") && query_params.len() == 1)
+            {
+                Some(ActivityCategory::Post)
+            } else {
+                None
+            }
+        }
+        Method::POST => {
+            if (query_params.contains_key("lock") || query_params.contains_key("lock_ticket"))
+                && query_params.len() == 1
+            {
+                Some(ActivityCategory::Lock)
+            } else if (query_params.contains_key("post_deposit")
+                && query_params.contains_key("slot")
+                && query_params.len() == 2)
+                || (query_params.contains_key("post_ack") && query_params.len() == 1)
+            {
+                Some(ActivityCategory::Post)
+            } else {
+                None
+            }
+        }
+        Method::PUT => {
+            if query_params.contains_key("post_acl") && query_params.len() == 1 {
+                Some(ActivityCategory::Post)
+            } else if query_params.is_empty() {
+                headers
+                    .get("x-channel")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(activity_category_from_channel)
+            } else {
+                None
+            }
+        }
+        Method::HEAD | Method::DELETE => {
+            if query_params.is_empty() {
+                headers
+                    .get("x-channel")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(activity_category_from_channel)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1450,6 +1517,9 @@ async fn handle_static_lock(
 
     match state.db.get_static_lock_entry(&quarter, &bucket, file_hex) {
         Ok(Some(bytes)) => {
+            state
+                .metrics
+                .record_activity(crate::metrics::ActivityCategory::Lock);
             let etag = sha256_hex(&bytes);
             let cache_control = "public, max-age=31536000, immutable";
             if if_none_match_matches(&headers, &etag) {
@@ -1539,6 +1609,9 @@ async fn handle_static_data(
         }
         return match state.db.get_media_blob(&state.config, &media_id, now) {
             Ok(Some((meta, data))) => {
+                state
+                    .metrics
+                    .record_activity(crate::metrics::ActivityCategory::Media);
                 if if_none_match_matches(&headers, &meta.etag) {
                     return not_modified_with_etag(&meta.etag, "public, max-age=60");
                 }
@@ -1573,6 +1646,9 @@ async fn handle_static_data(
         .get_slot_blob(&state.config, channel, slot_or_media, now)
     {
         Ok(Some((meta, data))) => {
+            if let Some(cat) = crate::metrics::activity_category_from_channel(channel) {
+                state.metrics.record_activity(cat);
+            }
             if if_none_match_matches(&headers, &meta.etag) {
                 return not_modified_with_etag(&meta.etag, "no-cache");
             }

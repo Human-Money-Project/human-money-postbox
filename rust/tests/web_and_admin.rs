@@ -3360,3 +3360,216 @@ async fn admin_lock_bootstrap_rejects_bad_sig_wrong_url_and_placeholder_config()
     assert!(!ph_html.contains("id=\"lockBootstrapBox\""));
     assert!(ph_html.contains("sync.example.org"));
 }
+
+#[tokio::test]
+async fn activity_tracking_counts_valid_200_and_304_excluding_404() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let cfg = base_hybrid_config(&admin_pk);
+    let srv = TestServer::start(cfg).await;
+
+    let (_user_sk, user_pk) = gen_keypair();
+    let now = unix_now();
+    srv.state
+        .db
+        .register_or_upgrade_user(
+            &srv.state.config,
+            &user_pk,
+            "free",
+            None,
+            None,
+            "pow",
+            now,
+        )
+        .unwrap();
+    let slot_id = user_pk.clone();
+    let put_res = srv
+        .state
+        .db
+        .put_slot(
+            &srv.state.config,
+            &user_pk,
+            "card",
+            b"encrypted-card-payload",
+            &human_money_postbox::db::ConditionalPrecondition::None,
+            now,
+        )
+        .unwrap();
+
+    let data_dir = srv.state.config.server.data_dir.trim_matches('/');
+    // 404 bot noise must NOT count as Card activity
+    let miss_resp = srv
+        .client
+        .get(format!(
+            "{}/{}/{}.card.bin",
+            srv.base_url,
+            data_dir,
+            "d".repeat(64)
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(miss_resp.status().as_u16(), 404);
+    let act_after_404 = srv.state.metrics.activity_snapshot(now);
+    let card_404 = act_after_404
+        .categories
+        .iter()
+        .find(|r| r.key == "card")
+        .unwrap();
+    assert_eq!(card_404.total, 0);
+
+    // Valid 200 GET counts as 1
+    let hit_resp = srv
+        .client
+        .get(format!("{}/{}/{}.card.bin", srv.base_url, data_dir, slot_id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hit_resp.status().as_u16(), 200);
+    // Valid 304 GET counts as 2
+    let not_mod_resp = srv
+        .client
+        .get(format!("{}/{}/{}.card.bin", srv.base_url, data_dir, slot_id))
+        .header(
+            reqwest::header::IF_NONE_MATCH,
+            format!("\"{}\"", put_res.etag),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_mod_resp.status().as_u16(), 304);
+    let act_after_hits = srv.state.metrics.activity_snapshot(now);
+    let card_hits = act_after_hits
+        .categories
+        .iter()
+        .find(|r| r.key == "card")
+        .unwrap();
+    assert_eq!(card_hits.total, 2);
+}
+
+#[tokio::test]
+async fn daily_registration_limit_code_admin_reset_and_zero_pii_event_log() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.mode.registration_gates = vec!["pow".to_string()];
+    cfg.security.max_registrations_per_ipv4_24_per_day = 1;
+    cfg.security.max_registrations_per_ipv6_48_per_day = 1;
+    cfg.security.pow_difficulty_bits = 8;
+    cfg.security.admin_token_hash = hash_admin_token("pw-reg-reset").unwrap();
+    let srv = TestServer::start(cfg).await;
+    let now = unix_now();
+
+    let blocked_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    assert!(srv
+        .state
+        .rate_limiter
+        .check_and_record_registration_subnet(blocked_ip));
+    assert_eq!(
+        srv.state.rate_limiter.blocked_registration_subnets_today(),
+        1
+    );
+
+    let (_new_sk, new_pk) = gen_keypair();
+    let lim_resp = srv
+        .client
+        .post(format!("{}/register/pow/challenge", srv.base_url))
+        .json(&serde_json::json!({ "pubkey": new_pk }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lim_resp.status().as_u16(), 429);
+    let retry_after: u64 = lim_resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .expect("Retry-After header must be present");
+    assert!(retry_after >= 60);
+    let body: serde_json::Value = lim_resp.json().await.unwrap();
+    assert_eq!(body["code"], "daily_registration_limit");
+    assert_eq!(body["error"], "Daily subnet registration limit reached");
+
+    let ops = srv.state.collect_ops_snapshot(now).unwrap().ops.unwrap();
+    assert_eq!(ops.registration_limit_hits, 1);
+    assert_eq!(ops.blocked_registration_subnets_today, 1);
+    assert_eq!(ops.security_events.len(), 1);
+    assert_eq!(
+        ops.security_events[0].kind,
+        human_money_postbox::metrics::SecurityEventKind::RegSubnetLimit
+    );
+    assert_eq!(ops.security_events[0].detail.as_deref(), Some("pow"));
+    let serialized_events = serde_json::to_string(&ops.security_events).unwrap();
+    assert!(!serialized_events.contains("127.0.0.1"));
+    assert!(!serialized_events.contains(&new_pk));
+
+    let sess_cookie = login_admin_session_cookie(&srv, "pw-reg-reset").await;
+    let html = srv
+        .client
+        .get(format!("{}/admin?lang=de", srv.base_url))
+        .header(reqwest::header::COOKIE, &sess_cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("/admin/ratelimit/reset-registrations"));
+    assert!(html.contains("Tages-Registrierungslimit zurücksetzen"));
+    assert!(html.contains("Serverweite Aktivität (RAM, Zero-PII)"));
+    assert!(html.contains("Registrierungs-Tageslimit (Rechenaufgabe)"));
+
+    let bad_csrf = srv
+        .client
+        .post(format!(
+            "{}/admin/ratelimit/reset-registrations",
+            srv.base_url
+        ))
+        .header(reqwest::header::COOKIE, &sess_cookie)
+        .form(&[("csrf", "invalid-csrf")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_csrf.status().as_u16(), 303);
+    assert!(bad_csrf
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("e=expired"));
+    assert_eq!(
+        srv.state.rate_limiter.blocked_registration_subnets_today(),
+        1
+    );
+
+    let csrf = html
+        .split("name=\"csrf\" value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("csrf input present")
+        .to_string();
+    let ok_reset = srv
+        .client
+        .post(format!(
+            "{}/admin/ratelimit/reset-registrations",
+            srv.base_url
+        ))
+        .header(reqwest::header::COOKIE, &sess_cookie)
+        .form(&[("csrf", csrf.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_reset.status().as_u16(), 303);
+    assert_eq!(
+        srv.state.rate_limiter.blocked_registration_subnets_today(),
+        0
+    );
+
+    let after_reset = srv
+        .client
+        .post(format!("{}/register/pow/challenge", srv.base_url))
+        .json(&serde_json::json!({ "pubkey": new_pk }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_reset.status().as_u16(), 200);
+}

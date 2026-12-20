@@ -48,6 +48,10 @@ pub fn admin_ui_router(cfg: &Config) -> Router<AppState> {
         .route("/admin/lock/selftest", post(admin_lock_selftest_submit))
         .route("/admin/lock/gc", post(admin_lock_gc_submit))
         .route("/admin/maintenance/run", post(admin_maintenance_run_submit))
+        .route(
+            "/admin/ratelimit/reset-registrations",
+            post(admin_ratelimit_reset_registrations_submit),
+        )
         .route("/admin/updates/check", post(admin_updates_check_submit))
         .route(
             "/admin/notifications/test",
@@ -2275,6 +2279,10 @@ async fn admin_login_submit(
     if !ok {
         state.rate_limiter.record_admin_auth_failure(ip);
         state.metrics.inc_admin_auth_failure();
+        state.metrics.record_security_event(
+            crate::metrics::SecurityEventKind::AdminAuthFail,
+            Some("web"),
+        );
         tracing::warn!(%ip, "Rejected invalid admin UI login token");
         // Strictly after the Argon2 semaphore permit has been dropped.
         if !state.admin_auth_fail_delay.is_zero() {
@@ -3230,6 +3238,40 @@ async fn admin_maintenance_run_submit(
             );
         }
     }
+    admin_tab_redirect(&state.config, "overview")
+}
+
+async fn admin_ratelimit_reset_registrations_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let base = admin_base_path(&state.config);
+    let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
+        return admin_redirect(&format!("{}?e=expired", base));
+    };
+    let is_de = resolve_admin_lang(None, &headers);
+    let cleared = state.rate_limiter.reset_registration_subnets();
+    state.metrics.record_security_event(
+        crate::metrics::SecurityEventKind::RegLimitReset,
+        None,
+    );
+    state.rate_limiter.set_admin_flash(
+        &sid,
+        false,
+        if is_de {
+            format!(
+                "Tages-Registrierungslimit zurückgesetzt ({} Netzwerk-Einträge geleert).",
+                cleared
+            )
+        } else {
+            format!(
+                "Daily registration limit reset ({} subnet entries cleared).",
+                cleared
+            )
+        },
+        Vec::new(),
+    );
     admin_tab_redirect(&state.config, "overview")
 }
 

@@ -1181,9 +1181,13 @@ mod tests {
             users: crate::db::UserPoolBreakdown::default(),
             uptime_secs: 90_000,
             rate_limited_requests: 3,
+            registration_limit_hits: 0,
+            blocked_registration_subnets_today: 0,
             admin_auth_failures: 1,
             mail_failures: 0,
             lock_conflicts: 2,
+            security_events: Vec::new(),
+            activity: None,
             last_maintenance: None,
             notifications: NotificationSummary::default(),
         }

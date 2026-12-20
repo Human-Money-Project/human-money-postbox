@@ -418,11 +418,11 @@ async fn run_serve(config_opt: Option<PathBuf>, bind_override: Option<String>) -
 fn log_startup_config_warnings(cfg: &Config) {
     if cfg.mode.enable_public_registration
         && cfg.gate_enabled("pow")
-        && cfg.security.pow_difficulty_bits >= 27
+        && cfg.security.pow_difficulty_bits >= 28
     {
         tracing::warn!(
             pow_difficulty_bits = cfg.security.pow_difficulty_bits,
-            "security.pow_difficulty_bits >= 27 is hard-rejected by human-money-app clients"
+            "security.pow_difficulty_bits >= 28 is hard-rejected by human-money-app clients"
         );
     }
     if cfg.mode.enable_public_registration

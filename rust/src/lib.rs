@@ -80,6 +80,9 @@ async fn ip_rate_limit_middleware(
         return next.run(req).await;
     }
     state.metrics.inc_rate_limited();
+    state
+        .metrics
+        .record_security_event(crate::metrics::SecurityEventKind::IpRateLimit, None);
 
     let path = req.uri().path();
     let method = req.method().clone();

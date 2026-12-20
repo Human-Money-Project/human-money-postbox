@@ -16,8 +16,34 @@ use crate::crypto::{
     verify_pow_solution, verify_stateless_token, SignedActionToken,
 };
 use crate::db::{AccountStatus, DbError};
+use crate::metrics::{ActivityCategory, SecurityEventKind};
 use crate::ratelimit::extract_client_ip;
-use crate::state::{db_err_to_response, json_error, AppState};
+use crate::state::{db_err_to_response, json_error, json_error_with_code, AppState};
+
+fn record_registration_subnet_limit(state: &AppState, gate: &'static str) -> u64 {
+    let now = unix_now();
+    state.metrics.inc_registration_limit_hit();
+    state
+        .metrics
+        .record_security_event_at(now, SecurityEventKind::RegSubnetLimit, Some(gate));
+    tracing::warn!(gate, "Daily subnet registration limit reached");
+    crate::ratelimit::seconds_until_next_utc_day(now)
+}
+
+fn daily_subnet_limit_json_response(state: &AppState, gate: &'static str) -> Response {
+    let retry_after = record_registration_subnet_limit(state, gate);
+    let mut resp = json_error_with_code(
+        StatusCode::TOO_MANY_REQUESTS,
+        "Daily subnet registration limit reached",
+        "daily_registration_limit",
+    );
+    if let Ok(hv) = HeaderValue::from_str(&retry_after.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, hv);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
 
 pub fn web_router(cfg: &Config) -> Router<AppState> {
     let mut router = Router::new().route("/", get(landing_page));
@@ -1204,6 +1230,7 @@ async fn register_email_submit(
             }
         };
     let Some(subnet_guard) = state.rate_limiter.try_reserve_registration_subnet(ip) else {
+        let _ = record_registration_subnet_limit(&state, "email");
         return Redirect::to(&format!(
             "{}?key={}&err=Daily+subnet+registration+limit+reached",
             reg_base, pubkey
@@ -1417,16 +1444,19 @@ async fn register_confirm_post(
         now,
     );
     match res {
-        Ok((_, slot_status)) => Redirect::to(&format!(
-            "{}?key={}&msg={}",
-            reg_base,
-            pubkey,
-            url_encode(&format!(
-                "Key activated! ({}/{} accounts for this email.) Return to the Human Money App and click Re-check Activation.",
-                slot_status.active_count, slot_status.max_accounts
+        Ok((_, slot_status)) => {
+            state.metrics.record_activity(ActivityCategory::Register);
+            Redirect::to(&format!(
+                "{}?key={}&msg={}",
+                reg_base,
+                pubkey,
+                url_encode(&format!(
+                    "Key activated! ({}/{} accounts for this email.) Return to the Human Money App and click Re-check Activation.",
+                    slot_status.active_count, slot_status.max_accounts
+                ))
             ))
-        ))
-        .into_response(),
+            .into_response()
+        }
         Err(e) => Redirect::to(&format!(
             "{}?key={}&err={}",
             reg_base,
@@ -1462,13 +1492,16 @@ async fn register_redeem_submit(
         .db
         .redeem_code_for_pubkey(&state.config, &pubkey, &form.code, now)
     {
-        Ok(rec) => Redirect::to(&format!(
-            "{}?key={}&msg={}",
-            reg_base,
-            pubkey,
-            url_encode(&format!("Code redeemed! Profile active: {}", rec.profile))
-        ))
-        .into_response(),
+        Ok(rec) => {
+            state.metrics.record_activity(ActivityCategory::Register);
+            Redirect::to(&format!(
+                "{}?key={}&msg={}",
+                reg_base,
+                pubkey,
+                url_encode(&format!("Code redeemed! Profile active: {}", rec.profile))
+            ))
+            .into_response()
+        }
         Err(e) => Redirect::to(&format!(
             "{}?key={}&err={}",
             reg_base,
@@ -1524,10 +1557,7 @@ async fn register_pow_challenge_json(
         return json_error(StatusCode::BAD_REQUEST, "Invalid public sync key");
     };
     if !state.rate_limiter.is_registration_subnet_allowed(ip) {
-        return json_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Daily subnet registration limit reached",
-        );
+        return daily_subnet_limit_json_response(&state, "pow");
     }
     if let Err(err) = state
         .db
@@ -1608,10 +1638,7 @@ async fn register_pow_submit_json(
         return json_error(StatusCode::UNPROCESSABLE_ENTITY, &err);
     }
     let Some(subnet_guard) = state.rate_limiter.try_reserve_registration_subnet(ip) else {
-        return json_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Daily subnet registration limit reached",
-        );
+        return daily_subnet_limit_json_response(&state, "pow");
     };
     let pow_exp = payload
         .challenge
@@ -1626,6 +1653,7 @@ async fn register_pow_submit_json(
     {
         Ok(rec) => {
             subnet_guard.commit();
+            state.metrics.record_activity(ActivityCategory::Register);
             let mut channels: std::collections::BTreeSet<String> = state
                 .config
                 .profiles
@@ -1697,6 +1725,7 @@ async fn register_pow_submit(
         .into_response();
     }
     let Some(subnet_guard) = state.rate_limiter.try_reserve_registration_subnet(ip) else {
+        let _ = record_registration_subnet_limit(&state, "pow");
         return Redirect::to(&format!(
             "{}?key={}&err=Daily+subnet+registration+limit+reached",
             reg_base, pubkey
@@ -1715,6 +1744,7 @@ async fn register_pow_submit(
     {
         Ok(_) => {
             subnet_guard.commit();
+            state.metrics.record_activity(ActivityCategory::Register);
             Redirect::to(&format!(
                 "{}?key={}&msg=Activated+via+Proof-of-Work!",
                 reg_base, pubkey
@@ -1762,6 +1792,7 @@ async fn register_open_submit(
         return resp;
     }
     let Some(subnet_guard) = state.rate_limiter.try_reserve_registration_subnet(ip) else {
+        let _ = record_registration_subnet_limit(&state, "open");
         return Redirect::to(&format!(
             "{}?key={}&err=Daily+subnet+registration+limit+reached",
             reg_base, pubkey
@@ -1776,6 +1807,7 @@ async fn register_open_submit(
     {
         Ok(_) => {
             subnet_guard.commit();
+            state.metrics.record_activity(ActivityCategory::Register);
             Redirect::to(&format!(
                 "{}?key={}&msg=Account+activated!",
                 reg_base, pubkey

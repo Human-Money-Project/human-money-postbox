@@ -93,9 +93,15 @@ impl AppState {
             users,
             uptime_secs: counters.uptime_secs,
             rate_limited_requests: counters.rate_limited_requests,
+            registration_limit_hits: counters.registration_limit_hits,
+            blocked_registration_subnets_today: self
+                .rate_limiter
+                .blocked_registration_subnets_today(),
             admin_auth_failures: counters.admin_auth_failures,
             mail_failures: counters.mail_failures,
             lock_conflicts: counters.lock_conflicts,
+            security_events: self.metrics.recent_security_events(),
+            activity: Some(self.metrics.activity_snapshot(now_secs)),
             last_maintenance: self.metrics.last_maintenance(),
             notifications,
         });
@@ -152,8 +158,22 @@ pub struct ErrorBody<'a> {
     pub error: &'a str,
 }
 
+#[derive(Serialize)]
+pub struct ErrorBodyWithCode<'a> {
+    pub error: &'a str,
+    pub code: &'a str,
+}
+
 pub fn json_error(status: StatusCode, msg: &str) -> Response {
     (status, Json(ErrorBody { error: msg })).into_response()
+}
+
+pub fn json_error_with_code(status: StatusCode, msg: &str, code: &str) -> Response {
+    (
+        status,
+        Json(ErrorBodyWithCode { error: msg, code }),
+    )
+        .into_response()
 }
 
 pub fn db_err_to_response(err: DbError) -> Response {

@@ -271,9 +271,17 @@ pub struct RustOpsStats {
     pub users: UserPoolBreakdown,
     pub uptime_secs: u64,
     pub rate_limited_requests: u64,
+    #[serde(default)]
+    pub registration_limit_hits: u64,
+    #[serde(default)]
+    pub blocked_registration_subnets_today: usize,
     pub admin_auth_failures: u64,
     pub mail_failures: u64,
     pub lock_conflicts: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub security_events: Vec<crate::metrics::SecurityEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<crate::metrics::ActivitySnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_maintenance: Option<crate::metrics::MaintenanceSnapshot>,
     pub notifications: NotificationSummary,
