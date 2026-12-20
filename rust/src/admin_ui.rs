@@ -3252,10 +3252,9 @@ async fn admin_ratelimit_reset_registrations_submit(
     };
     let is_de = resolve_admin_lang(None, &headers);
     let cleared = state.rate_limiter.reset_registration_subnets();
-    state.metrics.record_security_event(
-        crate::metrics::SecurityEventKind::RegLimitReset,
-        None,
-    );
+    state
+        .metrics
+        .record_security_event(crate::metrics::SecurityEventKind::RegLimitReset, None);
     state.rate_limiter.set_admin_flash(
         &sid,
         false,

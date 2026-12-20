@@ -3371,15 +3371,7 @@ async fn activity_tracking_counts_valid_200_and_304_excluding_404() {
     let now = unix_now();
     srv.state
         .db
-        .register_or_upgrade_user(
-            &srv.state.config,
-            &user_pk,
-            "free",
-            None,
-            None,
-            "pow",
-            now,
-        )
+        .register_or_upgrade_user(&srv.state.config, &user_pk, "free", None, None, "pow", now)
         .unwrap();
     let slot_id = user_pk.clone();
     let put_res = srv
@@ -3420,7 +3412,10 @@ async fn activity_tracking_counts_valid_200_and_304_excluding_404() {
     // Valid 200 GET counts as 1
     let hit_resp = srv
         .client
-        .get(format!("{}/{}/{}.card.bin", srv.base_url, data_dir, slot_id))
+        .get(format!(
+            "{}/{}/{}.card.bin",
+            srv.base_url, data_dir, slot_id
+        ))
         .send()
         .await
         .unwrap();
@@ -3428,7 +3423,10 @@ async fn activity_tracking_counts_valid_200_and_304_excluding_404() {
     // Valid 304 GET counts as 2
     let not_mod_resp = srv
         .client
-        .get(format!("{}/{}/{}.card.bin", srv.base_url, data_dir, slot_id))
+        .get(format!(
+            "{}/{}/{}.card.bin",
+            srv.base_url, data_dir, slot_id
+        ))
         .header(
             reqwest::header::IF_NONE_MATCH,
             format!("\"{}\"", put_res.etag),
@@ -3572,4 +3570,108 @@ async fn daily_registration_limit_code_admin_reset_and_zero_pii_event_log() {
         .await
         .unwrap();
     assert_eq!(after_reset.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn admin_overview_active_config_renders_allowlist_and_redacts_secrets() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    let pepper_secret = "ab".repeat(32);
+    let admin_hash = hash_admin_token("pw-active-cfg").unwrap();
+    let api_hash = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let smtp_secret = "SUPER-SECRET-SMTP-PASS-999";
+    let webhook_secret = "SUPER-SECRET-WEBHOOK-TOKEN-888";
+
+    cfg.server.server_pepper_hex = pepper_secret.clone();
+    cfg.security.admin_token_hash = admin_hash.clone();
+    cfg.security.api_bearer_token_hash = api_hash.to_string();
+    cfg.email.smtp_password = smtp_secret.to_string();
+    cfg.notifications.webhook_bearer_token = webhook_secret.to_string();
+
+    cfg.mode.register_path = "/join-humoco".to_string();
+    cfg.mode.registration_gates = vec!["pow".to_string(), "code".to_string()];
+    cfg.mode.default_public_profile = "free".to_string();
+    cfg.security.pow_difficulty_bits = 23;
+    cfg.security.max_registrations_per_ipv4_24_per_day = 17;
+    cfg.security.max_registrations_per_ipv6_48_per_day = 19;
+    cfg.storage.max_free_users = 4321;
+    cfg.lock.free_tickets_per_day = 12;
+    cfg.email.max_accounts_per_email = 4;
+    cfg.notifications.report_schedule = "weekly".to_string();
+
+    let srv = TestServer::start(cfg).await;
+    let sess_cookie = login_admin_session_cookie(&srv, "pw-active-cfg").await;
+
+    for (lang, heading, note_frag, set_word) in [
+        (
+            "de",
+            "Aktive Konfiguration (schreibgeschützt)",
+            "Änderungen erfolgen in <code>config.toml</code>",
+            "gesetzt",
+        ),
+        (
+            "en",
+            "Active Configuration (read-only)",
+            "changes are made in <code>config.toml</code>",
+            "set",
+        ),
+    ] {
+        let html = srv
+            .client
+            .get(format!("{}/admin?lang={}", srv.base_url, lang))
+            .header(reqwest::header::COOKIE, &sess_cookie)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+
+        assert!(html.contains(r#"<details id="activeConfigDetails">"#));
+        assert!(html.contains(heading));
+        assert!(html.contains(note_frag));
+        for expected in [
+            "security.pow_difficulty_bits",
+            "<td>23</td>",
+            "security.max_registrations_per_ipv4_24_per_day",
+            "<td>17</td>",
+            "security.max_registrations_per_ipv6_48_per_day",
+            "<td>19</td>",
+            "storage.max_free_users",
+            "<td>4321</td>",
+            "lock.free_tickets_per_day",
+            "<td>12</td>",
+            "email.max_accounts_per_email",
+            "<td>4</td>",
+            "<td>/join-humoco</td>",
+            "<td>weekly</td>",
+            set_word,
+        ] {
+            assert!(
+                html.contains(expected),
+                "missing expected allowlisted token {expected:?} in lang={lang}"
+            );
+        }
+        // Strict secret/hash redaction check
+        for forbidden in [
+            pepper_secret.as_str(),
+            admin_hash.as_str(),
+            api_hash,
+            smtp_secret,
+            webhook_secret,
+        ] {
+            assert!(
+                !html.contains(forbidden),
+                "secret/hash leaked into /admin HTML (lang={lang})"
+            );
+        }
+        // Read-only card must not render any config-edit form action
+        let details_slice = html
+            .split(r#"<details id="activeConfigDetails">"#)
+            .nth(1)
+            .and_then(|s| s.split("</details>").next())
+            .expect("activeConfigDetails block present");
+        assert!(!details_slice.contains("<form"));
+        assert!(!details_slice.contains("style="));
+    }
 }

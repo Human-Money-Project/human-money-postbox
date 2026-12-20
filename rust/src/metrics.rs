@@ -538,11 +538,7 @@ Filesystem     1024-blocks     Used Available Capacity Mounted on
         assert_eq!(snap_8d.total.total, 5);
         // 1 event from t_48h (144h ago) + 1 from t_8d => 2 / 7.0 ~= 0.3
         assert_eq!(snap_8d.total.daily_avg_7d, Some(0.3));
-        let lock_row = snap_8d
-            .categories
-            .iter()
-            .find(|r| r.key == "lock")
-            .unwrap();
+        let lock_row = snap_8d.categories.iter().find(|r| r.key == "lock").unwrap();
         assert_eq!(lock_row.last_24h, 0);
         assert_eq!(lock_row.daily_avg_7d, Some(0.0));
         assert_eq!(lock_row.total, 2);

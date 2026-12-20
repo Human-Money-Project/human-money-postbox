@@ -1187,7 +1187,7 @@ pub(crate) async fn render_overview_tab(
             r#"
         <div class="card">
           <h3>{title} {h_act}</h3>
-          <table>
+          <div class="table-wrap"><table>
             <thead>
               <tr><th>{th_area}</th><th>{th_24h}</th><th>{th_7d} {h_avg}</th><th>{th_total}</th></tr>
             </thead>
@@ -1222,7 +1222,7 @@ pub(crate) async fn render_overview_tab(
                 all = row.total
             );
         }
-        body.push_str("</tbody></table></div>");
+        body.push_str("</tbody></table></div></div>");
     }
 
     // In-Memory Security & Limit Events Card (Zero-PII, last 30 coalesced entries)
@@ -1254,7 +1254,7 @@ pub(crate) async fn render_overview_tab(
                 )
             );
         } else {
-            body.push_str(r#"<table><thead><tr>"#);
+            body.push_str(r#"<div class="table-wrap"><table><thead><tr>"#);
             let _ = write!(
                 body,
                 "<th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>",
@@ -1287,13 +1287,19 @@ pub(crate) async fn render_overview_tab(
                             "Daily registration limit",
                         ),
                     },
-                    crate::metrics::SecurityEventKind::IpRateLimit => {
-                        t(is_de, "Minuten-Tempolimit (429)", "Per-minute rate limit (429)")
-                    }
+                    crate::metrics::SecurityEventKind::IpRateLimit => t(
+                        is_de,
+                        "Minuten-Tempolimit (429)",
+                        "Per-minute rate limit (429)",
+                    ),
                     crate::metrics::SecurityEventKind::AdminAuthFail => {
                         match ev.detail.as_deref() {
-                            Some("api") => t(is_de, "Admin-Fehllogin (API)", "Admin auth fail (API)"),
-                            Some("web") => t(is_de, "Admin-Fehllogin (Web)", "Admin auth fail (Web)"),
+                            Some("api") => {
+                                t(is_de, "Admin-Fehllogin (API)", "Admin auth fail (API)")
+                            }
+                            Some("web") => {
+                                t(is_de, "Admin-Fehllogin (Web)", "Admin auth fail (Web)")
+                            }
                             _ => t(is_de, "Admin-Fehllogin", "Admin auth fail"),
                         }
                     }
@@ -1311,10 +1317,12 @@ pub(crate) async fn render_overview_tab(
                     ev.count
                 );
             }
-            body.push_str("</tbody></table>");
+            body.push_str("</tbody></table></div>");
         }
         body.push_str("</div>");
     }
+
+    append_active_config_card(body, &state.config, is_de);
 
     // Notifications Card
     let ns = &ops.notifications;
@@ -1823,4 +1831,248 @@ pub(crate) async fn render_overview_tab(
             );
         }
     }
+}
+
+/// Renders a strictly read-only, explicit-allowlist overview of non-secret runtime settings.
+/// Never serializes or debug-formats `Config`, and never renders secret values or hashes.
+fn append_active_config_card(body: &mut String, cfg: &crate::config::Config, is_de: bool) {
+    let bool_label = |v: bool| -> &'static str {
+        if v {
+            t(is_de, "Aktiv", "Enabled")
+        } else {
+            t(is_de, "Deaktiviert", "Disabled")
+        }
+    };
+    let secret_state = |s: &str| -> &'static str {
+        if s.trim().is_empty() {
+            t(is_de, "nicht gesetzt", "not set")
+        } else {
+            t(is_de, "gesetzt", "set")
+        }
+    };
+    let active_gates: Vec<&str> = if cfg.mode.enable_public_registration {
+        cfg.mode
+            .registration_gates
+            .iter()
+            .filter(|g| cfg.gate_enabled(g))
+            .map(String::as_str)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let gates_display = if active_gates.is_empty() {
+        "–".to_string()
+    } else {
+        escape_html(&active_gates.join(", "))
+    };
+    let write_row = |out: &mut String, label: &str, value_html: &str| {
+        let _ = write!(
+            out,
+            "<tr><td><code>{}</code></td><td>{}</td></tr>",
+            escape_html(label),
+            value_html
+        );
+    };
+
+    let _ = write!(
+        body,
+        r#"<div class="card"><details id="activeConfigDetails"><summary><strong>{summary}</strong></summary><p class="muted">{note}</p>"#,
+        summary = t(
+            is_de,
+            "Aktive Konfiguration (schreibgeschützt)",
+            "Active Configuration (read-only)",
+        ),
+        note = t(
+            is_de,
+            "Schreibgeschützt: Änderungen erfolgen in <code>config.toml</code> mit anschließendem Server-Neustart.",
+            "Read-only: changes are made in <code>config.toml</code> followed by a server restart.",
+        ),
+    );
+
+    // 1. Registration & PoW
+    let _ = write!(
+        body,
+        r#"<h3>{}</h3><div class="table-wrap"><table><tbody>"#,
+        t(is_de, "Registrierung &amp; PoW", "Registration &amp; PoW"),
+    );
+    write_row(
+        body,
+        "mode.enable_public_registration",
+        bool_label(cfg.mode.enable_public_registration),
+    );
+    write_row(body, "active_registration_gates", &gates_display);
+    write_row(
+        body,
+        "mode.register_path",
+        &escape_html(&cfg.mode.register_path),
+    );
+    write_row(
+        body,
+        "mode.default_public_profile",
+        &escape_html(&cfg.mode.default_public_profile),
+    );
+    write_row(
+        body,
+        "security.pow_difficulty_bits",
+        &cfg.security.pow_difficulty_bits.to_string(),
+    );
+    write_row(
+        body,
+        "email.max_accounts_per_email",
+        &cfg.email.max_accounts_per_email.to_string(),
+    );
+    body.push_str("</tbody></table></div>");
+
+    // 2. Rate Limits
+    let _ = write!(
+        body,
+        r#"<h3>{}</h3><div class="table-wrap"><table><tbody>"#,
+        t(is_de, "Rate-Limits", "Rate Limits"),
+    );
+    write_row(
+        body,
+        "security.max_registrations_per_ipv4_24_per_day",
+        &cfg.security
+            .max_registrations_per_ipv4_24_per_day
+            .to_string(),
+    );
+    write_row(
+        body,
+        "security.max_registrations_per_ipv6_48_per_day",
+        &cfg.security
+            .max_registrations_per_ipv6_48_per_day
+            .to_string(),
+    );
+    write_row(
+        body,
+        "security.ip_requests_per_minute",
+        &cfg.security.ip_requests_per_minute.to_string(),
+    );
+    write_row(
+        body,
+        "security.pubkey_requests_per_minute",
+        &cfg.security.pubkey_requests_per_minute.to_string(),
+    );
+    write_row(
+        body,
+        "security.seal_ip_requests_per_minute",
+        &cfg.security.seal_ip_requests_per_minute.to_string(),
+    );
+    write_row(
+        body,
+        "security.seal_pubkey_requests_per_minute",
+        &cfg.security.seal_pubkey_requests_per_minute.to_string(),
+    );
+    body.push_str("</tbody></table></div>");
+
+    // 3. Storage & Retention
+    let _ = write!(
+        body,
+        r#"<h3>{}</h3><div class="table-wrap"><table><tbody>"#,
+        t(
+            is_de,
+            "Speicher &amp; Aufbewahrung",
+            "Storage &amp; Retention",
+        ),
+    );
+    write_row(
+        body,
+        "storage.max_total_storage_mb",
+        &cfg.storage.max_total_storage_mb.to_string(),
+    );
+    write_row(
+        body,
+        "storage.max_free_pool_mb",
+        &cfg.storage.max_free_pool_mb.to_string(),
+    );
+    write_row(
+        body,
+        "storage.max_free_users",
+        &cfg.storage.max_free_users.to_string(),
+    );
+    write_row(
+        body,
+        "storage.inactive_free_account_days",
+        &cfg.storage.inactive_free_account_days.to_string(),
+    );
+    write_row(
+        body,
+        "storage.downgrade_grace_days",
+        &cfg.storage.downgrade_grace_days.to_string(),
+    );
+    body.push_str("</tbody></table></div>");
+
+    // 4. Lock & Mail/Notifications (+ boolean-only secret presence)
+    let _ = write!(
+        body,
+        r#"<h3>{}</h3><div class="table-wrap"><table><tbody>"#,
+        t(
+            is_de,
+            "Lock &amp; Mail/Benachrichtigungen",
+            "Lock &amp; Mail/Notifications",
+        ),
+    );
+    write_row(body, "lock.enabled", bool_label(cfg.lock.enabled));
+    write_row(
+        body,
+        "lock.pow_base_bits",
+        &cfg.lock.pow_base_bits.to_string(),
+    );
+    write_row(
+        body,
+        "lock.allow_pow_tickets",
+        bool_label(cfg.lock.allow_pow_tickets),
+    );
+    write_row(
+        body,
+        "lock.ticket_pow_bits",
+        &cfg.lock.ticket_pow_bits.to_string(),
+    );
+    write_row(
+        body,
+        "lock.free_tickets_per_day",
+        &cfg.lock.free_tickets_per_day.to_string(),
+    );
+    write_row(body, "email.enabled", bool_label(cfg.email.enabled));
+    write_row(body, "email.transport", &escape_html(&cfg.email.transport));
+    write_row(
+        body,
+        "notifications.enabled",
+        bool_label(cfg.notifications.enabled),
+    );
+    write_row(
+        body,
+        "notifications.report_schedule",
+        &escape_html(&cfg.notifications.report_schedule),
+    );
+    write_row(
+        body,
+        "server.server_pepper_hex",
+        if cfg.server.server_pepper_hex.trim().is_empty() {
+            "auto (DB)"
+        } else {
+            t(is_de, "gesetzt", "set")
+        },
+    );
+    write_row(
+        body,
+        "security.admin_token_hash",
+        secret_state(&cfg.security.admin_token_hash),
+    );
+    write_row(
+        body,
+        "security.api_bearer_token_hash",
+        secret_state(&cfg.security.api_bearer_token_hash),
+    );
+    write_row(
+        body,
+        "email.smtp_password",
+        secret_state(&cfg.email.smtp_password),
+    );
+    write_row(
+        body,
+        "notifications.webhook_bearer_token",
+        secret_state(&cfg.notifications.webhook_bearer_token),
+    );
+    body.push_str("</tbody></table></div></details></div>");
 }

@@ -169,11 +169,7 @@ pub fn json_error(status: StatusCode, msg: &str) -> Response {
 }
 
 pub fn json_error_with_code(status: StatusCode, msg: &str, code: &str) -> Response {
-    (
-        status,
-        Json(ErrorBodyWithCode { error: msg, code }),
-    )
-        .into_response()
+    (status, Json(ErrorBodyWithCode { error: msg, code })).into_response()
 }
 
 pub fn db_err_to_response(err: DbError) -> Response {
