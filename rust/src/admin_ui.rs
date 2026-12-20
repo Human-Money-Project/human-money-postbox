@@ -43,6 +43,7 @@ pub fn admin_ui_router(cfg: &Config) -> Router<AppState> {
         .route("/admin/lock/selftest", post(admin_lock_selftest_submit))
         .route("/admin/lock/gc", post(admin_lock_gc_submit))
         .route("/admin/maintenance/run", post(admin_maintenance_run_submit))
+        .route("/admin/updates/check", post(admin_updates_check_submit))
         .route(
             "/admin/notifications/test",
             post(admin_notifications_test_submit),
@@ -2061,6 +2062,53 @@ async fn admin_maintenance_run_submit(
             );
         }
     }
+    admin_tab_redirect(&state.config, "overview")
+}
+
+async fn admin_updates_check_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let base = admin_base_path(&state.config);
+    let Some(sid) = verify_admin_cookie_and_csrf(&state, &headers, &form.csrf) else {
+        return admin_redirect(&format!("{}?e=expired", base));
+    };
+    let outcome = crate::update::run_update_check_pass(&state, unix_now(), true).await;
+    let (is_err, msg) = match outcome {
+        crate::update::UpdateCheckOutcome::Disabled => (
+            true,
+            "Update checks are disabled in config.toml ([updates] enabled = false).".to_string(),
+        ),
+        crate::update::UpdateCheckOutcome::SkippedInterval => {
+            (false, "Update check skipped.".to_string())
+        }
+        crate::update::UpdateCheckOutcome::CooldownActive { retry_after_secs } => (
+            true,
+            format!(
+                "Please wait {}s before checking for updates again.",
+                retry_after_secs
+            ),
+        ),
+        crate::update::UpdateCheckOutcome::Updated { summary } => (
+            false,
+            format!(
+                "Verified {}update available: v{} (installed: v{}).",
+                if summary.security { "security " } else { "" },
+                summary.version,
+                env!("CARGO_PKG_VERSION")
+            ),
+        ),
+        crate::update::UpdateCheckOutcome::UpToDate { version } => {
+            (false, format!("Server is up to date (v{}).", version))
+        }
+        crate::update::UpdateCheckOutcome::Failed { error } => {
+            (true, format!("Update check failed: {}", error))
+        }
+    };
+    state
+        .rate_limiter
+        .set_admin_flash(&sid, is_err, msg, Vec::new());
     admin_tab_redirect(&state.config, "overview")
 }
 

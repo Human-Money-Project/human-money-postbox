@@ -21,6 +21,8 @@ pub struct AppState {
     pub mailer: Arc<Mailer>,
     pub metrics: Arc<RuntimeMetrics>,
     pub alert_notify: Arc<tokio::sync::Notify>,
+    pub update_state: Arc<parking_lot::RwLock<crate::update::ReleaseUpdateState>>,
+    pub last_manual_update_check: Arc<parking_lot::Mutex<Option<u64>>>,
     pub admin_login_ticket_min_age_secs: u64,
     pub admin_auth_fail_delay: std::time::Duration,
 }
@@ -43,6 +45,9 @@ impl AppState {
             cfg.security.max_registrations_per_ipv6_48_per_day,
         ));
         let mailer = Arc::new(Mailer::new(cfg.email.clone()));
+        let update_state = Arc::new(parking_lot::RwLock::new(
+            db.load_release_update_state().unwrap_or_default(),
+        ));
         Ok(Self {
             config: Arc::new(cfg),
             db,
@@ -51,6 +56,8 @@ impl AppState {
             mailer,
             metrics: Arc::new(RuntimeMetrics::new(unix_now())),
             alert_notify: Arc::new(tokio::sync::Notify::new()),
+            update_state,
+            last_manual_update_check: Arc::new(parking_lot::Mutex::new(None)),
             admin_login_ticket_min_age_secs: crate::crypto::ADMIN_LOGIN_TICKET_MIN_AGE_SECS,
             admin_auth_fail_delay: std::time::Duration::from_secs(2),
         })

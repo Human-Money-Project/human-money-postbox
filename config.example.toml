@@ -104,6 +104,11 @@ disk_warn_percent = 90
 # "off" | "weekly" | "monthly"
 report_schedule = "off"
 
+[updates]
+# Passive zero-telemetry check for offline-signed releases every 24h (GitHub + mirror fallback).
+# Set to false for offline / air-gapped networks.
+enabled = true
+
 [profiles.free]
 display_name = "Community Free"
 max_total_bytes = 4194304

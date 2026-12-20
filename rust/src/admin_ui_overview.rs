@@ -151,6 +151,62 @@ pub(crate) async fn render_overview_tab(
         );
     }
 
+    // Passive cached update banner (0 ms — never performs network I/O during page render)
+    let update_state = state.update_state.read().clone();
+    let current_version = env!("CARGO_PKG_VERSION");
+    if let Some(latest) = update_state.latest.as_ref() {
+        let is_newer = crate::update::compare_semver(current_version, &latest.version)
+            == Ok(std::cmp::Ordering::Less);
+        if is_newer {
+            let alert_cls = if latest.security { "err" } else { "info" };
+            let title = if latest.security {
+                "Security Update Available"
+            } else {
+                "Update Available"
+            };
+            let cmd_html = match crate::update::detect_deploy_mode() {
+                crate::update::DeployMode::NativeManaged => {
+                    r#"<p style="margin-top:.4rem;">Update via SSH (verified signature + config pre-flight + auto-rollback): <code>sudo human-money-postbox-update</code></p>"#
+                }
+                crate::update::DeployMode::Docker => {
+                    r#"<p style="margin-top:.4rem;">Update via SSH (verified Docker digest): <code>sudo human-money-postbox-update</code> <span class="muted">(manual Compose fallback: <code>docker compose pull &amp;&amp; docker compose up -d</code>)</span></p>"#
+                }
+                crate::update::DeployMode::Manual => {
+                    r#"<p style="margin-top:.4rem;">Manual installation detected &mdash; download from the release link and verify with <code>human-money-postbox verify-release</code>.</p>"#
+                }
+            };
+            let note = if latest.notes_en.is_empty() {
+                latest.notes_de.as_str()
+            } else {
+                latest.notes_en.as_str()
+            };
+            let safe_rel = if latest.release_url.starts_with("https://") {
+                escape_html(&latest.release_url)
+            } else {
+                String::new()
+            };
+            let rel_link = if safe_rel.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    r#" &mdash; <a href="{url}" target="_blank" rel="noopener noreferrer">Release notes</a>"#,
+                    url = safe_rel
+                )
+            };
+            let _ = write!(
+                body,
+                r#"<div class="alert {cls}"><strong>{title}: v{ver}</strong> (installed: v{cur}){rel_link}<br><span class="muted">{note}</span>{cmd_html}</div>"#,
+                cls = alert_cls,
+                title = title,
+                ver = escape_html(&latest.version),
+                cur = escape_html(current_version),
+                rel_link = rel_link,
+                note = escape_html(note),
+                cmd_html = cmd_html
+            );
+        }
+    }
+
     // Storage & Server Overview Card
     let total_pct = pct(snapshot.used_bytes, snapshot.max_bytes);
     let free_pct = pct(snapshot.free_pool_used_bytes, snapshot.free_pool_max_bytes);
@@ -329,6 +385,51 @@ pub(crate) async fn render_overview_tab(
         .max_active_lock_quarter
         .and_then(|q| humoco_proto::format_quarter(q).ok())
         .unwrap_or_else(|| "none".to_string());
+    let update_status_html = if !state.config.updates.enabled {
+        r#"<span class="badge warn">Disabled</span> <span class="muted">(<code>[updates] enabled = false</code>)</span>"#.to_string()
+    } else if update_state.last_checked_at > 0 {
+        let checked_ts = escape_html(&format_utc_timestamp(update_state.last_checked_at));
+        if let Some(err) = update_state.last_error.as_deref() {
+            format!(
+                r#"<span class="badge warn">Check failed</span> {} <span class="muted">({})</span>"#,
+                checked_ts,
+                escape_html(err)
+            )
+        } else if let Some(latest) = update_state.latest.as_ref() {
+            if crate::update::compare_semver(current_version, &latest.version)
+                == Ok(std::cmp::Ordering::Less)
+            {
+                format!(
+                    r#"<span class="badge {}">v{} available</span> (checked {})"#,
+                    if latest.security { "err" } else { "info" },
+                    escape_html(&latest.version),
+                    checked_ts
+                )
+            } else {
+                format!(
+                    r#"<span class="badge ok">Up to date</span> v{} (checked {})"#,
+                    escape_html(current_version),
+                    checked_ts
+                )
+            }
+        } else {
+            format!(r#"<span class="muted">checked {}</span>"#, checked_ts)
+        }
+    } else {
+        r#"<span class="muted">No check recorded yet (checks every 24h)</span>"#.to_string()
+    };
+    let check_updates_form = if state.config.updates.enabled {
+        format!(
+            r#"<form method="post" action="{admin_base}/updates/check" style="display:inline-block;margin-left:.4rem;">
+              <input type="hidden" name="csrf" value="{csrf}">
+              <button type="submit" class="secondary sm">Check for Updates</button>
+            </form>"#,
+            admin_base = escape_html(admin_base),
+            csrf = escape_html(csrf)
+        )
+    } else {
+        String::new()
+    };
     let _ = write!(
         body,
         r#"<div class="card">
@@ -337,11 +438,24 @@ pub(crate) async fn render_overview_tab(
           <div>
             <p><strong>Uptime:</strong> {uptime}</p>
             <p><strong>Last Maintenance:</strong> {maint_html}</p>
-            <form method="post" action="{admin_base}/maintenance/run" style="margin-top:.5rem;">
-              <input type="hidden" name="csrf" value="{csrf}">
-              <button type="submit" class="secondary sm">Run Maintenance Now</button>
-            </form>
-          </div>
+            <p><strong>Software Updates:</strong> {update_status_html}</p>
+            <div style="margin-top:.5rem;">
+              <form method="post" action="{admin_base}/maintenance/run" style="display:inline-block;">
+                <input type="hidden" name="csrf" value="{csrf}">
+                <button type="submit" class="secondary sm">Run Maintenance Now</button>
+              </form>{check_updates_form}
+            </div>
+          </div>"#,
+        uptime = escape_html(&format_uptime(ops.uptime_secs)),
+        maint_html = maint_html,
+        update_status_html = update_status_html,
+        admin_base = escape_html(admin_base),
+        csrf = escape_html(csrf),
+        check_updates_form = check_updates_form
+    );
+    let _ = write!(
+        body,
+        r#"
           <div>
             <p><strong>Zero-PII Counters (since start):</strong></p>
             <p>
@@ -355,10 +469,6 @@ pub(crate) async fn render_overview_tab(
           </div>
         </div>
         </div>"#,
-        uptime = escape_html(&format_uptime(ops.uptime_secs)),
-        maint_html = maint_html,
-        admin_base = escape_html(admin_base),
-        csrf = escape_html(csrf),
         c_rl = ops.rate_limited_requests,
         c_auth = ops.admin_auth_failures,
         c_mail = ops.mail_failures,

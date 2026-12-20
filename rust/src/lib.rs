@@ -12,8 +12,10 @@ pub mod mailer;
 pub mod metrics;
 pub mod notifier;
 pub mod ratelimit;
+pub mod release_keys;
 pub mod state;
 pub mod sync_routes;
+pub mod update;
 pub mod web_routes;
 
 use std::net::SocketAddr;

@@ -1067,6 +1067,62 @@ pub async fn send_test_notification(state: &AppState) -> Result<String, String> 
     }
 }
 
+/// Sends a one-shot operator alert when a verified `security: true` release is newer than
+/// the running server version. Returns `true` if at least one notification channel succeeded.
+pub async fn send_security_update_alert(
+    state: &AppState,
+    version: &str,
+    notes_de: &str,
+    notes_en: &str,
+    release_url: &str,
+    now_secs: u64,
+) -> bool {
+    if !state.config.notifications.enabled {
+        return false;
+    }
+    let service = &state.config.mode.service_name;
+    let is_de = state.config.notifications.language == "de";
+    let (subject, body) = if is_de {
+        (
+            format!("[{}] Sicherheitsupdate verfügbar: v{}", service, version),
+            format!(
+                "Für den Postfach-Server \"{service}\" wurde ein signiertes Sicherheitsupdate veröffentlicht.\n\n\
+                 Neue Version: v{version}\n\
+                 Hinweise: {notes_de}\n\
+                 Release: {release_url}\n\n\
+                 Update per SSH einspielen (Linux / Docker mit install.sh):\n\
+                 sudo human-money-postbox-update\n"
+            ),
+        )
+    } else {
+        (
+            format!("[{}] Security update available: v{}", service, version),
+            format!(
+                "A signed security update has been published for \"{service}\".\n\n\
+                 New version: v{version}\n\
+                 Notes: {notes_en}\n\
+                 Release: {release_url}\n\n\
+                 Update via SSH (Linux / Docker installed with install.sh):\n\
+                 sudo human-money-postbox-update\n"
+            ),
+        )
+    };
+    let out = dispatch_to_channels(state, &subject, &body, now_secs).await;
+    if let Ok(mut nstate) = state.db.load_notification_state() {
+        if out.errors.is_empty() {
+            nstate.last_sent_at = Some(now_secs);
+            nstate.last_error = None;
+        } else {
+            if !out.sent_via.is_empty() {
+                nstate.last_sent_at = Some(now_secs);
+            }
+            nstate.last_error = Some(out.errors.join("; "));
+        }
+        let _ = state.db.save_notification_state(&nstate);
+    }
+    !out.sent_via.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

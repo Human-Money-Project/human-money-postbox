@@ -26,6 +26,7 @@ pub use types::*;
 pub(crate) const SERVER_META: TableDefinition<&str, &[u8]> = TableDefinition::new("server_meta");
 pub(crate) const ADMIN_LABEL_SALT_META: &str = "admin_label_salt";
 pub(crate) const NOTIFICATIONS_STATE_META: &str = "notifications_state";
+pub(crate) const RELEASE_UPDATE_STATE_META: &str = "release_update_state";
 pub(crate) const AUDIT_LOG_META: &str = "audit_log";
 const AUDIT_LOG_MAX_ENTRIES: usize = 100;
 pub(crate) const NONCES: TableDefinition<&str, u64> = TableDefinition::new("nonces");

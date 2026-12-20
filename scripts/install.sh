@@ -287,6 +287,7 @@ ROOT_PREFIX="${ROOT_PREFIX%/}"
 ETC_DIR="${ROOT_PREFIX}/etc/human-money-postbox"
 DATA_DIR="${ROOT_PREFIX}/var/lib/human-money-postbox/data"
 BIN_DEST="${ROOT_PREFIX}/usr/local/bin/human-money-postbox"
+UPDATER_DEST="${ROOT_PREFIX}/usr/local/sbin/human-money-postbox-update"
 SERVICE_DEST="${ROOT_PREFIX}/etc/systemd/system/human-money-postbox.service"
 CADDY_FILE="${ROOT_PREFIX}/etc/caddy/Caddyfile"
 DOCKER_DIR="${ROOT_PREFIX}/opt/human-money-postbox"
@@ -643,6 +644,200 @@ create_system_user() {
   fi
 }
 
+install_local_updater() {
+  mkdir -p "$(dirname "$UPDATER_DEST")"
+  cat > "$UPDATER_DEST" <<'EOF_UPDATER'
+#!/usr/bin/env bash
+# Verified local updater for human-money-postbox (native binary or Docker Compose).
+# Verifies offline Ed25519 signature + SHA-256/Docker digest using the already-installed binary,
+# runs check-config pre-flight BEFORE restart, and auto-rolls back ONLY the binary/compose file
+# on failed health checks (never touches postbox.redb).
+set -euo pipefail
+
+MODE=""
+BIN_DEST="${HUMOCO_POSTBOX_BIN:-/usr/local/bin/human-money-postbox}"
+CONF_FILE="${HUMOCO_POSTBOX_CONFIG:-/etc/human-money-postbox/config.toml}"
+DOCKER_DIR="${HUMOCO_POSTBOX_DOCKER_DIR:-/opt/human-money-postbox}"
+MANIFEST_URLS="${HUMOCO_POSTBOX_MANIFEST_URLS:-https://github.com/Human-Money-Project/human-money-postbox/releases/latest/download/postbox-release-manifest.json https://manifest.menschlich-miteinander.org/postbox-release-manifest.json}"
+ALLOW_SAME=0
+SKIP_RESTART=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mode) MODE="${2:-}"; shift 2 ;;
+    --config) CONF_FILE="${2:-}"; shift 2 ;;
+    --docker-dir) DOCKER_DIR="${2:-}"; shift 2 ;;
+    --manifest-url) MANIFEST_URLS="${2:-}"; shift 2 ;;
+    --allow-same-version) ALLOW_SAME=1; shift ;;
+    --skip-restart) SKIP_RESTART=1; shift ;;
+    -h|--help)
+      echo "Usage: human-money-postbox-update [--mode native|docker] [--config <path>] [--docker-dir <dir>] [--manifest-url <url>] [--allow-same-version] [--skip-restart]"
+      exit 0
+      ;;
+    *) echo "ERROR: Unknown argument: $1" >&2; exit 1 ;;
+  esac
+done
+
+TMP_DIR="$(mktemp -d)"
+STAGE_BIN=""
+cleanup() {
+  [[ -n "$STAGE_BIN" && -e "$STAGE_BIN" ]] && rm -f "$STAGE_BIN"
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
+fetch_url() {
+  local url="$1" out="$2"
+  curl --proto '=https' --tlsv1.2 -fsSL --max-time 15 "$url" -o "$out"
+}
+
+parse_kv() {
+  local text="$1" key="$2"
+  printf '%s\n' "$text" | awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }'
+}
+
+if [[ -z "$MODE" ]]; then
+  if [[ -f "${DOCKER_DIR}/docker-compose.yml" && ! -x "$BIN_DEST" ]]; then
+    MODE="docker"
+  else
+    MODE="native"
+  fi
+fi
+
+MANIFEST_FILE="${TMP_DIR}/postbox-release-manifest.json"
+MANIFEST_OK=0
+for url in $MANIFEST_URLS; do
+  if fetch_url "$url" "$MANIFEST_FILE" 2>/dev/null; then
+    MANIFEST_OK=1
+    break
+  fi
+done
+if [[ "$MANIFEST_OK" -ne 1 ]]; then
+  echo "ERROR: Could not download postbox-release-manifest.json from any configured URL." >&2
+  exit 1
+fi
+
+VERIFY_EXTRA=()
+[[ "$ALLOW_SAME" -eq 1 ]] && VERIFY_EXTRA+=(--allow-same-version)
+[[ -n "${HUMOCO_POSTBOX_PUBKEY:-}" ]] && VERIFY_EXTRA+=(--pubkey "$HUMOCO_POSTBOX_PUBKEY")
+[[ -n "${HUMOCO_POSTBOX_BACKUP_PUBKEY:-}" ]] && VERIFY_EXTRA+=(--backup-pubkey "$HUMOCO_POSTBOX_BACKUP_PUBKEY")
+
+if [[ "$MODE" == "docker" ]]; then
+  COMPOSE_FILE="${DOCKER_DIR}/docker-compose.yml"
+  [[ -f "$COMPOSE_FILE" ]] || { echo "ERROR: ${COMPOSE_FILE} not found." >&2; exit 1; }
+  CURRENT_IMAGE="$(awk '/^[[:space:]]*image:[[:space:]]*ghcr\.io\// { sub(/^[[:space:]]*image:[[:space:]]*/, ""); sub(/[[:space:]]*$/, ""); print; exit }' "$COMPOSE_FILE")"
+  [[ -n "$CURRENT_IMAGE" ]] || { echo "ERROR: Could not detect ghcr.io image in ${COMPOSE_FILE}." >&2; exit 1; }
+
+  OUT="$(docker run --rm -v "${MANIFEST_FILE}:/tmp/manifest.json:ro" "$CURRENT_IMAGE" verify-release --manifest /tmp/manifest.json --docker "${VERIFY_EXTRA[@]}")"
+  STATUS="$(parse_kv "$OUT" "STATUS")"
+  VER="$(parse_kv "$OUT" "VERSION")"
+  IMG_DIGEST="$(parse_kv "$OUT" "DOCKER_IMAGE_DIGEST")"
+  if [[ "$STATUS" == "up_to_date" ]]; then
+    echo "Postbox Docker image is already up to date (v${VER})."
+    exit 0
+  fi
+  [[ -n "$IMG_DIGEST" ]] || { echo "ERROR: Missing verified DOCKER_IMAGE_DIGEST." >&2; exit 1; }
+
+  echo "Pulling verified Docker image ${IMG_DIGEST} (v${VER})..."
+  docker pull "$IMG_DIGEST"
+  docker run --rm -v "${DOCKER_DIR}/config.toml:/tmp/config.toml:ro" "$IMG_DIGEST" check-config --config /tmp/config.toml >/dev/null
+
+  cp "$COMPOSE_FILE" "${COMPOSE_FILE}.prev"
+  HUMOCO_IMG="$IMG_DIGEST" awk '
+    BEGIN { img = ENVIRON["HUMOCO_IMG"]; done = 0 }
+    /^[[:space:]]*image:[[:space:]]*ghcr\.io\// && !done {
+      sub(/image:[[:space:]]*[^[:space:]]+/, "image: " img)
+      done = 1
+    }
+    { print }
+  ' "$COMPOSE_FILE" > "${COMPOSE_FILE}.new"
+  mv -f "${COMPOSE_FILE}.new" "$COMPOSE_FILE"
+
+  if [[ "$SKIP_RESTART" -eq 0 ]]; then
+    docker compose -f "$COMPOSE_FILE" up -d
+    HEALTHY=0
+    for _ in $(seq 1 15); do
+      C_STATE="$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' human-money-postbox 2>/dev/null || echo missing)"
+      if [[ "$C_STATE" == "healthy" || "$C_STATE" == "running" ]]; then
+        HEALTHY=1
+        break
+      fi
+      [[ "$C_STATE" == "unhealthy" || "$C_STATE" == "exited" || "$C_STATE" == "dead" ]] && break
+      sleep 2
+    done
+    if [[ "$HEALTHY" -ne 1 ]]; then
+      echo "ERROR: Updated container failed healthcheck; rolling back docker-compose.yml (DB untouched)..." >&2
+      mv -f "${COMPOSE_FILE}.prev" "$COMPOSE_FILE"
+      docker compose -f "$COMPOSE_FILE" up -d || true
+      exit 1
+    fi
+  fi
+  rm -f "${COMPOSE_FILE}.prev"
+  echo "Updated Postbox Docker deployment to v${VER} (${IMG_DIGEST})."
+  exit 0
+fi
+
+# Native binary flow
+[[ -x "$BIN_DEST" ]] || { echo "ERROR: Installed binary not found at ${BIN_DEST}." >&2; exit 1; }
+[[ ! -L "$BIN_DEST" ]] || { echo "ERROR: Refusing to replace symlink at ${BIN_DEST}." >&2; exit 1; }
+
+UNAME_ARCH="$(uname -m)"
+case "$UNAME_ARCH" in
+  x86_64|amd64) ARCH_KEY="linux-x86_64" ;;
+  aarch64|arm64) ARCH_KEY="linux-aarch64" ;;
+  *) echo "ERROR: Unsupported architecture: ${UNAME_ARCH}" >&2; exit 1 ;;
+esac
+
+OUT="$("$BIN_DEST" verify-release --manifest "$MANIFEST_FILE" --arch "$ARCH_KEY" "${VERIFY_EXTRA[@]}")"
+STATUS="$(parse_kv "$OUT" "STATUS")"
+VER="$(parse_kv "$OUT" "VERSION")"
+ASSET_URL="$(parse_kv "$OUT" "ASSET_URL")"
+if [[ "$STATUS" == "up_to_date" ]]; then
+  echo "Postbox is already up to date (v${VER})."
+  exit 0
+fi
+[[ -n "$ASSET_URL" ]] || { echo "ERROR: Missing verified ASSET_URL." >&2; exit 1; }
+
+STAGE_BIN="${BIN_DEST}.new.$$"
+echo "Downloading verified Postbox v${VER} (${ARCH_KEY})..."
+fetch_url "$ASSET_URL" "$STAGE_BIN"
+"$BIN_DEST" verify-release --manifest "$MANIFEST_FILE" --arch "$ARCH_KEY" --file "$STAGE_BIN" "${VERIFY_EXTRA[@]}" >/dev/null
+chmod 0755 "$STAGE_BIN"
+
+HEALTH_BIND="$("$STAGE_BIN" check-config --print-bind --config "$CONF_FILE")"
+cp -p "$BIN_DEST" "${BIN_DEST}.prev"
+mv -f "$STAGE_BIN" "$BIN_DEST"
+STAGE_BIN=""
+
+if [[ "$SKIP_RESTART" -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
+  if ! systemctl restart human-money-postbox; then
+    echo "ERROR: systemctl restart failed; rolling back binary (DB untouched)..." >&2
+    mv -f "${BIN_DEST}.prev" "$BIN_DEST"
+    systemctl restart human-money-postbox || true
+    exit 1
+  fi
+  HEALTHY=0
+  for _ in $(seq 1 10); do
+    if systemctl is-active --quiet human-money-postbox && curl -fsS --max-time 2 "http://${HEALTH_BIND}/health" >/dev/null 2>&1; then
+      HEALTHY=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$HEALTHY" -ne 1 ]]; then
+    echo "ERROR: /health check failed on http://${HEALTH_BIND}/health; rolling back binary (DB untouched)..." >&2
+    mv -f "${BIN_DEST}.prev" "$BIN_DEST"
+    systemctl restart human-money-postbox || true
+    exit 1
+  fi
+fi
+
+rm -f "${BIN_DEST}.prev"
+echo "Updated Postbox binary to v${VER} (config.toml and postbox.redb untouched)."
+EOF_UPDATER
+  chmod 0755 "$UPDATER_DEST"
+}
+
 # --- Fast path: --update ---
 
 if [[ "$UPDATE_ONLY" -eq 1 ]]; then
@@ -653,44 +848,79 @@ if [[ "$UPDATE_ONLY" -eq 1 ]]; then
       MODE="native"
     fi
   fi
+  install_local_updater
   if [[ "$MODE" == "docker" ]]; then
     if [[ ! -f "${DOCKER_DIR}/docker-compose.yml" ]]; then
       echo "ERROR: ${DOCKER_DIR}/docker-compose.yml not found." >&2
       exit 1
     fi
     if [[ "$VERSION" != "latest" ]]; then
-      local pinned_image="ghcr.io/${REPO,,}:${VERSION}"
-      local tmp_compose
-      tmp_compose="$(mktemp)"
-      HUMOCO_IMG="$pinned_image" awk '
+      PINNED_IMAGE="ghcr.io/${REPO,,}:${VERSION}"
+      TMP_COMPOSE="$(mktemp)"
+      HUMOCO_IMG="$PINNED_IMAGE" awk '
         BEGIN { img = ENVIRON["HUMOCO_IMG"]; done = 0 }
         /^[[:space:]]*image:[[:space:]]*ghcr\.io\// && !done {
           sub(/image:[[:space:]]*[^[:space:]]+/, "image: " img)
           done = 1
         }
         { print }
-      ' "${DOCKER_DIR}/docker-compose.yml" > "$tmp_compose"
-      mv "$tmp_compose" "${DOCKER_DIR}/docker-compose.yml"
-      echo "Pinned Docker image to ${pinned_image} in ${DOCKER_DIR}/docker-compose.yml"
+      ' "${DOCKER_DIR}/docker-compose.yml" > "$TMP_COMPOSE"
+      mv "$TMP_COMPOSE" "${DOCKER_DIR}/docker-compose.yml"
+      echo "Pinned Docker image to ${PINNED_IMAGE} in ${DOCKER_DIR}/docker-compose.yml"
     fi
     if [[ "$SKIP_SYSTEMD" -eq 0 ]]; then
+      if [[ "$VERSION" == "latest" && -z "$LOCAL_BINARY" && "$FROM_SOURCE" -eq 0 ]]; then
+        exec "$UPDATER_DEST" --mode docker --docker-dir "$DOCKER_DIR"
+      fi
       docker compose -f "${DOCKER_DIR}/docker-compose.yml" pull
       docker compose -f "${DOCKER_DIR}/docker-compose.yml" up -d
       echo "Updated Docker Compose deployment (config.toml and DB volume untouched)."
     fi
     exit 0
   fi
+  if [[ "$VERSION" == "latest" && -z "$LOCAL_BINARY" && "$FROM_SOURCE" -eq 0 ]] && [[ -x "$BIN_DEST" ]] && "$BIN_DEST" verify-release --help >/dev/null 2>&1; then
+    UPD_ARGS=(--mode native --config "${ETC_DIR}/config.toml")
+    [[ "$SKIP_SYSTEMD" -eq 1 ]] && UPD_ARGS+=(--skip-restart)
+    HUMOCO_POSTBOX_BIN="$BIN_DEST" exec "$UPDATER_DEST" "${UPD_ARGS[@]}"
+  fi
+  if [[ -z "$LOCAL_BINARY" && "$FROM_SOURCE" -eq 0 ]]; then
+    echo "NOTE: Bootstrapping signed updater (installed binary predates verify-release)..."
+  fi
   STAGE_BIN="${TMP_DIR}/${ASSET_NAME}"
   acquire_native_binary "$STAGE_BIN"
+  chmod 0755 "$STAGE_BIN"
+  CONF_FILE="${ETC_DIR}/config.toml"
+  HEALTH_BIND=""
+  if [[ -f "$CONF_FILE" ]]; then
+    HEALTH_BIND="$("$STAGE_BIN" check-config --print-bind --config "$CONF_FILE" 2>/dev/null || "$STAGE_BIN" check-config --config "$CONF_FILE" >/dev/null)"
+  fi
   mkdir -p "$(dirname "$BIN_DEST")"
+  [[ -f "$BIN_DEST" ]] && cp -p "$BIN_DEST" "${BIN_DEST}.prev"
   cp "$STAGE_BIN" "${BIN_DEST}.tmp"
   chmod 0755 "${BIN_DEST}.tmp"
   mv -f "${BIN_DEST}.tmp" "$BIN_DEST"
   echo "Updated binary at ${BIN_DEST}"
   if [[ "$SKIP_SYSTEMD" -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
     systemctl restart human-money-postbox
+    if [[ -n "$HEALTH_BIND" ]]; then
+      HEALTHY=0
+      for _ in $(seq 1 10); do
+        if systemctl is-active --quiet human-money-postbox && curl -fsS --max-time 2 "http://${HEALTH_BIND}/health" >/dev/null 2>&1; then
+          HEALTHY=1
+          break
+        fi
+        sleep 1
+      done
+      if [[ "$HEALTHY" -ne 1 && -f "${BIN_DEST}.prev" ]]; then
+        echo "ERROR: /health failed after update; rolling back binary (DB untouched)..." >&2
+        mv -f "${BIN_DEST}.prev" "$BIN_DEST"
+        systemctl restart human-money-postbox || true
+        exit 1
+      fi
+    fi
     echo "Restarted human-money-postbox systemd service (config.toml and DB untouched)."
   fi
+  rm -f "${BIN_DEST}.prev"
   exit 0
 fi
 
@@ -1216,6 +1446,8 @@ if [[ "$GENERATED_KEY" -eq 1 && "$SKIP_SYSTEMD" -eq 0 ]] && is_public_domain "$D
   fi
 fi
 
+install_local_updater
+
 echo
 echo "================================================================"
 echo " Human Money Postbox Installation Summary (${MODE})"
@@ -1227,11 +1459,11 @@ echo "  Config file:     ${CONF_FILE}"
 if [[ "$MODE" == "docker" ]]; then
   echo "  Compose file:    ${DOCKER_DIR}/docker-compose.yml"
   echo "  Logs:            docker compose -f ${DOCKER_DIR}/docker-compose.yml logs -f"
-  echo "  Update later:    sudo bash install.sh --mode docker --update"
+  echo "  Update later:    sudo human-money-postbox-update"
 else
   echo "  Database:        ${DATA_DIR}/postbox.redb"
   echo "  Status / Logs:   systemctl status human-money-postbox | journalctl -u human-money-postbox -f"
-  echo "  Update later:    sudo bash install.sh --update"
+  echo "  Update later:    sudo human-money-postbox-update"
 fi
 if [[ -n "$GENERATED_ADMIN_PW" ]]; then
   echo

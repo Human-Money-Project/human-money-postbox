@@ -27,6 +27,7 @@ use human_money_postbox::db::SyncDb;
 use human_money_postbox::locks::LockDelegation;
 use human_money_postbox::notifier;
 use human_money_postbox::state::AppState;
+use human_money_postbox::update;
 
 #[derive(Parser)]
 #[command(
@@ -67,6 +68,9 @@ enum Commands {
         /// Path to TOML configuration file (or set HUMOCO_SYNC_CONFIG)
         #[arg(short, long)]
         config: Option<PathBuf>,
+        /// Print only the loopback-reachable bind address (host:port) for health checks
+        #[arg(long)]
+        print_bind: bool,
     },
     /// Print a ready-to-edit config.toml template
     GenerateConfig {
@@ -109,6 +113,36 @@ enum Commands {
         /// Path to file containing the 64-hex admin secret key (reads from stdin if omitted; never passed as CLI arg)
         #[arg(long)]
         sk_file: Option<PathBuf>,
+    },
+    /// Verify a signed postbox-release-manifest.json (and optionally a local binary or Docker digest)
+    VerifyRelease {
+        /// Path to downloaded postbox-release-manifest.json
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Optional artifact architecture key (e.g. linux-x86_64, linux-aarch64, php-zip)
+        #[arg(long)]
+        arch: Option<String>,
+        /// Optional local file path to verify against the manifest's size and SHA-256
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Print the verified Docker image digest (image@sha256:...)
+        #[arg(long)]
+        docker: bool,
+        /// Override current installed SemVer version (defaults to compiled binary version)
+        #[arg(long)]
+        current_version: Option<String>,
+        /// Reject manifests with manifest_seq below this threshold
+        #[arg(long, default_value_t = 0)]
+        min_seq: u64,
+        /// Treat equal version as update_available instead of up_to_date
+        #[arg(long)]
+        allow_same_version: bool,
+        /// Override active verifying key hex (testing only)
+        #[arg(long)]
+        pubkey: Option<String>,
+        /// Override backup verifying key hex (testing only)
+        #[arg(long)]
+        backup_pubkey: Option<String>,
     },
 }
 
@@ -241,7 +275,7 @@ async fn main() {
             stdin,
             sha256,
         } => run_hash_token(token, stdin, sha256),
-        Commands::CheckConfig { config } => run_check_config(config),
+        Commands::CheckConfig { config, print_bind } => run_check_config(config, print_bind),
         Commands::GenerateConfig {
             mode,
             admin_pubkey,
@@ -253,6 +287,27 @@ async fn main() {
         Commands::LockGc { config, now_secs } => run_lock_gc(config, now_secs),
         Commands::AdminKeygen { out_key } => admin_cli::run_admin_keygen(out_key),
         Commands::ActivateLock { url, sk_file } => admin_cli::run_activate_lock(url, sk_file).await,
+        Commands::VerifyRelease {
+            manifest,
+            arch,
+            file,
+            docker,
+            current_version,
+            min_seq,
+            allow_same_version,
+            pubkey,
+            backup_pubkey,
+        } => update::run_verify_release_cli(
+            manifest,
+            arch,
+            file,
+            docker,
+            current_version,
+            min_seq,
+            allow_same_version,
+            pubkey,
+            backup_pubkey,
+        ),
     };
 
     if exit_code != 0 {
@@ -299,6 +354,7 @@ async fn run_serve(config_opt: Option<PathBuf>, bind_override: Option<String>) -
         // `last_report_period` is initialized and any already-frozen buckets alert immediately.
         let init_state = maint_state.clone();
         notifier::run_notification_pass(&init_state, unix_now()).await;
+        update::run_update_check_pass(&init_state, unix_now(), false).await;
 
         let mut interval = tokio::time::interval(Duration::from_secs(3600));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -318,11 +374,13 @@ async fn run_serve(config_opt: Option<PathBuf>, bind_override: Option<String>) -
                         Err(e) => error!(error = %e, "Background maintenance task panicked"),
                     }
                     notifier::run_notification_pass(&maint_state, unix_now()).await;
+                    update::run_update_check_pass(&maint_state, unix_now(), false).await;
                 }
                 _ = maint_state.alert_notify.notified() => {
                     // Coalesce bursts of Self-Freeze events into a single notification pass.
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     notifier::run_notification_pass(&maint_state, unix_now()).await;
+                    update::run_update_check_pass(&maint_state, unix_now(), false).await;
                 }
             }
         }
@@ -533,14 +591,53 @@ fn run_hash_token(token_opt: Option<String>, from_stdin: bool, use_sha256: bool)
     }
 }
 
-fn run_check_config(config_opt: Option<PathBuf>) -> i32 {
+fn format_loopback_health_bind(bind_str: &str) -> Result<String, String> {
+    let addr: SocketAddr = bind_str
+        .trim()
+        .parse()
+        .map_err(|e| format!("Invalid bind address '{}': {}", bind_str, e))?;
+    let host_port = match addr {
+        SocketAddr::V4(v4) => {
+            let ip = if v4.ip().is_unspecified() {
+                std::net::Ipv4Addr::LOCALHOST
+            } else {
+                *v4.ip()
+            };
+            format!("{}:{}", ip, v4.port())
+        }
+        SocketAddr::V6(v6) => {
+            let ip = if v6.ip().is_unspecified() {
+                std::net::Ipv6Addr::LOCALHOST
+            } else {
+                *v6.ip()
+            };
+            format!("[{}]:{}", ip, v6.port())
+        }
+    };
+    Ok(host_port)
+}
+
+fn run_check_config(config_opt: Option<PathBuf>, print_bind: bool) -> i32 {
     let config_path = config_opt
         .or_else(|| std::env::var_os("HUMOCO_SYNC_CONFIG").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("config.toml"));
     match Config::load_from_path(&config_path) {
-        Ok(_) => {
-            println!("Configuration OK: {}", config_path.display());
-            0
+        Ok(cfg) => {
+            if print_bind {
+                match format_loopback_health_bind(&cfg.server.bind) {
+                    Ok(hp) => {
+                        println!("{}", hp);
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("Configuration error: {}", e);
+                        1
+                    }
+                }
+            } else {
+                println!("Configuration OK: {}", config_path.display());
+                0
+            }
         }
         Err(e) => {
             eprintln!("Configuration error: {}", e);

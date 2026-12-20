@@ -809,6 +809,29 @@ impl SyncDb {
         Ok(())
     }
 
+    pub fn load_release_update_state(&self) -> Result<crate::update::ReleaseUpdateState, DbError> {
+        let read_txn = self.db.begin_read()?;
+        let meta = read_txn.open_table(SERVER_META)?;
+        match meta.get(RELEASE_UPDATE_STATE_META)? {
+            Some(g) => Ok(serde_json::from_slice(g.value())?),
+            None => Ok(crate::update::ReleaseUpdateState::default()),
+        }
+    }
+
+    pub fn save_release_update_state(
+        &self,
+        state: &crate::update::ReleaseUpdateState,
+    ) -> Result<(), DbError> {
+        let encoded = serde_json::to_vec(state)?;
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut meta = write_txn.open_table(SERVER_META)?;
+            meta.insert(RELEASE_UPDATE_STATE_META, encoded.as_slice())?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
     pub fn list_admin_members_summary(&self) -> Result<Vec<AdminMemberSummary>, DbError> {
         let read_txn = self.db.begin_read()?;
         let admin_table = read_txn.open_table(ADMIN_MEMBERS)?;

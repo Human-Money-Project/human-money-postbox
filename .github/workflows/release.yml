@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - 'v*'
+  release:
+    types:
+      - published
   workflow_dispatch:
     inputs:
       tag:
@@ -28,6 +31,7 @@ permissions:
 jobs:
   build-binaries:
     name: Build Static Linux Binaries (${{ matrix.target }})
+    if: github.event_name != 'release'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -97,8 +101,9 @@ jobs:
           path: artifacts/human-money-postbox-linux-${{ matrix.arch }}
 
   package-and-release:
-    name: Package Assets & Publish Release
-    needs: [build-binaries]
+    name: Package Assets & Create Draft Release
+    if: github.event_name != 'release'
+    needs: [build-binaries, docker-image]
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout human-money-postbox
@@ -113,7 +118,10 @@ jobs:
           pattern: binary-*
           merge-multiple: true
 
-      - name: Build PHP release archive and SHA256SUMS
+      - name: Build PHP release archive, SHA256SUMS, and draft manifest
+        env:
+          DOCKER_DIGEST: ${{ needs.docker-image.outputs.digest }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
           mkdir -p release-assets
           cp downloaded/human-money-postbox-linux-* release-assets/
@@ -123,6 +131,24 @@ jobs:
             cd release-assets
             sha256sum human-money-postbox-linux-* human-money-postbox-php.zip > SHA256SUMS
           )
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' human-money-postbox/rust/Cargo.toml | head -n 1)"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="v${VERSION}"
+          fi
+          DRAFT_ARGS=(
+            --artifacts-dir release-assets
+            --version "${VERSION}"
+            --tag "${TAG}"
+            --out release-assets/postbox-release-manifest.draft.json
+          )
+          if [[ -n "${DOCKER_DIGEST}" ]]; then
+            DRAFT_ARGS+=(--docker-digest "${DOCKER_DIGEST}")
+          fi
+          node human-money-postbox/scripts/postbox-release-manifest.mjs init-draft "${DRAFT_ARGS[@]}"
 
       - name: Upload combined release assets artifact
         uses: actions/upload-artifact@v4
@@ -130,16 +156,28 @@ jobs:
           name: release-assets
           path: release-assets/
 
-      - name: Publish GitHub Release
+      - name: Create Draft GitHub Release (sign offline before publishing)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          draft: true
           files: release-assets/*
+          body: |
+            Draft release created automatically. Sign offline before publishing:
+
+            ```bash
+            bash scripts/publish-release.sh ${{ github.ref_name }}
+            ```
+
+            This signs `postbox-release-manifest.json` and `SHA256SUMS` using your offline `release-v1` key, removes `postbox-release-manifest.draft.json`, publishes the release, and triggers promotion of the GHCR `:latest` Docker tag.
 
   docker-image:
     name: Build & Push Multi-Arch Docker Image
+    if: github.event_name != 'release'
     needs: [build-binaries]
     runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout human-money-postbox
         uses: actions/checkout@v4
@@ -173,7 +211,7 @@ jobs:
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
-            echo "tags=ghcr.io/human-money-project/human-money-postbox:latest,ghcr.io/human-money-project/human-money-postbox:${TAG}" >> "$GITHUB_OUTPUT"
+            echo "tags=ghcr.io/human-money-project/human-money-postbox:${TAG}" >> "$GITHUB_OUTPUT"
           elif [[ -n "${{ github.event.inputs.tag }}" ]]; then
             echo "tags=ghcr.io/human-money-project/human-money-postbox:${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
           else
@@ -181,6 +219,7 @@ jobs:
           fi
 
       - name: Build and push multi-arch image
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: human-money-postbox
@@ -192,3 +231,26 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  promote-docker-latest:
+    name: Promote Signed Release Docker Tag to latest
+    if: github.event_name == 'release' && github.event.action == 'published' && !github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag published release image as latest
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          docker buildx imagetools create \
+            -t ghcr.io/human-money-project/human-money-postbox:latest \
+            "ghcr.io/human-money-project/human-money-postbox:${TAG}"

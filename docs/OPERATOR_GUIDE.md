@@ -114,3 +114,18 @@ Clients refuse to use a postbox for online double-spend protection (`unverified`
    This fetches `GET ?info`, checks `drop_pub == admin_pub`, signs the 5-field `HUMOCO-LOCK-DELEGATE-V1` message with a strictly increasing `issued_at`, uploads it via signed `PUT ?lock_delegate`, and re-verifies the stored delegation via `GET ?info`.
 
 Startup logs and the `/admin` Sync-Lock card both warn explicitly whenever `server.admin_pubkey` is empty, `lock.delegation` is missing, or stored delegation URLs no longer match `public_base_url` / `read_url`.
+
+---
+
+## 9. Verified Server Updates & Rollback Safety
+
+- **No in-panel self-updater by design:** The running daemon stays locked down (`ProtectSystem=strict` / unprivileged container `USER humoco`) and never modifies its own executable or restarts itself.
+- **Passive `/admin` update check:** By default (`[updates] enabled = true`), the server fetches the offline-signed `postbox-release-manifest.json` every 24 hours from GitHub Releases (with fallback to `https://manifest.menschlich-miteinander.org/postbox-release-manifest.json`) without sending any server identifiers or user data. `/admin` reads the cached result in 0 ms and shows a copyable SSH command; `security: true` releases trigger a high-contrast banner and a one-shot alert via `[notifications]`. Set `[updates] enabled = false` for offline or air-gapped networks.
+- **1-command verified SSH update:** Servers installed with `install.sh` ship with `/usr/local/sbin/human-money-postbox-update`:
+  ```bash
+  sudo human-money-postbox-update
+  ```
+  - **Native Linux:** Verifies the Ed25519 manifest signature (`HUMOCO-POSTBOX-RELEASE-MANIFEST-V1\n`) and exact binary size + `SHA-256` using the *already-installed* binary (`verify-release`), runs `check-config --print-bind` BEFORE stopping the service, atomically swaps the binary, polls `/health`, and rolls back **only the binary** (`.prev`) if startup fails.
+  - **Docker Compose:** Verifies the signed `@sha256:...` image digest via `verify-release --docker`, pulls that exact digest, validates `config.toml`, updates `docker-compose.yml`, checks container health via `docker inspect`, and rolls back `docker-compose.yml` on failure.
+- **Lock DB safety:** Update rollbacks **never** touch or restore `postbox.redb` (see Section 1).
+- **PHP Shared Hosting:** PHP has no web admin panel or self-updater. Update by extracting the overwrite-safe 7-file `human-money-postbox-php.zip` (built via `./scripts/build-php-release.sh` or exported from `human-money-app`) over your webspace — `config.php`, `.htaccess`, and `<data_dir>` stay untouched.

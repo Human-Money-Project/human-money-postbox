@@ -4,7 +4,7 @@
 
 # `human-money-postbox` — Human Money Postbox & Lock Server (Rust & PHP)
 
-**Version:** `0.4.10` · **Protocol:** `protocol_version = 1` · **License:** Apache-2.0
+**Version:** `0.4.11` · **Protocol:** `protocol_version = 1` · **License:** Apache-2.0
 
 </div>
 
@@ -37,13 +37,19 @@ Direct piping also works interactively (prompts read from `/dev/tty`):
 curl -fsSL https://raw.githubusercontent.com/Human-Money-Project/human-money-postbox/dev/scripts/install.sh | sudo bash
 ```
 
-**Update later (preserves `config.toml` and database):**
+**Update later (verifies offline Ed25519 signature + `check-config` + auto-rollback; preserves `config.toml` and database):**
 
 ```bash
-sudo bash install.sh --update
+sudo human-money-postbox-update
 ```
 
-> Pass `--mode docker` to force Docker Compose (requires Docker + `docker compose`), `--from-source` to compile locally if no release binary is published yet, or `--branch <ref>` to target another branch/tag. See [`docker/README.md`](docker/README.md) for details.
+> Installed automatically by `install.sh` for both Native (`systemd`) and Docker Compose (pulls the verified `@sha256:...` digest). The `/admin` dashboard also checks silently once every 24h (zero telemetry; disable via `[updates] enabled = false`) and alerts once on `security: true` releases. Pass `--mode docker`, `--from-source`, or `--branch <ref>` to `install.sh` when needed; see [`docker/README.md`](docker/README.md) and [`docs/OPERATOR_GUIDE.md`](docs/OPERATOR_GUIDE.md) §9.
+
+**Maintainer offline release signing:** Reuses the existing `~/humoco-keys/release-v1.key.json` key (separate `HUMOCO-POSTBOX-RELEASE-MANIFEST-V1\n` domain prefix):
+
+```bash
+bash scripts/publish-release.sh v0.4.11
+```
 
 ### Manual Build from Source
 

@@ -2648,8 +2648,12 @@ async fn register_page_de_en_and_always_visible_pow_card_keep_strict_csp() {
     assert!(de_html.contains("<html lang=\"de\">"));
     assert!(!de_html.contains("#111827"));
     assert!(!de_html.contains("#6b7280"));
-    assert!(de_html.contains("lang=de\" style=\"color:var(--text);font-weight:700;text-decoration:none;\">DE</a>"));
-    assert!(de_html.contains("lang=en\" style=\"color:var(--muted);font-weight:400;text-decoration:none;\">EN</a>"));
+    assert!(de_html.contains(
+        "lang=de\" style=\"color:var(--text);font-weight:700;text-decoration:none;\">DE</a>"
+    ));
+    assert!(de_html.contains(
+        "lang=en\" style=\"color:var(--muted);font-weight:400;text-decoration:none;\">EN</a>"
+    ));
     assert!(de_html.contains("Verschlüsseltes Zero-Knowledge-Postfach"));
     assert!(de_html.contains("Kontakt:"));
     assert!(de_html.contains("Reiner Spam-Schutz gegen Bots"));
@@ -2673,8 +2677,12 @@ async fn register_page_de_en_and_always_visible_pow_card_keep_strict_csp() {
     assert!(en_html.contains("<html lang=\"en\">"));
     assert!(!en_html.contains("#111827"));
     assert!(!en_html.contains("#6b7280"));
-    assert!(en_html.contains("lang=de\" style=\"color:var(--muted);font-weight:400;text-decoration:none;\">DE</a>"));
-    assert!(en_html.contains("lang=en\" style=\"color:var(--text);font-weight:700;text-decoration:none;\">EN</a>"));
+    assert!(en_html.contains(
+        "lang=de\" style=\"color:var(--muted);font-weight:400;text-decoration:none;\">DE</a>"
+    ));
+    assert!(en_html.contains(
+        "lang=en\" style=\"color:var(--text);font-weight:700;text-decoration:none;\">EN</a>"
+    ));
     assert!(en_html.contains("Encrypted Zero-Knowledge Relay"));
     assert!(en_html.contains("Contact:"));
     assert!(en_html.contains("Spam protection only:"));

@@ -39,10 +39,12 @@ curl -fsSL https://raw.githubusercontent.com/Human-Money-Project/human-money-pos
 
 The interactive wizard guides you through mode selection (`native` or `docker`), domain & `/admin` password (hashed securely via `hash-token --stdin`), headless `admin-keygen` + automatic `activate-lock`, email setup (external SMTP, local Postfix+OpenDKIM on Debian/Ubuntu, or invite-codes/PoW only), config validation (`check-config`), `systemd`/Docker autostart, `ufw`/`firewalld`/SELinux setup, and automatic Caddy + Let's Encrypt HTTPS. If ports 80/443 are already used by nginx/Apache/Caddy, existing services are left untouched and Caddy + Nginx reverse-proxy snippets are printed.
 
-**Update binary or Docker image only (preserves `config.toml` and database):**
+**Update (verified `@sha256:...` digest when installed via `install.sh`):**
 ```bash
-sudo bash install.sh --update
+sudo human-money-postbox-update
 ```
+
+*(Manual Compose fallback without `install.sh`: `docker compose pull && docker compose up -d`. Legacy one-time bootstrap: `sudo bash install.sh --update`.)*
 
 ---
 

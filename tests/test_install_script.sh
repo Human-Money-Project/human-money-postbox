@@ -119,7 +119,7 @@ ok "Isolated native install generated valid config.toml (0600) and systemd unit"
 
 # 3. --update preserves config.toml and postbox.redb bit-for-bit
 mkdir -p "${NATIVE_ROOT}/var/lib/human-money-postbox/data"
-printf 'custom-config-marker\n' >> "$NATIVE_CONF"
+printf '# custom-config-marker\n' >> "$NATIVE_CONF"
 printf 'dummy-redb-marker-12345\n' > "${NATIVE_ROOT}/var/lib/human-money-postbox/data/postbox.redb"
 CFG_HASH_BEFORE="$(sha256sum "$NATIVE_CONF" | awk '{print $1}')"
 DB_HASH_BEFORE="$(sha256sum "${NATIVE_ROOT}/var/lib/human-money-postbox/data/postbox.redb" | awk '{print $1}')"
@@ -251,3 +251,185 @@ PATH="${FAKE_BIN}:${PATH}" bash "$INSTALL_SH" --mode docker --root "$DOCKER_SHIM
 grep -q ':/tmp/check-config.toml:ro' "$DOCKER_LOG" || fail "Docker check-config did not bind-mount /tmp/check-config.toml:ro"
 "$BIN" check-config --config "${DOCKER_SHIM_ROOT}/opt/human-money-postbox/config.toml" >/dev/null || fail "Docker shim config.toml invalid"
 ok "Docker mode WITHOUT --binary passed strict fake-docker shim (bind-mount check-config + host 0600 keygen)"
+
+# 6. Stdin-piped install creates local updater & signed update / tamper-reject / rollback flow
+PIPE_ROOT="${TMP_DIR}/pipe_native"
+bash -s -- --root "$PIPE_ROOT" --binary "$BIN" --non-interactive < "$INSTALL_SH" >/dev/null
+LOCAL_UPDATER="${PIPE_ROOT}/usr/local/sbin/human-money-postbox-update"
+[[ -x "$LOCAL_UPDATER" ]] || fail "Stdin-piped install did not create executable human-money-postbox-update"
+bash -n "$LOCAL_UPDATER" || fail "bash -n failed on generated human-money-postbox-update"
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck -S warning "$LOCAL_UPDATER" || fail "shellcheck reported warnings in generated human-money-postbox-update"
+fi
+ok "Stdin-piped install created clean executable /usr/local/sbin/human-money-postbox-update"
+
+# Generate real HTTPS-only signed manifests and a tampered binary copy (zero background servers)
+FIXTURE_DIR="${TMP_DIR}/signed_fixtures"
+mkdir -p "$FIXTURE_DIR"
+UPD_TEST_BIN="${TMP_DIR}/upd_target_bin"
+cp "$BIN" "$UPD_TEST_BIN"
+chmod 0755 "$UPD_TEST_BIN"
+UPD_CFG="${PIPE_ROOT}/etc/human-money-postbox/config.toml"
+
+MOCK_PUB="$(node --input-type=module -e "
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { POSTBOX_MANIFEST_DOMAIN_PREFIX } from '${ROOT_DIR}/scripts/postbox-release-manifest.mjs';
+
+const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+const pubHex = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex');
+const binData = fs.readFileSync('${BIN}');
+const sha = crypto.createHash('sha256').update(binData).digest('hex');
+const archKey = process.arch === 'arm64' ? 'linux-aarch64' : 'linux-x86_64';
+const baseUrl = 'https://github.com/Human-Money-Project/human-money-postbox/releases/download/v9.9.9';
+
+const badBin = Buffer.from(binData);
+badBin[badBin.length - 1] ^= 0xff;
+fs.writeFileSync('${FIXTURE_DIR}/bin-ok', binData);
+fs.writeFileSync('${FIXTURE_DIR}/bin-bad', badBin);
+
+function writeManifest(file, seq, assetName) {
+  const payload = {
+    schema_version: 1,
+    manifest_seq: seq,
+    published_at: '2026-12-20T09:00:00Z',
+    version: '9.9.9',
+    min_protocol_version: 1,
+    security: false,
+    notes_i18n: { en: 'Signed test release', de: 'Signierte Testversion' },
+    release_url: 'https://github.com/Human-Money-Project/human-money-postbox/releases/tag/v9.9.9',
+    artifacts: {
+      [archKey]: {
+        url: baseUrl + '/' + assetName,
+        sha256: sha,
+        bytes: binData.length,
+        filename: assetName,
+      },
+    },
+  };
+  const pBytes = Buffer.from(JSON.stringify(payload), 'utf8');
+  const sig = crypto.sign(null, Buffer.concat([POSTBOX_MANIFEST_DOMAIN_PREFIX, pBytes]), privateKey).toString('hex');
+  fs.writeFileSync(file, JSON.stringify({
+    payload_b64: pBytes.toString('base64'),
+    key_id: 'release-v1',
+    sig,
+  }));
+}
+
+writeManifest('${FIXTURE_DIR}/manifest-ok.json', 2, 'human-money-postbox-ok');
+writeManifest('${FIXTURE_DIR}/manifest-bad-bin.json', 3, 'human-money-postbox-bad');
+console.log(pubHex);
+")"
+
+CURL_SHIM_DIR="${TMP_DIR}/curl_shim_bin"
+mkdir -p "$CURL_SHIM_DIR"
+cat > "${CURL_SHIM_DIR}/curl" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+has_https_proto=0
+has_tlsv12=0
+url=""
+out=""
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
+    --proto)
+      [[ "\${2:-}" == "=https" ]] && has_https_proto=1
+      shift 2
+      ;;
+    --tlsv1.2)
+      has_tlsv12=1
+      shift
+      ;;
+    -o)
+      out="\${2:-}"
+      shift 2
+      ;;
+    --max-time)
+      shift 2
+      ;;
+    -*)
+      shift
+      ;;
+    *)
+      url="\$1"
+      shift
+      ;;
+  esac
+done
+if [[ "\$has_https_proto" -ne 1 || "\$has_tlsv12" -ne 1 ]]; then
+  echo "FAKE_CURL_ERROR: updater must pass --proto =https --tlsv1.2" >&2
+  exit 99
+fi
+[[ -n "\$out" ]] || { echo "FAKE_CURL_ERROR: missing -o <file>" >&2; exit 98; }
+case "\$url" in
+  "https://github.com/Human-Money-Project/human-money-postbox/releases/latest/download/manifest-ok.json")
+    cp "${FIXTURE_DIR}/manifest-ok.json" "\$out"
+    ;;
+  "https://github.com/Human-Money-Project/human-money-postbox/releases/latest/download/manifest-bad-bin.json")
+    cp "${FIXTURE_DIR}/manifest-bad-bin.json" "\$out"
+    ;;
+  "https://github.com/Human-Money-Project/human-money-postbox/releases/download/v9.9.9/human-money-postbox-ok")
+    cp "${FIXTURE_DIR}/bin-ok" "\$out"
+    ;;
+  "https://github.com/Human-Money-Project/human-money-postbox/releases/download/v9.9.9/human-money-postbox-bad")
+    cp "${FIXTURE_DIR}/bin-bad" "\$out"
+    ;;
+  *)
+    echo "FAKE_CURL_ERROR: unexpected URL \$url" >&2
+    exit 97
+    ;;
+esac
+EOF
+chmod +x "${CURL_SHIM_DIR}/curl"
+
+# 6a. Tampered binary is rejected before replacing original binary
+ORIG_HASH="$(sha256sum "$UPD_TEST_BIN" | awk '{print $1}')"
+if PATH="${CURL_SHIM_DIR}:${PATH}" \
+   HUMOCO_POSTBOX_BIN="$UPD_TEST_BIN" \
+   HUMOCO_POSTBOX_CONFIG="$UPD_CFG" \
+   HUMOCO_POSTBOX_PUBKEY="$MOCK_PUB" \
+   HUMOCO_POSTBOX_BACKUP_PUBKEY="$MOCK_PUB" \
+   bash "$LOCAL_UPDATER" --mode native --skip-restart --manifest-url "https://github.com/Human-Money-Project/human-money-postbox/releases/latest/download/manifest-bad-bin.json" >/dev/null 2>&1; then
+  fail "Updater accepted tampered binary!"
+fi
+[[ "$(sha256sum "$UPD_TEST_BIN" | awk '{print $1}')" == "$ORIG_HASH" ]] || fail "Tampered binary modified target binary!"
+ok "Local signed updater rejected tampered binary (SHA-256 mismatch) without touching installed binary"
+
+# 6b. Valid signed update succeeds with --skip-restart (enforcing --proto =https --tlsv1.2)
+PATH="${CURL_SHIM_DIR}:${PATH}" \
+HUMOCO_POSTBOX_BIN="$UPD_TEST_BIN" \
+HUMOCO_POSTBOX_CONFIG="$UPD_CFG" \
+HUMOCO_POSTBOX_PUBKEY="$MOCK_PUB" \
+HUMOCO_POSTBOX_BACKUP_PUBKEY="$MOCK_PUB" \
+bash "$LOCAL_UPDATER" --mode native --skip-restart --manifest-url "https://github.com/Human-Money-Project/human-money-postbox/releases/latest/download/manifest-ok.json" >/dev/null
+ok "Local signed updater verified HTTPS-enforced Ed25519 manifest + SHA-256 + check-config pre-flight"
+
+# 6c. Simulated failed systemctl restart triggers automatic binary rollback to .prev
+ROLLBACK_FAKE_BIN="${TMP_DIR}/rollback_fake_bin"
+mkdir -p "$ROLLBACK_FAKE_BIN"
+MARKER_FILE="${TMP_DIR}/systemctl_calls"
+cat > "${ROLLBACK_FAKE_BIN}/systemctl" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "${MARKER_FILE}"
+if [[ "\$1" == "restart" ]]; then
+  count="\$(wc -l < "${MARKER_FILE}")"
+  if [[ "\$count" -eq 1 ]]; then
+    exit 1
+  fi
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "${ROLLBACK_FAKE_BIN}/systemctl"
+if PATH="${ROLLBACK_FAKE_BIN}:${CURL_SHIM_DIR}:${PATH}" \
+   HUMOCO_POSTBOX_BIN="$UPD_TEST_BIN" \
+   HUMOCO_POSTBOX_CONFIG="$UPD_CFG" \
+   HUMOCO_POSTBOX_PUBKEY="$MOCK_PUB" \
+   HUMOCO_POSTBOX_BACKUP_PUBKEY="$MOCK_PUB" \
+   bash "$LOCAL_UPDATER" --mode native --manifest-url "https://github.com/Human-Money-Project/human-money-postbox/releases/latest/download/manifest-ok.json" >/dev/null 2>&1; then
+  fail "Updater should have exited non-zero when systemctl restart failed"
+fi
+[[ "$(wc -l < "$MARKER_FILE")" -ge 2 ]] || fail "Updater did not invoke systemctl restart rollback"
+[[ "$(sha256sum "$UPD_TEST_BIN" | awk '{print $1}')" == "$ORIG_HASH" ]] || fail "Rollback did not restore original binary"
+[[ ! -e "${UPD_TEST_BIN}.prev" ]] || fail "Rollback left .prev behind"
+ok "Local signed updater automatically rolled back binary on failed restart"

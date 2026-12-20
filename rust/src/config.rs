@@ -73,6 +73,8 @@ pub struct Config {
     #[serde(default)]
     pub notifications: NotificationsConfig,
     #[serde(default)]
+    pub updates: UpdatesConfig,
+    #[serde(default)]
     pub lock: LockConfig,
     #[serde(default = "default_profiles")]
     pub profiles: BTreeMap<String, ProfileConfig>,
@@ -88,6 +90,7 @@ impl Default for Config {
             security: SecurityConfig::default(),
             email: EmailConfig::default(),
             notifications: NotificationsConfig::default(),
+            updates: UpdatesConfig::default(),
             lock: LockConfig::default(),
             profiles: default_profiles(),
         }
@@ -442,6 +445,18 @@ impl Default for NotificationsConfig {
             disk_warn_percent: 90,
             report_schedule: "off".to_string(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    pub enabled: bool,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 
