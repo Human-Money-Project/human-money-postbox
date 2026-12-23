@@ -506,6 +506,366 @@ async fn admin_users_sort_and_friends_pagination() {
     assert!(page2.contains("Showing 51–55 of 55 App Friends (page 2 / 2)"));
 }
 
+fn extract_user_row_order(html: &str) -> Vec<String> {
+    let marker = "data-user-row=\"";
+    let mut out = Vec::new();
+    let mut rest = html;
+    while let Some(idx) = rest.find(marker) {
+        let after = &rest[idx + marker.len()..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        out.push(after[..end].to_string());
+        rest = &after[end..];
+    }
+    out
+}
+
+fn extract_user_row_html<'a>(html: &'a str, pubkey: &str) -> &'a str {
+    let start_marker = format!("<tr data-user-row=\"{pubkey}\">");
+    let start = html
+        .find(&start_marker)
+        .unwrap_or_else(|| panic!("row missing for {pubkey}"));
+    let after = &html[start..];
+    let end = after.find("</tr>").expect("row closing tag");
+    &after[..end]
+}
+
+#[tokio::test]
+async fn admin_users_inactive_free_expiry_display_and_exemptions() {
+    let (_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.storage.inactive_free_account_days = 90;
+    cfg.security.admin_token_hash = hash_admin_token("exp-secret").expect("hash");
+    let srv = TestServer::start(cfg).await;
+    let db = &srv.state.db;
+
+    let pk_active_free = format!("{:064x}", 1);
+    let pk_free_with_write = format!("{:064x}", 2);
+    let pk_free_overdue = format!("{:064x}", 3);
+    let pk_suspended_free = format!("{:064x}", 4);
+    let pk_hybrid_free = format!("{:064x}", 5);
+    let pk_perm_pro = format!("{:064x}", 6);
+
+    // 2027-01-01 00:00 UTC (non-leap year: +90d = 2027-04-01 00:00 UTC)
+    let t_base = 1_798_761_600u64;
+    // 2027-01-11 00:00 UTC (+90d = 2027-04-11 00:00 UTC)
+    let t_write = t_base + 10 * 86_400;
+    // 2026-01-01 00:00 UTC (+90d = 2026-04-01 00:00 UTC, overdue relative to 2026-12+)
+    let t_old = 1_767_225_600u64;
+
+    db.register_or_upgrade_user(
+        &srv.state.config,
+        &pk_active_free,
+        "free",
+        None,
+        None,
+        "pow",
+        t_base,
+    )
+    .expect("active free");
+    db.register_or_upgrade_user(
+        &srv.state.config,
+        &pk_free_with_write,
+        "free",
+        None,
+        None,
+        "pow",
+        t_base,
+    )
+    .expect("free with write");
+    // Direct slot write extends latest_write_ts (and thus inactive_delete_at) by 10 days.
+    db.put_slot(
+        &srv.state.config,
+        &pk_free_with_write,
+        "wot",
+        b"fresh-data",
+        &human_money_postbox::db::ConditionalPrecondition::None,
+        t_write,
+    )
+    .expect("put slot");
+    // Media upload at t_base followed by a foreign read at t_base + 40d must NOT reset deletion date.
+    let media_id = "ab".repeat(32);
+    db.put_media(
+        &srv.state.config,
+        &pk_active_free,
+        &media_id,
+        b"img-bytes",
+        &human_money_postbox::db::ConditionalPrecondition::None,
+        t_base,
+    )
+    .expect("put media");
+    db.touch_media_access(&media_id, t_base + 40 * 86_400)
+        .expect("touch media");
+
+    db.register_or_upgrade_user(
+        &srv.state.config,
+        &pk_free_overdue,
+        "free",
+        None,
+        None,
+        "pow",
+        t_old,
+    )
+    .expect("overdue free");
+    db.register_or_upgrade_user(
+        &srv.state.config,
+        &pk_suspended_free,
+        "free",
+        None,
+        None,
+        "pow",
+        t_base,
+    )
+    .expect("suspended free");
+    db.set_user_status(
+        &pk_suspended_free,
+        human_money_postbox::db::AccountStatus::Suspended,
+        t_base,
+    )
+    .expect("suspend");
+    db.register_or_upgrade_user(
+        &srv.state.config,
+        &pk_hybrid_free,
+        "free",
+        None,
+        None,
+        "pow",
+        t_base,
+    )
+    .expect("hybrid free");
+    db.put_admin_members(
+        &srv.state.config,
+        "card",
+        std::slice::from_ref(&pk_hybrid_free),
+        t_base,
+    )
+    .expect("add member");
+    db.register_or_upgrade_user(
+        &srv.state.config,
+        &pk_perm_pro,
+        "pro",
+        None,
+        None,
+        "admin",
+        t_base,
+    )
+    .expect("perm pro");
+
+    let users = db
+        .list_admin_users(&srv.state.config, t_base)
+        .expect("list");
+    let find_user = |pk: &str| users.iter().find(|u| u.pubkey == pk).expect("user present");
+    assert_eq!(
+        find_user(&pk_active_free).inactive_delete_at,
+        Some(t_base + 90 * 86_400)
+    );
+    assert_eq!(
+        find_user(&pk_free_with_write).inactive_delete_at,
+        Some(t_write + 90 * 86_400)
+    );
+    assert_eq!(
+        find_user(&pk_free_overdue).inactive_delete_at,
+        Some(t_old + 90 * 86_400)
+    );
+    assert_eq!(find_user(&pk_suspended_free).inactive_delete_at, None);
+    assert_eq!(find_user(&pk_hybrid_free).inactive_delete_at, None);
+    assert_eq!(find_user(&pk_perm_pro).inactive_delete_at, None);
+
+    let (cookie, _csrf) = login_admin_ui(&srv, "exp-secret").await;
+    let html_de = srv
+        .client
+        .get(format!("{}/admin?tab=users&lang=de", srv.base_url))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("html de")
+        .text()
+        .await
+        .expect("text de");
+
+    let row_active = extract_user_row_html(&html_de, &pk_active_free);
+    assert!(
+        row_active.contains("Inaktiv-Löschung: 2027-04-01 00:00 UTC"),
+        "expected inactivity deletion date, got: {row_active}"
+    );
+    assert!(!row_active.contains("Dauerhaft"));
+
+    let row_write = extract_user_row_html(&html_de, &pk_free_with_write);
+    assert!(
+        row_write.contains("Inaktiv-Löschung: 2027-04-11 00:00 UTC"),
+        "write activity must shift displayed deletion date, got: {row_write}"
+    );
+
+    let row_overdue = extract_user_row_html(&html_de, &pk_free_overdue);
+    assert!(
+        row_overdue.contains("Inaktiv-Löschung: 2026-04-01 00:00 UTC (überfällig)"),
+        "overdue free account must be marked overdue, got: {row_overdue}"
+    );
+
+    for exempt_pk in [&pk_suspended_free, &pk_hybrid_free, &pk_perm_pro] {
+        let row = extract_user_row_html(&html_de, exempt_pk);
+        assert!(
+            row.contains("Läuft ab: Dauerhaft"),
+            "exempt {exempt_pk} must stay Permanent: {row}"
+        );
+    }
+
+    // When inactive_free_account_days = 0, free accounts truly become Permanent.
+    let mut cfg_zero = base_hybrid_config(&admin_pk);
+    cfg_zero.storage.inactive_free_account_days = 0;
+    cfg_zero.security.admin_token_hash = hash_admin_token("exp-zero").expect("hash");
+    let srv_zero = TestServer::start(cfg_zero).await;
+    srv_zero
+        .state
+        .db
+        .register_or_upgrade_user(
+            &srv_zero.state.config,
+            &pk_active_free,
+            "free",
+            None,
+            None,
+            "pow",
+            t_base,
+        )
+        .expect("free zero");
+    let summary = srv_zero
+        .state
+        .db
+        .get_admin_user_summary(&srv_zero.state.config, &pk_active_free, t_base)
+        .expect("summary")
+        .expect("some");
+    assert_eq!(summary.inactive_delete_at, None);
+}
+
+#[tokio::test]
+async fn admin_users_sort_asc_desc_and_link_preservation() {
+    let (_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.storage.inactive_free_account_days = 90;
+    cfg.security.admin_token_hash = hash_admin_token("dir-secret").expect("hash");
+    let srv = TestServer::start(cfg).await;
+    let db = &srv.state.db;
+
+    let pk_a = format!("{:064x}", 0x10); // created earliest (t0), smallest bytes (10), inactive_delete_at = t0+90d
+    let pk_b = format!("{:064x}", 0x20); // created middle (t0+10d), largest bytes (500), fixed pro expiry = t0+30d
+    let pk_c = format!("{:064x}", 0x30); // created latest (t0+20d), medium bytes (100), permanent pro (None)
+
+    let t0 = 1_798_761_600u64;
+    db.register_or_upgrade_user(&srv.state.config, &pk_a, "free", None, None, "pow", t0)
+        .expect("pk_a");
+    db.put_slot(
+        &srv.state.config,
+        &pk_a,
+        "wot",
+        &[b'a'; 10],
+        &human_money_postbox::db::ConditionalPrecondition::None,
+        t0,
+    )
+    .expect("slot a");
+
+    db.register_or_upgrade_user(
+        &srv.state.config,
+        &pk_b,
+        "pro",
+        None,
+        Some(20),
+        "admin",
+        t0 + 10 * 86_400,
+    )
+    .expect("pk_b");
+    db.put_slot(
+        &srv.state.config,
+        &pk_b,
+        "wot",
+        &vec![b'b'; 500],
+        &human_money_postbox::db::ConditionalPrecondition::None,
+        t0 + 10 * 86_400,
+    )
+    .expect("slot b");
+
+    db.register_or_upgrade_user(
+        &srv.state.config,
+        &pk_c,
+        "pro",
+        None,
+        None,
+        "admin",
+        t0 + 20 * 86_400,
+    )
+    .expect("pk_c");
+    db.put_slot(
+        &srv.state.config,
+        &pk_c,
+        "wot",
+        &[b'c'; 100],
+        &human_money_postbox::db::ConditionalPrecondition::None,
+        t0 + 20 * 86_400,
+    )
+    .expect("slot c");
+
+    let (cookie, _csrf) = login_admin_ui(&srv, "dir-secret").await;
+    let fetch = |qs: &str| {
+        let client = srv.client.clone();
+        let url = format!("{}/admin?tab=users&{qs}", srv.base_url);
+        let cookie = cookie.clone();
+        async move {
+            client
+                .get(url)
+                .header(reqwest::header::COOKIE, cookie)
+                .send()
+                .await
+                .expect("get users")
+                .text()
+                .await
+                .expect("html")
+        }
+    };
+
+    // created default = desc (newest first), asc = oldest first
+    assert_eq!(
+        extract_user_row_order(&fetch("sort=created").await),
+        vec![pk_c.clone(), pk_b.clone(), pk_a.clone()]
+    );
+    assert_eq!(
+        extract_user_row_order(&fetch("sort=created&dir=asc").await),
+        vec![pk_a.clone(), pk_b.clone(), pk_c.clone()]
+    );
+
+    // bytes default = desc (largest first), asc = smallest first
+    assert_eq!(
+        extract_user_row_order(&fetch("sort=bytes").await),
+        vec![pk_b.clone(), pk_c.clone(), pk_a.clone()]
+    );
+    let bytes_asc_html = fetch("sort=bytes&dir=asc").await;
+    assert_eq!(
+        extract_user_row_order(&bytes_asc_html),
+        vec![pk_a.clone(), pk_c.clone(), pk_b.clone()]
+    );
+    assert!(bytes_asc_html.contains("option value=\"asc\" selected"));
+    assert!(bytes_asc_html.contains("dir=asc&amp;lang=de"));
+
+    // activity desc vs asc
+    assert_eq!(
+        extract_user_row_order(&fetch("sort=activity&dir=desc").await),
+        vec![pk_c.clone(), pk_b.clone(), pk_a.clone()]
+    );
+    assert_eq!(
+        extract_user_row_order(&fetch("sort=activity&dir=asc").await),
+        vec![pk_a.clone(), pk_b.clone(), pk_c.clone()]
+    );
+
+    // expiry default = asc (pro t0+30d < free inactive t0+90d < permanent None)
+    assert_eq!(
+        extract_user_row_order(&fetch("sort=expiry").await),
+        vec![pk_b.clone(), pk_a.clone(), pk_c.clone()]
+    );
+    assert_eq!(
+        extract_user_row_order(&fetch("sort=expiry&dir=desc").await),
+        vec![pk_c.clone(), pk_a.clone(), pk_b.clone()]
+    );
+}
+
 #[tokio::test]
 async fn send_webhook_posts_payload_and_rejects_redirect_and_500() {
     // 1. 200 OK with Bearer header

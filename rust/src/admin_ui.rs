@@ -70,6 +70,8 @@ struct AdminPageQuery {
     #[serde(default)]
     sort: String,
     #[serde(default)]
+    dir: String,
+    #[serde(default)]
     code_filter: String,
     #[serde(default)]
     page: usize,
@@ -431,6 +433,7 @@ async fn admin_dashboard(
         ("q", q.q.as_str()),
         ("status", q.status.as_str()),
         ("sort", q.sort.as_str()),
+        ("dir", q.dir.as_str()),
         ("code_filter", q.code_filter.as_str()),
         ("page", page_str.as_str()),
         ("friends_page", friends_page_str.as_str()),
@@ -999,8 +1002,8 @@ fn render_users_tab(
     );
     let h_expiry_mode = help_icon(
         is_de,
-        "• Setzen / Verlängern: setzt oder verlängert die Laufzeit um die angegebenen Tage.\n• Bestehendes Ablaufdatum behalten: ideal, wenn du nur Profil, E-Mail oder Notiz änderst.\n• Dauerhaft: kein Ablaufdatum.",
-        "• Set / Extend: sets or extends expiry by the entered number of days.\n• Keep Existing: ideal when only changing profile, email, or note.\n• Make Permanent: removes expiry completely.",
+        "• Setzen / Verlängern: setzt oder verlängert die Laufzeit um die angegebenen Tage.\n• Bestehendes Ablaufdatum behalten: ideal, wenn du nur Profil, E-Mail oder Notiz änderst.\n• Dauerhaft: kein festes Ablaufdatum.\nHinweis: Für das Standard-Profil (z. B. free) gilt kein festes Ablaufdatum, sondern die automatische Löschung bei Inaktivität (storage.inactive_free_account_days).",
+        "• Set / Extend: sets or extends expiry by the entered number of days.\n• Keep Existing: ideal when only changing profile, email, or note.\n• Make Permanent: removes fixed expiry.\nNote: The default public profile (e.g. free) never uses a fixed expiry date; it uses inactivity auto-deletion (storage.inactive_free_account_days) instead.",
     );
     let h_duration = help_icon(
         is_de,
@@ -1195,6 +1198,17 @@ fn render_users_tab(
         "Because this server cannot read encrypted labels, this box filters only the decrypted rows currently loaded on this page (up to 50 users).",
     );
 
+    let sort_key = match q.sort.as_str() {
+        "bytes" | "activity" | "expiry" => q.sort.as_str(),
+        _ => "created",
+    };
+    let effective_dir = match q.dir.as_str() {
+        "asc" => "asc",
+        "desc" => "desc",
+        _ if sort_key == "expiry" => "asc",
+        _ => "desc",
+    };
+
     // Search & filter bar
     let _ = write!(
         body,
@@ -1208,19 +1222,23 @@ fn render_users_tab(
           </div>
           <div>
             <div class="label-row"><label for="userStatusSelect">{lbl_filter}</label>{h_filter}</div>
-            <div style="display:flex;gap:.5rem;">
-              <select id="userStatusSelect" name="status">
+            <div style="display:flex;gap:.5rem;flex-wrap:wrap;">
+              <select id="userStatusSelect" name="status" style="flex:1 1 120px;">
                 <option value="all" {s_all}>{opt_all}</option>
                 <option value="active" {s_act}>{opt_act}</option>
                 <option value="suspended" {s_sus}>{opt_sus}</option>
                 <option value="grace" {s_grc}>{opt_grc}</option>
                 <option value="hybrid" {s_hyb}>{opt_hyb}</option>
               </select>
-              <select id="userSortSelect" name="sort" aria-label="{aria_sort}">
+              <select id="userSortSelect" name="sort" aria-label="{aria_sort}" style="flex:1 1 140px;">
                 <option value="created" {so_cre}>{so_cre_lbl}</option>
                 <option value="bytes" {so_byt}>{so_byt_lbl}</option>
                 <option value="activity" {so_act}>{so_act_lbl}</option>
                 <option value="expiry" {so_exp}>{so_exp_lbl}</option>
+              </select>
+              <select id="userSortDirSelect" name="dir" aria-label="{aria_dir}" style="flex:0 1 140px;">
+                <option value="desc" {sd_desc}>{sd_desc_lbl}</option>
+                <option value="asc" {sd_asc}>{sd_asc_lbl}</option>
               </select>
               <button type="submit" class="secondary sm" style="white-space:nowrap;">{btn_apply}</button>
             </div>
@@ -1239,7 +1257,7 @@ fn render_users_tab(
             "Nach Pubkey oder E-Mail suchen...",
             "Search pubkey or email...",
         ),
-        lbl_filter = t(is_de, "Filter & Sortierung", "Filter"),
+        lbl_filter = t(is_de, "Filter & Sortierung", "Filter & Sort"),
         opt_all = t(is_de, "Alle Nutzer", "All Users"),
         opt_act = t(is_de, "Aktiv", "Active"),
         opt_sus = t(is_de, "Gesperrt (Suspended)", "Suspended"),
@@ -1253,7 +1271,14 @@ fn render_users_tab(
         so_cre_lbl = t(is_de, "Sort.: Erstellt", "Sort: Created"),
         so_byt_lbl = t(is_de, "Sort.: Speicherplatz", "Sort: Storage Used"),
         so_act_lbl = t(is_de, "Sort.: Letzte Aktivität", "Sort: Last Activity"),
-        so_exp_lbl = t(is_de, "Sort.: Ablaufdatum", "Sort: Expiry"),
+        so_exp_lbl = t(
+            is_de,
+            "Sort.: Ablauf / Löschung",
+            "Sort: Expiry / Auto-Delete"
+        ),
+        aria_dir = t(is_de, "Sortierrichtung", "Sort direction"),
+        sd_desc_lbl = t(is_de, "↓ Absteigend", "↓ Descending"),
+        sd_asc_lbl = t(is_de, "↑ Aufsteigend", "↑ Ascending"),
         btn_apply = t(is_de, "Anwenden", "Apply"),
         lbl_cf = t(
             is_de,
@@ -1280,14 +1305,28 @@ fn render_users_tab(
         },
         s_grc = if q.status == "grace" { "selected" } else { "" },
         s_hyb = if q.status == "hybrid" { "selected" } else { "" },
-        so_cre = if q.sort.is_empty() || q.sort == "created" {
+        so_cre = if sort_key == "created" {
             "selected"
         } else {
             ""
         },
-        so_byt = if q.sort == "bytes" { "selected" } else { "" },
-        so_act = if q.sort == "activity" { "selected" } else { "" },
-        so_exp = if q.sort == "expiry" { "selected" } else { "" },
+        so_byt = if sort_key == "bytes" { "selected" } else { "" },
+        so_act = if sort_key == "activity" {
+            "selected"
+        } else {
+            ""
+        },
+        so_exp = if sort_key == "expiry" { "selected" } else { "" },
+        sd_desc = if effective_dir == "desc" {
+            "selected"
+        } else {
+            ""
+        },
+        sd_asc = if effective_dir == "asc" {
+            "selected"
+        } else {
+            ""
+        },
     );
 
     match state.db.list_admin_users(&state.config, now) {
@@ -1313,25 +1352,24 @@ fn render_users_tab(
                 })
                 .collect();
 
-            match q.sort.as_str() {
-                "bytes" => filtered.sort_by(|a, b| {
-                    b.used_bytes
-                        .cmp(&a.used_bytes)
-                        .then_with(|| a.pubkey.cmp(&b.pubkey))
-                }),
-                "activity" => filtered.sort_by(|a, b| {
-                    b.last_activity_at
-                        .max(b.updated_at)
-                        .cmp(&a.last_activity_at.max(a.updated_at))
-                        .then_with(|| a.pubkey.cmp(&b.pubkey))
-                }),
-                "expiry" => filtered.sort_by(|a, b| {
-                    let ax = a.valid_until.unwrap_or(u64::MAX);
-                    let bx = b.valid_until.unwrap_or(u64::MAX);
-                    ax.cmp(&bx).then_with(|| a.pubkey.cmp(&b.pubkey))
-                }),
-                _ => {}
-            }
+            let is_asc = effective_dir == "asc";
+            filtered.sort_by(|a, b| {
+                let ord = match sort_key {
+                    "bytes" => a.used_bytes.cmp(&b.used_bytes),
+                    "activity" => a
+                        .last_activity_at
+                        .max(a.updated_at)
+                        .cmp(&b.last_activity_at.max(b.updated_at)),
+                    "expiry" => a
+                        .valid_until
+                        .or(a.inactive_delete_at)
+                        .unwrap_or(u64::MAX)
+                        .cmp(&b.valid_until.or(b.inactive_delete_at).unwrap_or(u64::MAX)),
+                    _ => a.created_at.cmp(&b.created_at),
+                };
+                let directed = if is_asc { ord } else { ord.reverse() };
+                directed.then_with(|| a.pubkey.cmp(&b.pubkey))
+            });
 
             let total = filtered.len();
             let page = q.page.max(1);
@@ -1481,10 +1519,67 @@ fn render_users_tab(
                         }
                     });
                 let enc_label_attr = u.encrypted_admin_label.as_deref().unwrap_or("");
-                let exp_txt = u
-                    .valid_until
-                    .map(format_utc_timestamp)
-                    .unwrap_or_else(|| t(is_de, "Dauerhaft", "Permanent").to_string());
+                let inactive_days = state.config.storage.inactive_free_account_days;
+                let exp_html = if let Some(exp_ts) = u.valid_until {
+                    format!(
+                        r#"<span class="muted">{}: {}</span>"#,
+                        t(is_de, "Läuft ab", "Expires"),
+                        escape_html(&format_utc_timestamp(exp_ts))
+                    )
+                } else if let Some(del_ts) = u.inactive_delete_at {
+                    let tip = tip_attr(
+                        is_de,
+                        &format!(
+                            "Standard-Profil ohne festes Ablaufdatum. Wird nach {inactive_days} Tagen ohne Schreib-/Sync-Aktivität automatisch gelöscht; jede Aktivität setzt die Frist zurück."
+                        ),
+                        &format!(
+                            "Default profile with no fixed expiry date. Deleted automatically after {inactive_days} days without write/sync activity; any activity resets the timer."
+                        ),
+                    );
+                    let overdue = if now >= del_ts {
+                        t(is_de, " (überfällig)", " (overdue)")
+                    } else {
+                        ""
+                    };
+                    format!(
+                        r#"<span class="muted"{tip}>{}: {}{overdue}</span>"#,
+                        t(is_de, "Inaktiv-Löschung", "Auto-delete (inactive)"),
+                        escape_html(&format_utc_timestamp(del_ts))
+                    )
+                } else {
+                    let (why_de, why_en) = if u.status != AccountStatus::Active {
+                        (
+                            "Gesperrtes Konto: Sperreintrag bleibt dauerhaft erhalten und wird nicht automatisch gelöscht.",
+                            "Suspended account: ban record is preserved permanently and never auto-deleted.",
+                        )
+                    } else if u.is_admin_member {
+                        (
+                            "Hybrid App-Freund: wird nicht automatisch wegen Inaktivität gelöscht.",
+                            "Hybrid App Friend: exempt from inactivity auto-deletion.",
+                        )
+                    } else if !state
+                        .config
+                        .profiles
+                        .get(&u.profile)
+                        .is_some_and(|p| p.is_free_pool)
+                    {
+                        (
+                            "Kein Free-Pool-Profil ohne festes Ablaufdatum: wird nicht automatisch gelöscht.",
+                            "Non-free-pool profile without fixed expiry: never auto-deleted.",
+                        )
+                    } else {
+                        (
+                            "Automatische Inaktivitäts-Löschung ist in config.toml abgeschaltet (inactive_free_account_days = 0).",
+                            "Inactivity auto-deletion is disabled in config.toml (inactive_free_account_days = 0).",
+                        )
+                    };
+                    format!(
+                        r#"<span class="muted"{}>{}: {}</span>"#,
+                        tip_attr(is_de, why_de, why_en),
+                        t(is_de, "Läuft ab", "Expires"),
+                        t(is_de, "Dauerhaft", "Permanent")
+                    )
+                };
                 let prof_note = if u.effective_profile != u.profile {
                     format!(
                         "{} ({}: {})",
@@ -1513,7 +1608,7 @@ fn render_users_tab(
                       <div><strong id="lbl-{pk}" data-pubkey="{pk}" data-enc-label="{enc_lbl}"></strong></div>
                       {email_info}
                     </td>
-                    <td>{prof_note}{grace_badge}{hybrid_badge}<br><span class="muted">{lbl_exp}: {exp_txt}</span><br><span class="muted">{lbl_gate}: {gate}</span></td>
+                    <td>{prof_note}{grace_badge}{hybrid_badge}<br>{exp_html}<br><span class="muted">{lbl_gate}: {gate}</span></td>
                     <td>{used} ({slots} slots, {media} media)<br><span class="muted">{lbl_act}: {act_ts}</span></td>
                     <td>{status_badge}</td>
                     <td>
@@ -1540,8 +1635,6 @@ fn render_users_tab(
                     prof_note = prof_note,
                     grace_badge = grace_badge,
                     hybrid_badge = hybrid_badge,
-                    lbl_exp = t(is_de, "Läuft ab", "Expires"),
-                    exp_txt = escape_html(&exp_txt),
                     lbl_gate = t(is_de, "Weg", "Gate"),
                     gate = escape_html(&u.registration_gate),
                     used = format_bytes(u.used_bytes),
@@ -1567,10 +1660,11 @@ fn render_users_tab(
                 body,
                 admin_base,
                 &format!(
-                    "tab=users&q={}&status={}&sort={}",
+                    "tab=users&q={}&status={}&sort={}&dir={}",
                     url_encode(&q.q),
                     url_encode(&q.status),
-                    url_encode(&q.sort)
+                    url_encode(&q.sort),
+                    url_encode(&q.dir)
                 ),
                 clamped_page,
                 total_pages,
@@ -1726,11 +1820,12 @@ fn render_users_tab(
                     if m_clamped > 1 {
                         let _ = write!(
                             body,
-                            r#"<a class="btn secondary sm" href="{}?tab=users&q={}&status={}&sort={}&page={}&friends_page={}">{}</a>"#,
+                            r#"<a class="btn secondary sm" href="{}?tab=users&q={}&status={}&sort={}&dir={}&page={}&friends_page={}">{}</a>"#,
                             escape_html(admin_base),
                             url_encode(&q.q),
                             url_encode(&q.status),
                             url_encode(&q.sort),
+                            url_encode(&q.dir),
                             q.page.max(1),
                             m_clamped - 1,
                             t(is_de, "Vorherige Freunde", "Prev Friends")
@@ -1739,11 +1834,12 @@ fn render_users_tab(
                     if m_clamped < m_pages {
                         let _ = write!(
                             body,
-                            r#"<a class="btn secondary sm" href="{}?tab=users&q={}&status={}&sort={}&page={}&friends_page={}">{}</a>"#,
+                            r#"<a class="btn secondary sm" href="{}?tab=users&q={}&status={}&sort={}&dir={}&page={}&friends_page={}">{}</a>"#,
                             escape_html(admin_base),
                             url_encode(&q.q),
                             url_encode(&q.status),
                             url_encode(&q.sort),
+                            url_encode(&q.dir),
                             q.page.max(1),
                             m_clamped + 1,
                             t(is_de, "Nächste Freunde", "Next Friends")

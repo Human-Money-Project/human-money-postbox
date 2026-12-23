@@ -242,38 +242,30 @@ impl SyncDb {
             // 5. Prune inactive active free-pool accounts (including remaining slots & media)
             //    after inactive_free_account_days
             if track_inactive {
-                let inactive_secs =
-                    (cfg.storage.inactive_free_account_days as u64).saturating_mul(86_400);
                 let mut to_remove: Vec<(String, Option<String>)> = Vec::new();
                 for entry in reg_table.iter()? {
                     let (_, v) = entry?;
                     let rec: RegisteredUserRecord = serde_json::from_slice(v.value())?;
-                    if rec.status != AccountStatus::Active {
-                        continue;
-                    }
-                    if rec.valid_until.is_some() {
-                        continue;
-                    }
-                    if !cfg
-                        .profiles
-                        .get(&rec.profile)
-                        .is_some_and(|p| p.is_free_pool)
+                    if rec.status != AccountStatus::Active
+                        || rec.valid_until.is_some()
+                        || !cfg
+                            .profiles
+                            .get(&rec.profile)
+                            .is_some_and(|p| p.is_free_pool)
                     {
                         continue;
                     }
-                    if Self::has_any_raw_admin_membership(&admin_table, &rec.pubkey)? {
-                        continue;
-                    }
+                    let has_raw_admin =
+                        Self::has_any_raw_admin_membership(&admin_table, &rec.pubkey)?;
                     let latest_write_ts = owner_assets
                         .get(&rec.pubkey)
                         .map_or(0, |a| a.latest_write_ts);
-                    let last_seen = rec
-                        .last_activity_at
-                        .max(rec.updated_at)
-                        .max(rec.created_at)
-                        .max(latest_write_ts);
-                    if now_secs >= last_seen.saturating_add(inactive_secs) {
-                        to_remove.push((rec.pubkey, rec.email_hmac));
+                    if let Some(delete_at) =
+                        compute_inactive_delete_at(&rec, cfg, has_raw_admin, latest_write_ts)
+                    {
+                        if now_secs >= delete_at {
+                            to_remove.push((rec.pubkey, rec.email_hmac));
+                        }
                     }
                 }
                 report.pruned_inactive_free = to_remove.len();
@@ -352,6 +344,35 @@ impl SyncDb {
         }
         Ok(report)
     }
+}
+
+/// Computes the timestamp when an active free-pool account will be purged for inactivity,
+/// returning `None` for accounts exempt from auto-deletion (disabled config, suspended,
+/// fixed `valid_until`, non-free-pool profile, or raw `ADMIN_MEMBERS` entry).
+pub(super) fn compute_inactive_delete_at(
+    rec: &RegisteredUserRecord,
+    cfg: &Config,
+    has_raw_admin_membership: bool,
+    latest_write_ts: u64,
+) -> Option<u64> {
+    if cfg.storage.inactive_free_account_days == 0
+        || rec.status != AccountStatus::Active
+        || rec.valid_until.is_some()
+        || !cfg
+            .profiles
+            .get(&rec.profile)
+            .is_some_and(|p| p.is_free_pool)
+        || has_raw_admin_membership
+    {
+        return None;
+    }
+    let inactive_secs = (cfg.storage.inactive_free_account_days as u64).saturating_mul(86_400);
+    let last_seen = rec
+        .last_activity_at
+        .max(rec.updated_at)
+        .max(rec.created_at)
+        .max(latest_write_ts);
+    Some(last_seen.saturating_add(inactive_secs))
 }
 
 pub(super) fn is_ttl_expired(ts: u64, ttl_days: u32, now_secs: u64) -> bool {

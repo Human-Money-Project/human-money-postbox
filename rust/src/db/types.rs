@@ -294,6 +294,8 @@ pub struct AdminUserSummary {
     pub effective_profile: String,
     pub status: AccountStatus,
     pub valid_until: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive_delete_at: Option<u64>,
     pub in_grace_period: bool,
     pub grace_until: Option<u64>,
     pub created_at: u64,

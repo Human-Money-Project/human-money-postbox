@@ -5,8 +5,18 @@ use redb::ReadableTable;
 use super::*;
 use crate::config::Config;
 
-/// Aggregates `(used_bytes, slot_count, media_count)` per owner across slots, media, `POST_ACL`,
-/// and `POST_INBOXES` for consistent quota & Admin accounting across all views.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct OwnerStorageStats {
+    pub(super) used_bytes: u64,
+    pub(super) slot_count: usize,
+    pub(super) media_count: usize,
+    /// Latest write timestamp across slots (`mtime`) and media (`created_at`).
+    /// Intentionally excludes `media.last_access_at` so foreign reads never keep dead accounts alive.
+    pub(super) latest_write_ts: u64,
+}
+
+/// Aggregates storage usage and latest write timestamp per owner across slots, media, `POST_ACL`,
+/// and `POST_INBOXES` for consistent quota, inactivity-expiry & Admin accounting across all views.
 pub(super) fn collect_storage_usage_by_owner<
     R1: ReadableTable<&'static str, &'static [u8]>,
     R2: ReadableTable<&'static str, &'static [u8]>,
@@ -18,8 +28,8 @@ pub(super) fn collect_storage_usage_by_owner<
     post_acl: &R3,
     post_inboxes: &R4,
     only_owners: Option<&BTreeSet<String>>,
-) -> Result<BTreeMap<String, (u64, usize, usize)>, DbError> {
-    let mut usage: BTreeMap<String, (u64, usize, usize)> = BTreeMap::new();
+) -> Result<BTreeMap<String, OwnerStorageStats>, DbError> {
+    let mut usage: BTreeMap<String, OwnerStorageStats> = BTreeMap::new();
     let wanted = |pk: &str| only_owners.is_none_or(|set| set.contains(pk));
 
     for entry in slot_meta.iter()? {
@@ -27,8 +37,9 @@ pub(super) fn collect_storage_usage_by_owner<
         let m: SlotMetaRecord = serde_json::from_slice(v.value())?;
         if wanted(&m.owner_pubkey) {
             let u = usage.entry(m.owner_pubkey).or_default();
-            u.0 = u.0.saturating_add(m.size as u64);
-            u.1 += 1;
+            u.used_bytes = u.used_bytes.saturating_add(m.size as u64);
+            u.slot_count += 1;
+            u.latest_write_ts = u.latest_write_ts.max(m.mtime);
         }
     }
     for entry in media_meta.iter()? {
@@ -36,8 +47,9 @@ pub(super) fn collect_storage_usage_by_owner<
         let m: MediaMetaRecord = serde_json::from_slice(v.value())?;
         if wanted(&m.owner_pubkey) {
             let u = usage.entry(m.owner_pubkey).or_default();
-            u.0 = u.0.saturating_add(m.size as u64);
-            u.2 += 1;
+            u.used_bytes = u.used_bytes.saturating_add(m.size as u64);
+            u.media_count += 1;
+            u.latest_write_ts = u.latest_write_ts.max(m.created_at);
         }
     }
     for entry in post_acl.iter()? {
@@ -45,7 +57,7 @@ pub(super) fn collect_storage_usage_by_owner<
         let pk = k.value();
         if wanted(pk) {
             let u = usage.entry(pk.to_string()).or_default();
-            u.0 = u.0.saturating_add(v.value().len() as u64);
+            u.used_bytes = u.used_bytes.saturating_add(v.value().len() as u64);
         }
     }
     for entry in post_inboxes.iter()? {
@@ -53,8 +65,8 @@ pub(super) fn collect_storage_usage_by_owner<
         let pk = k.value();
         if wanted(pk) {
             let u = usage.entry(pk.to_string()).or_default();
-            u.0 = u.0.saturating_add(v.value().len() as u64);
-            u.1 += 1;
+            u.used_bytes = u.used_bytes.saturating_add(v.value().len() as u64);
+            u.slot_count += 1;
         }
     }
 
@@ -72,11 +84,11 @@ pub(super) fn collect_owner_storage_usage<
     post_acl: &R3,
     post_inboxes: &R4,
     pubkey: &str,
-) -> Result<(u64, usize, usize), DbError> {
+) -> Result<OwnerStorageStats, DbError> {
     let only: BTreeSet<String> = [pubkey.to_string()].into_iter().collect();
     let map =
         collect_storage_usage_by_owner(slot_meta, media_meta, post_acl, post_inboxes, Some(&only))?;
-    Ok(map.get(pubkey).copied().unwrap_or((0, 0, 0)))
+    Ok(map.get(pubkey).copied().unwrap_or_default())
 }
 
 pub(super) struct EvictCandidate {

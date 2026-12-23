@@ -854,13 +854,20 @@ impl SyncDb {
         admin_table: &R,
         cfg: &Config,
         rec: RegisteredUserRecord,
-        usage: (u64, usize, usize),
+        usage: quota::OwnerStorageStats,
         now_secs: u64,
     ) -> Result<AdminUserSummary, DbError> {
         let (reg_eff_name, reg_eff_prof, in_grace, grace_until) =
             Self::resolve_registered_profile(&rec, cfg, now_secs)?;
+        let has_raw_admin = Self::has_any_raw_admin_membership(admin_table, &rec.pubkey)?;
         let is_admin =
             !Self::admin_channels_for_pubkey_read(admin_table, cfg, &rec.pubkey)?.is_empty();
+        let inactive_delete_at = super::maintenance::compute_inactive_delete_at(
+            &rec,
+            cfg,
+            has_raw_admin,
+            usage.latest_write_ts,
+        );
         let effective_profile = if is_admin && cfg.mode.enable_admin_app {
             if let Some(admin_prof) = cfg.profiles.get(&cfg.mode.admin_app_profile) {
                 if admin_prof.max_total_bytes > reg_eff_prof.max_total_bytes {
@@ -884,6 +891,7 @@ impl SyncDb {
             effective_profile,
             status: rec.status,
             valid_until: rec.valid_until,
+            inactive_delete_at,
             in_grace_period: in_grace,
             grace_until,
             created_at: rec.created_at,
@@ -894,9 +902,9 @@ impl SyncDb {
             contact_email,
             encrypted_admin_label: rec.encrypted_admin_label,
             is_admin_member: is_admin,
-            used_bytes: usage.0,
-            slot_count: usage.1,
-            media_count: usage.2,
+            used_bytes: usage.used_bytes,
+            slot_count: usage.slot_count,
+            media_count: usage.media_count,
         })
     }
 
@@ -928,7 +936,7 @@ impl SyncDb {
         for entry in reg_table.iter()? {
             let (_, v) = entry?;
             let rec: RegisteredUserRecord = serde_json::from_slice(v.value())?;
-            let u = usage.get(&rec.pubkey).copied().unwrap_or((0, 0, 0));
+            let u = usage.get(&rec.pubkey).copied().unwrap_or_default();
             out.push(self.build_admin_user_summary_in_txn(&admin_table, cfg, rec, u, now_secs)?);
         }
         out.sort_by_key(|u| std::cmp::Reverse(u.updated_at));

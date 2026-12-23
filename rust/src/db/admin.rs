@@ -878,14 +878,13 @@ impl SyncDb {
             let is_suspended = reg_rec
                 .as_ref()
                 .is_some_and(|r| r.status == AccountStatus::Suspended);
-            let (used_bytes, slot_count, media_count) =
-                usage.get(&pk).copied().unwrap_or((0, 0, 0));
+            let stats = usage.get(&pk).copied().unwrap_or_default();
             out.push(AdminMemberSummary {
                 pubkey: pk,
                 channels: channels.into_iter().collect(),
-                used_bytes,
-                slot_count,
-                media_count,
+                used_bytes: stats.used_bytes,
+                slot_count: stats.slot_count,
+                media_count: stats.media_count,
                 is_registered,
                 is_suspended,
             });
