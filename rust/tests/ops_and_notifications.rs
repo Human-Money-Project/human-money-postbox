@@ -477,7 +477,10 @@ async fn admin_users_sort_and_friends_pagination() {
     let (cookie, _csrf) = login_admin_ui(&srv, "sort-secret").await;
     let page1 = srv
         .client
-        .get(format!("{}/admin?tab=users&sort=bytes", srv.base_url))
+        .get(format!(
+            "{}/admin?tab=users&sort=bytes&dir=asc",
+            srv.base_url
+        ))
         .header(reqwest::header::COOKIE, &cookie)
         .send()
         .await
@@ -488,6 +491,10 @@ async fn admin_users_sort_and_friends_pagination() {
     assert!(page1.contains("Next Friends"));
     assert!(page1.contains("of 55 App Friends (page 1 / 2)"));
     assert!(page1.contains("value=\"bytes\" selected"));
+    assert!(
+        page1.contains("sort=bytes&dir=asc&page=1&friends_page=2"),
+        "friends pagination must preserve sort direction"
+    );
 
     let page2 = srv
         .client
@@ -747,20 +754,21 @@ async fn admin_users_sort_asc_desc_and_link_preservation() {
     let srv = TestServer::start(cfg).await;
     let db = &srv.state.db;
 
-    let pk_a = format!("{:064x}", 0x10); // created earliest (t0), smallest bytes (10), inactive_delete_at = t0+90d
-    let pk_b = format!("{:064x}", 0x20); // created middle (t0+10d), largest bytes (500), fixed pro expiry = t0+30d
-    let pk_c = format!("{:064x}", 0x30); // created latest (t0+20d), medium bytes (100), permanent pro (None)
+    let pk_a = format!("{:064x}", 0x10); // created earliest (t0), activity middle (t0+15d), smallest bytes (10), inactive_delete_at = t0+105d
+    let pk_b = format!("{:064x}", 0x20); // created middle (t0+10d), activity earliest (t0+10d), largest bytes (500), fixed pro expiry = t0+30d
+    let pk_c = format!("{:064x}", 0x30); // created latest (t0+20d), activity latest (t0+20d), medium bytes (100), permanent pro (None)
 
     let t0 = 1_798_761_600u64;
     db.register_or_upgrade_user(&srv.state.config, &pk_a, "free", None, None, "pow", t0)
         .expect("pk_a");
+    // Write pk_a's slot at t0+15d so `activity` order (b < a < c) differs from `created` order (a < b < c).
     db.put_slot(
         &srv.state.config,
         &pk_a,
         "wot",
         &[b'a'; 10],
         &human_money_postbox::db::ConditionalPrecondition::None,
-        t0,
+        t0 + 15 * 86_400,
     )
     .expect("slot a");
 
@@ -845,17 +853,17 @@ async fn admin_users_sort_asc_desc_and_link_preservation() {
     assert!(bytes_asc_html.contains("option value=\"asc\" selected"));
     assert!(bytes_asc_html.contains("dir=asc&amp;lang=de"));
 
-    // activity desc vs asc
+    // activity desc vs asc (distinct from created order: b=t0+10d < a=t0+15d < c=t0+20d)
     assert_eq!(
         extract_user_row_order(&fetch("sort=activity&dir=desc").await),
-        vec![pk_c.clone(), pk_b.clone(), pk_a.clone()]
+        vec![pk_c.clone(), pk_a.clone(), pk_b.clone()]
     );
     assert_eq!(
         extract_user_row_order(&fetch("sort=activity&dir=asc").await),
-        vec![pk_a.clone(), pk_b.clone(), pk_c.clone()]
+        vec![pk_b.clone(), pk_a.clone(), pk_c.clone()]
     );
 
-    // expiry default = asc (pro t0+30d < free inactive t0+90d < permanent None)
+    // expiry default = asc (pro t0+30d < free inactive t0+105d < permanent None)
     assert_eq!(
         extract_user_row_order(&fetch("sort=expiry").await),
         vec![pk_b.clone(), pk_a.clone(), pk_c.clone()]
@@ -864,6 +872,47 @@ async fn admin_users_sort_asc_desc_and_link_preservation() {
         extract_user_row_order(&fetch("sort=expiry&dir=desc").await),
         vec![pk_c.clone(), pk_a.clone(), pk_b.clone()]
     );
+}
+
+#[tokio::test]
+async fn admin_users_stale_raw_admin_tooltip_does_not_blame_zero_config() {
+    let (_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.storage.inactive_free_account_days = 90;
+    cfg.lock.enabled = false;
+    cfg.security.admin_token_hash = hash_admin_token("tip-secret").expect("hash");
+    let srv = TestServer::start(cfg).await;
+
+    let pk = format!("{:064x}", 0x42);
+    let t0 = 1_798_761_600u64;
+    srv.state
+        .db
+        .register_or_upgrade_user(&srv.state.config, &pk, "free", None, None, "pow", t0)
+        .expect("register");
+    // Raw ADMIN_MEMBERS entry on disabled "lock" channel: protects from deletion while is_admin_member is false.
+    srv.state
+        .db
+        .put_admin_members(&srv.state.config, "lock", std::slice::from_ref(&pk), t0)
+        .expect("add lock member");
+
+    let (cookie, _csrf) = login_admin_ui(&srv, "tip-secret").await;
+    let html = srv
+        .client
+        .get(format!("{}/admin?tab=users&lang=de", srv.base_url))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("get users")
+        .text()
+        .await
+        .expect("html");
+    let row = extract_user_row_html(&html, &pk);
+    assert!(row.contains("Läuft ab: Dauerhaft"), "row: {row}");
+    assert!(
+        !row.contains("inactive_free_account_days = 0"),
+        "must not falsely blame disabled config when value is 90: {row}"
+    );
+    assert!(row.contains("ausgenommen"), "row: {row}");
 }
 
 #[tokio::test]

@@ -1567,10 +1567,15 @@ fn render_users_tab(
                             "Kein Free-Pool-Profil ohne festes Ablaufdatum: wird nicht automatisch gelöscht.",
                             "Non-free-pool profile without fixed expiry: never auto-deleted.",
                         )
-                    } else {
+                    } else if inactive_days == 0 {
                         (
                             "Automatische Inaktivitäts-Löschung ist in config.toml abgeschaltet (inactive_free_account_days = 0).",
                             "Inactivity auto-deletion is disabled in config.toml (inactive_free_account_days = 0).",
+                        )
+                    } else {
+                        (
+                            "Von der automatischen Inaktivitäts-Löschung ausgenommen (z. B. geschützter App-Freunde-Eintrag).",
+                            "Exempt from inactivity auto-deletion (e.g. protected App Friend entry).",
                         )
                     };
                     format!(
