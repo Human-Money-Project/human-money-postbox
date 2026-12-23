@@ -351,10 +351,11 @@ esac
 OS_ID="unknown"
 OS_LIKE=""
 if [[ -r /etc/os-release ]]; then
+  # Read in subshells so os-release keys (e.g. VERSION) cannot overwrite installer globals.
   # shellcheck disable=SC1091
-  . /etc/os-release
-  OS_ID="${ID:-unknown}"
-  OS_LIKE="${ID_LIKE:-}"
+  OS_ID="$(. /etc/os-release && printf '%s' "${ID:-unknown}")"
+  # shellcheck disable=SC1091
+  OS_LIKE="$(. /etc/os-release && printf '%s' "${ID_LIKE:-}")"
 fi
 
 PKG_MGR="none"

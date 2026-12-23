@@ -446,3 +446,15 @@ HUMOCO_POSTBOX_BACKUP_PUBKEY="$MOCK_PUB" \
 HUMOCO_POSTBOX_MANIFEST_URLS="https://github.com/Human-Money-Project/human-money-postbox/releases/latest/download/manifest-corrupt.json https://github.com/Human-Money-Project/human-money-postbox/releases/latest/download/manifest-ok.json" \
 bash "$LOCAL_UPDATER" --mode native --skip-restart >/dev/null
 ok "Local signed updater fell back to mirror when primary returned corrupt HTTP 200 manifest"
+
+# 6e. Regression test: /etc/os-release VERSION must not clobber installer VERSION="latest"
+[[ -r /etc/os-release ]] || fail "Expected readable /etc/os-release for VERSION collision regression test"
+OS_REL_ERR="${TMP_DIR}/os_release_update.stderr"
+if ! PATH="${CURL_SHIM_DIR}:${PATH}" \
+     HUMOCO_POSTBOX_PUBKEY="$MOCK_PUB" \
+     HUMOCO_POSTBOX_BACKUP_PUBKEY="$MOCK_PUB" \
+     HUMOCO_POSTBOX_MANIFEST_URLS="https://github.com/Human-Money-Project/human-money-postbox/releases/latest/download/manifest-ok.json" \
+     bash "$INSTALL_SH" --root "$PIPE_ROOT" --update --skip-systemd --non-interactive >/dev/null 2>"$OS_REL_ERR"; then
+  fail "install.sh --update failed (check /etc/os-release VERSION collision): $(cat "$OS_REL_ERR")"
+fi
+ok "install.sh --update preserved VERSION=latest despite /etc/os-release"

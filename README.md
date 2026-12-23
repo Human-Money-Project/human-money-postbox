@@ -4,7 +4,7 @@
 
 # `human-money-postbox` — Human Money Postbox & Lock Server (Rust & PHP)
 
-**Version:** `0.4.16` · **Protocol:** `protocol_version = 1` · **License:** Apache-2.0
+**Version:** `0.4.17` · **Protocol:** `protocol_version = 1` · **License:** Apache-2.0
 
 </div>
 
@@ -48,7 +48,7 @@ sudo human-money-postbox-update
 **Maintainer offline release signing:** Reuses the existing `~/humoco-keys/release-v1.key.json` key (separate `HUMOCO-POSTBOX-RELEASE-MANIFEST-V1\n` domain prefix):
 
 ```bash
-bash scripts/publish-release.sh v0.4.16
+bash scripts/publish-release.sh v0.4.17
 ```
 
 ### Manual Build from Source
