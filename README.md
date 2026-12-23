@@ -4,7 +4,7 @@
 
 # `human-money-postbox` — Human Money Postbox & Lock Server (Rust & PHP)
 
-**Version:** `0.4.14` · **Protocol:** `protocol_version = 1` · **License:** Apache-2.0
+**Version:** `0.4.15` · **Protocol:** `protocol_version = 1` · **License:** Apache-2.0
 
 </div>
 
