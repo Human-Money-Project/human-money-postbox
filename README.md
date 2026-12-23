@@ -1,23 +1,23 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/Human-Money-Project/.github/main/profile/assets/logo-256.png" alt="Human Money (HuMoCo) Logo" width="84" />
+<img src="https://raw.githubusercontent.com/Human-Money-Project/.github/main/profile/assets/logo-256.png" alt="Human Money Logo" width="84" />
 
 # `human-money-postbox` — Human Money Postbox & Lock Server (Rust & PHP)
 
-**Version:** `0.4.15` · **Protocol:** `protocol_version = 1` · **License:** Apache-2.0
+**Version:** `0.4.16` · **Protocol:** `protocol_version = 1` · **License:** Apache-2.0
 
 </div>
 
 Run a zero-knowledge community mailbox, encrypted backup store, and preventive double-spend lock in **5 minutes** on ordinary PHP shared web hosting or a small Linux VPS — keeping community infrastructure decentralized without giving servers access to plaintext vouchers, contacts, or balances.
 
-**`human-money-postbox`** provides two wire-compatible implementations for **Human Money (HuMoCo)** Launch v1.0:
+**`human-money-postbox`** provides two wire-compatible implementations for **Human Money** Launch v1.0:
 
 1. **`php/` (`sync.php`)** — Zero-dependency PHP (≥ 8.1 + `ext-sodium`, `hash('sha3-256')`) drop-in (`sync.php`, `lock_handler.php`) built for shared hosting and friend circles without server admin overhead. Also distributed as an overwrite-safe 7-file update ZIP (`./scripts/build-php-release.sh`) or exported directly from **Settings → Own Online Postbox** in `human-money-app`.
 2. **`rust/` (`human-money-postbox`)** — High-performance, `#![forbid(unsafe_code)]`, async Rust daemon (`axum` + `tokio` + `redb`) built for public community hosting, VPS deployments, hybrid friend+public operation, storage pool isolation, quota profiles, and web/API self-service.
 
 Both runtimes implement [`SPEC.md`](SPEC.md) identically across comfort channels (`card`, `card_delta`, `wot`, `backup`, `backup_delta`, ticket-authenticated `HMPOST02` `post` inbox, `media`), orderly server sunset (`422 server_draining` + `max_active_lock_quarter`), and account-bound lock tickets (`allow_pow_tickets = false` by default). The Rust daemon links sibling [`humoco-proto`](https://github.com/Human-Money-Project/humoco-proto) via relative path (`../../humoco-proto` in `rust/Cargo.toml`).
 
-> **Cooperative `N = 1` Model, Coexistence & High Availability (`SPEC.md` §7.2, [`docs/OPERATOR_GUIDE.md`](docs/OPERATOR_GUIDE.md)):** Launch v1.0 intentionally uses **strictly one fixed cooperative server per voucher (`N = 1`)** — short outages degrade cleanly to Offline-Yellow, guided 2-step relocation preserves continuity, and server dishonesty self-exposes via `EquivocationProof` (+ Layer-1 SST V5). Running an HA cluster behind one `lock_pub` requires **strictly one active writer + synchronous replication (`RPO = 0`, fencing/STONITH before HTTP `200`)** — never Active-Active or async failover. Read-only replicas or CDNs for immutable static `.lock` files are safe. `human-money-postbox` coexists permanently on equal footing with Phase-2 cooperative notary cells in [`human-money-node`](https://github.com/Human-Money-Project/human-money-node) (`v2.0.0-alpha.1`).
+> **Cooperative `N = 1` Model, Coexistence & High Availability (`SPEC.md` §7.2, [`docs/OPERATOR_GUIDE.md`](docs/OPERATOR_GUIDE.md)):** Launch v1.0 intentionally uses **strictly one fixed cooperative server per voucher (`N = 1`)** — short outages degrade cleanly to Offline-Yellow, guided 2-step relocation preserves continuity, and server dishonesty self-exposes via `EquivocationProof` (+ Layer-1 SST V5). Running an HA cluster behind one `lock_pub` requires **strictly one active writer + synchronous replication (`RPO = 0`, fencing/STONITH before HTTP `200`)** — never Active-Active or async failover. Read-only replicas or CDNs for immutable static `.lock` files are safe. `human-money-postbox` coexists permanently on equal footing with Phase-2 cooperative notary cells in [`human-money-node`](https://github.com/Human-Money-Project/human-money-node) (`v2.0.0-alpha.4`).
 
 See also [`docs/OPERATOR_GUIDE.md`](docs/OPERATOR_GUIDE.md), [`php/README.md`](php/README.md), [`formal/README.md`](formal/README.md) (TLA+ proofs), [`AGENTS.md`](AGENTS.md), and [`STATUS.md`](STATUS.md).
 
@@ -48,7 +48,7 @@ sudo human-money-postbox-update
 **Maintainer offline release signing:** Reuses the existing `~/humoco-keys/release-v1.key.json` key (separate `HUMOCO-POSTBOX-RELEASE-MANIFEST-V1\n` domain prefix):
 
 ```bash
-bash scripts/publish-release.sh v0.4.11
+bash scripts/publish-release.sh v0.4.16
 ```
 
 ### Manual Build from Source
@@ -105,6 +105,6 @@ cd rust && cargo test
 
 ## Ecosystem & License
 
-Part of the [Human Money (HuMoCo)](https://github.com/Human-Money-Project) ecosystem alongside [`human-money-core`](https://github.com/Human-Money-Project/human-money-core), [`humoco-proto`](https://github.com/Human-Money-Project/humoco-proto), [`humoco-web-of-trust`](https://github.com/Human-Money-Project/humoco-web-of-trust), [`human-money-app`](https://github.com/Human-Money-Project/human-money-app), and [`human-money-node`](https://github.com/Human-Money-Project/human-money-node).
+Part of the [Human Money](https://github.com/Human-Money-Project) ecosystem alongside [`human-money-core`](https://github.com/Human-Money-Project/human-money-core), [`humoco-proto`](https://github.com/Human-Money-Project/humoco-proto), [`humoco-web-of-trust`](https://github.com/Human-Money-Project/humoco-web-of-trust), [`human-money-app`](https://github.com/Human-Money-Project/human-money-app), and [`human-money-node`](https://github.com/Human-Money-Project/human-money-node).
 
 Licensed under the **Apache License 2.0** — see [`LICENSE`](LICENSE) for details.
