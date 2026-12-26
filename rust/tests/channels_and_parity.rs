@@ -3822,3 +3822,257 @@ async fn test_seal_rate_limit_headroom_isolated_from_regular_bucket() {
     }
     assert!(!limiter.allow_seal_pubkey(&m_pk), "seal bucket capped at 6");
 }
+
+async fn setup_backup_slot_for_range_tests() -> (TestServer, String, Vec<u8>, String) {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (member_sk, member_pk) = gen_keypair();
+    let srv = TestServer::start(base_hybrid_config(&admin_pk)).await;
+    let now = unix_now() as i64;
+    put_members_ok(&srv, &admin_sk, &admin_pk, "backup", &[&member_pk], now).await;
+
+    let payload: Vec<u8> = (0u8..128).collect();
+    let etag = sha256_hex(&payload);
+    let mut req = srv
+        .client
+        .put(format!("{}/sync.php", srv.base_url))
+        .header("X-Channel", "backup")
+        .header("If-Match", "none")
+        .body(payload.clone());
+    for (k, v) in sign_member_headers(&member_sk, "PUT", "backup", "", now, &payload) {
+        req = req.header(k, v);
+    }
+    let put_resp = req.send().await.expect("PUT backup slot");
+    assert_eq!(put_resp.status().as_u16(), 200);
+    let url = format!("{}/postbox_data/{}.backup.bin", srv.base_url, member_pk);
+    (srv, url, payload, etag)
+}
+
+#[tokio::test]
+async fn test_static_slot_head_returns_content_length_and_accept_ranges() {
+    let (srv, url, payload, etag) = setup_backup_slot_for_range_tests().await;
+
+    let resp = srv.client.head(&url).send().await.expect("HEAD backup");
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        resp.headers()
+            .get("accept-ranges")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some(payload.len().to_string().as_str())
+    );
+    assert_eq!(
+        resp.headers().get("etag").and_then(|v| v.to_str().ok()),
+        Some(format!("\"{}\"", etag).as_str())
+    );
+    assert!(resp.bytes().await.expect("HEAD body").is_empty());
+
+    // RFC 9110 §14.2: HEAD ignores Range and still returns 200 + full Content-Length.
+    let head_ranged = srv
+        .client
+        .head(&url)
+        .header("Range", "bytes=0-3")
+        .send()
+        .await
+        .expect("HEAD backup with Range");
+    assert_eq!(head_ranged.status().as_u16(), 200);
+    assert_eq!(
+        head_ranged
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some(payload.len().to_string().as_str())
+    );
+}
+
+#[tokio::test]
+async fn test_static_slot_get_single_range_and_if_range_strong_etag() {
+    let (srv, url, payload, etag) = setup_backup_slot_for_range_tests().await;
+    let strong_etag = format!("\"{}\"", etag);
+
+    // Open-ended suffix range with matching strong If-Range.
+    let r1 = srv
+        .client
+        .get(&url)
+        .header("Range", "bytes=10-")
+        .header("If-Range", &strong_etag)
+        .send()
+        .await
+        .expect("GET suffix range");
+    assert_eq!(r1.status().as_u16(), 206);
+    assert_eq!(
+        r1.headers()
+            .get("accept-ranges")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    assert_eq!(
+        r1.headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 10-127/128")
+    );
+    assert_eq!(
+        r1.headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("118")
+    );
+    assert_eq!(&r1.bytes().await.expect("r1 bytes")[..], &payload[10..]);
+
+    // Bounded range.
+    let r2 = srv
+        .client
+        .get(&url)
+        .header("Range", "bytes=0-15")
+        .send()
+        .await
+        .expect("GET bounded range");
+    assert_eq!(r2.status().as_u16(), 206);
+    assert_eq!(
+        r2.headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 0-15/128")
+    );
+    assert_eq!(&r2.bytes().await.expect("r2 bytes")[..], &payload[0..16]);
+
+    // Mismatched If-Range falls back to full 200 OK.
+    let r_mismatch = srv
+        .client
+        .get(&url)
+        .header("Range", "bytes=10-")
+        .header("If-Range", "\"wrong\"")
+        .send()
+        .await
+        .expect("GET mismatched If-Range");
+    assert_eq!(r_mismatch.status().as_u16(), 200);
+    assert_eq!(
+        &r_mismatch.bytes().await.expect("r_mismatch bytes")[..],
+        &payload[..]
+    );
+
+    // Weak If-Range MUST ignore Range and return full 200 OK (RFC 9110 §13.1.5).
+    let r_weak = srv
+        .client
+        .get(&url)
+        .header("Range", "bytes=10-")
+        .header("If-Range", format!("W/\"{}\"", etag))
+        .send()
+        .await
+        .expect("GET weak If-Range");
+    assert_eq!(r_weak.status().as_u16(), 200);
+    assert_eq!(
+        &r_weak.bytes().await.expect("r_weak bytes")[..],
+        &payload[..]
+    );
+
+    // Suffix range.
+    let r_suffix = srv
+        .client
+        .get(&url)
+        .header("Range", "bytes=-16")
+        .send()
+        .await
+        .expect("GET suffix range");
+    assert_eq!(r_suffix.status().as_u16(), 206);
+    assert_eq!(
+        r_suffix
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 112-127/128")
+    );
+    assert_eq!(
+        &r_suffix.bytes().await.expect("r_suffix bytes")[..],
+        &payload[112..]
+    );
+
+    // Clamped end range.
+    let r_clamped = srv
+        .client
+        .get(&url)
+        .header("Range", "bytes=100-999")
+        .send()
+        .await
+        .expect("GET clamped range");
+    assert_eq!(r_clamped.status().as_u16(), 206);
+    assert_eq!(
+        r_clamped
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 100-127/128")
+    );
+    assert_eq!(
+        &r_clamped.bytes().await.expect("r_clamped bytes")[..],
+        &payload[100..]
+    );
+
+    // ASCII case-insensitive bytes= unit.
+    let r_upper = srv
+        .client
+        .get(&url)
+        .header("Range", "BYTES=0-3")
+        .send()
+        .await
+        .expect("GET uppercase BYTES= range");
+    assert_eq!(r_upper.status().as_u16(), 206);
+    assert_eq!(
+        &r_upper.bytes().await.expect("r_upper bytes")[..],
+        &payload[0..4]
+    );
+}
+
+#[tokio::test]
+async fn test_static_slot_get_unsatisfiable_and_multi_range() {
+    let (srv, url, payload, _etag) = setup_backup_slot_for_range_tests().await;
+
+    for bad_range in ["bytes=128-", "bytes=50-10"] {
+        let r = srv
+            .client
+            .get(&url)
+            .header("Range", bad_range)
+            .send()
+            .await
+            .expect("GET unsatisfiable range");
+        assert_eq!(r.status().as_u16(), 416, "range={bad_range}");
+        assert_eq!(
+            r.headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes */128"),
+            "range={bad_range}"
+        );
+    }
+
+    // Multi-range ignored (KISS per RFC 9110 §14.2) -> full 200 OK.
+    let multi = srv
+        .client
+        .get(&url)
+        .header("Range", "bytes=0-3, 5-8")
+        .send()
+        .await
+        .expect("GET multi-range");
+    assert_eq!(multi.status().as_u16(), 200);
+    assert_eq!(&multi.bytes().await.expect("multi bytes")[..], &payload[..]);
+
+    // Multiple Range headers are also ignored -> full 200 OK.
+    let multi_hdr = srv
+        .client
+        .get(&url)
+        .header("Range", "bytes=0-3")
+        .header("Range", "bytes=5-8")
+        .send()
+        .await
+        .expect("GET multiple Range headers");
+    assert_eq!(multi_hdr.status().as_u16(), 200);
+    assert_eq!(
+        &multi_hdr.bytes().await.expect("multi_hdr bytes")[..],
+        &payload[..]
+    );
+}

@@ -1527,6 +1527,7 @@ async fn handle_static_lock(
             }
             binary_or_json_response(
                 method,
+                &headers,
                 "application/octet-stream",
                 &etag,
                 cache_control,
@@ -1585,7 +1586,14 @@ async fn handle_static_data(
                 if if_none_match_matches(&headers, &etag) {
                     return not_modified_with_etag(&etag, "no-cache");
                 }
-                binary_or_json_response(method, "application/json", &etag, "no-cache", bytes)
+                binary_or_json_response(
+                    method,
+                    &headers,
+                    "application/json",
+                    &etag,
+                    "no-cache",
+                    bytes,
+                )
             }
             Ok(None) => StatusCode::NOT_FOUND.into_response(),
             Err(e) => db_err_to_response(e),
@@ -1620,6 +1628,7 @@ async fn handle_static_data(
                 }
                 binary_or_json_response(
                     method,
+                    &headers,
                     "application/octet-stream",
                     &meta.etag,
                     "public, max-age=60",
@@ -1654,6 +1663,7 @@ async fn handle_static_data(
             }
             binary_or_json_response(
                 method,
+                &headers,
                 "application/octet-stream",
                 &meta.etag,
                 "no-cache",
@@ -1687,22 +1697,135 @@ fn is_valid_slot_id_exact(s: &str) -> bool {
     normalize_pubkey_hex(s).as_deref() == Some(s)
 }
 
+enum RangeParseOutcome {
+    Satisfiable(usize, usize),
+    Unsatisfiable,
+    IgnoreRange,
+}
+
+fn parse_single_byte_range(raw: &str, total_len: usize) -> RangeParseOutcome {
+    let trimmed = raw.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        return RangeParseOutcome::IgnoreRange;
+    }
+    let spec = &trimmed[6..];
+    if spec.contains(',') {
+        // KISS per RFC 9110 §14.2: ignore multi-range requests and return full 200 OK.
+        return RangeParseOutcome::IgnoreRange;
+    }
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return RangeParseOutcome::IgnoreRange;
+    };
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if start_s.is_empty() && end_s.is_empty() {
+        return RangeParseOutcome::IgnoreRange;
+    }
+    if start_s.is_empty() {
+        let Ok(suffix) = end_s.parse::<usize>() else {
+            return RangeParseOutcome::IgnoreRange;
+        };
+        if suffix == 0 || total_len == 0 {
+            return RangeParseOutcome::Unsatisfiable;
+        }
+        return RangeParseOutcome::Satisfiable(total_len.saturating_sub(suffix), total_len - 1);
+    }
+    let Ok(start) = start_s.parse::<usize>() else {
+        return RangeParseOutcome::IgnoreRange;
+    };
+    if end_s.is_empty() {
+        if total_len == 0 || start >= total_len {
+            return RangeParseOutcome::Unsatisfiable;
+        }
+        return RangeParseOutcome::Satisfiable(start, total_len - 1);
+    }
+    let Ok(end) = end_s.parse::<usize>() else {
+        return RangeParseOutcome::IgnoreRange;
+    };
+    if total_len == 0 || start >= total_len || end < start {
+        return RangeParseOutcome::Unsatisfiable;
+    }
+    RangeParseOutcome::Satisfiable(start, end.min(total_len - 1))
+}
+
 fn binary_or_json_response(
     method: Method,
+    req_headers: &HeaderMap,
     content_type: &'static str,
     etag: &str,
     cache_control: &'static str,
     bytes: Vec<u8>,
 ) -> Response {
-    let mut resp = if method == Method::HEAD {
-        Response::new(Body::empty())
-    } else {
-        Response::new(Body::from(bytes))
+    let total_len = bytes.len();
+    let strong_etag = format!("\"{}\"", etag);
+    if method == Method::HEAD {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::OK;
+        insert_header_str(resp.headers_mut(), "Content-Type", content_type);
+        insert_header_str(resp.headers_mut(), "ETag", &strong_etag);
+        insert_header_str(resp.headers_mut(), "Cache-Control", cache_control);
+        insert_header_str(resp.headers_mut(), "Accept-Ranges", "bytes");
+        insert_header_str(resp.headers_mut(), "Content-Length", &total_len.to_string());
+        return resp;
+    }
+
+    let mut range_headers = req_headers.get_all(header::RANGE).iter();
+    let single_range_raw = match (range_headers.next(), range_headers.next()) {
+        (Some(first), None) => first.to_str().ok(),
+        // Multiple Range headers are treated as multi-range and ignored (RFC 9110 §14.2).
+        _ => None,
     };
+    if let Some(range_raw) = single_range_raw {
+        let if_range_allows = match req_headers.get(header::IF_RANGE) {
+            None => true,
+            Some(v) => v.to_str().ok().map(str::trim).is_some_and(|val| {
+                !val.starts_with("W/") && !val.starts_with("w/") && val == strong_etag
+            }),
+        };
+        if if_range_allows {
+            match parse_single_byte_range(range_raw, total_len) {
+                RangeParseOutcome::Satisfiable(start, end) => {
+                    let slice = bytes[start..=end].to_vec();
+                    let slice_len = slice.len();
+                    let mut resp = Response::new(Body::from(slice));
+                    *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                    insert_header_str(resp.headers_mut(), "Content-Type", content_type);
+                    insert_header_str(resp.headers_mut(), "ETag", &strong_etag);
+                    insert_header_str(resp.headers_mut(), "Cache-Control", cache_control);
+                    insert_header_str(resp.headers_mut(), "Accept-Ranges", "bytes");
+                    insert_header_str(
+                        resp.headers_mut(),
+                        "Content-Range",
+                        &format!("bytes {}-{}/{}", start, end, total_len),
+                    );
+                    insert_header_str(resp.headers_mut(), "Content-Length", &slice_len.to_string());
+                    return resp;
+                }
+                RangeParseOutcome::Unsatisfiable => {
+                    let mut resp = Response::new(Body::empty());
+                    *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                    insert_header_str(resp.headers_mut(), "ETag", &strong_etag);
+                    insert_header_str(resp.headers_mut(), "Cache-Control", cache_control);
+                    insert_header_str(resp.headers_mut(), "Accept-Ranges", "bytes");
+                    insert_header_str(
+                        resp.headers_mut(),
+                        "Content-Range",
+                        &format!("bytes */{}", total_len),
+                    );
+                    return resp;
+                }
+                RangeParseOutcome::IgnoreRange => {}
+            }
+        }
+    }
+
+    let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
     insert_header_str(resp.headers_mut(), "Content-Type", content_type);
-    insert_header_str(resp.headers_mut(), "ETag", &format!("\"{}\"", etag));
+    insert_header_str(resp.headers_mut(), "ETag", &strong_etag);
     insert_header_str(resp.headers_mut(), "Cache-Control", cache_control);
+    insert_header_str(resp.headers_mut(), "Accept-Ranges", "bytes");
+    insert_header_str(resp.headers_mut(), "Content-Length", &total_len.to_string());
     resp
 }
 
@@ -2020,6 +2143,7 @@ async fn handle_get_post_inbox(state: &AppState, headers: &HeaderMap, body: Body
             }
             binary_or_json_response(
                 Method::GET,
+                headers,
                 "application/octet-stream",
                 &etag,
                 "no-store",
@@ -2051,5 +2175,38 @@ async fn handle_post_ack(state: &AppState, headers: &HeaderMap, body: Body) -> R
         )
             .into_response(),
         Err(e) => db_err_to_response(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_single_byte_range_handles_empty_total_and_case_insensitive_unit() {
+        assert!(matches!(
+            parse_single_byte_range("bytes=0-0", 0),
+            RangeParseOutcome::Unsatisfiable
+        ));
+        assert!(matches!(
+            parse_single_byte_range("bytes=-1", 0),
+            RangeParseOutcome::Unsatisfiable
+        ));
+        assert!(matches!(
+            parse_single_byte_range("BYTES=2-5", 10),
+            RangeParseOutcome::Satisfiable(2, 5)
+        ));
+        assert!(matches!(
+            parse_single_byte_range("bytes=8-999", 10),
+            RangeParseOutcome::Satisfiable(8, 9)
+        ));
+        assert!(matches!(
+            parse_single_byte_range("bytes=-4", 10),
+            RangeParseOutcome::Satisfiable(6, 9)
+        ));
+        assert!(matches!(
+            parse_single_byte_range("items=0-3", 10),
+            RangeParseOutcome::IgnoreRange
+        ));
     }
 }
