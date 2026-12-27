@@ -2019,6 +2019,9 @@ fn extract_confirm_token(mail_body: &str) -> String {
     url.split("token=")
         .nth(1)
         .expect("confirmation link must include token query param")
+        .split('&')
+        .next()
+        .unwrap_or("")
         .to_string()
 }
 
@@ -2104,7 +2107,10 @@ async fn email_limit_one_blocks_second_key_and_aliases_without_mail() {
         .unwrap();
     assert_eq!(conf1.status().as_u16(), 303);
     let loc1 = conf1.headers().get("location").unwrap().to_str().unwrap();
-    assert!(loc1.contains("1%2F1+accounts+for+this+email"), "loc={loc1}");
+    assert!(
+        loc1.contains("msg=key_activated&count=1&max=1"),
+        "loc={loc1}"
+    );
 
     // Late confirm for pk2 must fail atomically with 409 limit message.
     let conf2 = srv
@@ -2200,7 +2206,7 @@ async fn email_default_limit_two_flows_and_parallel_confirm_race() {
         .unwrap()
         .to_str()
         .unwrap()
-        .contains("1%2F2+accounts+for+this+email"));
+        .contains("msg=key_activated&count=1&max=2"));
 
     // Mint tokens for pk2 and pk3 while active_count == 1 (race scenario).
     srv.client
@@ -2236,7 +2242,7 @@ async fn email_default_limit_two_flows_and_parallel_confirm_race() {
         .unwrap()
         .to_str()
         .unwrap()
-        .contains("2%2F2+accounts+for+this+email"));
+        .contains("msg=key_activated&count=2&max=2"));
 
     // 3rd confirm MUST fail atomically at max=2.
     let c3 = srv
@@ -3674,4 +3680,319 @@ async fn admin_overview_active_config_renders_allowlist_and_redacts_secrets() {
         assert!(!details_slice.contains("<form"));
         assert!(!details_slice.contains("style="));
     }
+}
+
+#[tokio::test]
+async fn email_registration_flow_is_bilingual_matches_app_labels_and_rejects_spoofed_msg() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.mode.registration_gates = vec!["email".to_string()];
+    cfg.email.enabled = true;
+    cfg.email.transport = "log".to_string();
+    cfg.email.max_accounts_per_email = 2;
+    let srv = TestServer::start(cfg).await;
+
+    // 1. German email registration flow even when Accept-Language is English (explicit lang=de)
+    let (_, de_pk) = gen_keypair();
+    let de_reg_resp = srv
+        .client
+        .get(format!("{}/register?key={}&lang=de", srv.base_url, de_pk))
+        .header("Accept-Language", "en-US")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(de_reg_resp.status().as_u16(), 200);
+    let de_reg_html = de_reg_resp.text().await.unwrap();
+    assert!(de_reg_html.contains(r#"<input type="hidden" name="lang" value="de">"#));
+
+    let de_submit = srv
+        .client
+        .post(format!("{}/register/email", srv.base_url))
+        .header("Accept-Language", "en-US")
+        .form(&[
+            ("pubkey", de_pk.as_str()),
+            ("email", "nutzer@example.de"),
+            ("lang", "de"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(de_submit.status().as_u16(), 303);
+    let de_submit_loc = de_submit
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        de_submit_loc.contains("msg=email_sent&lang=de"),
+        "loc={de_submit_loc}"
+    );
+    let de_sent_html = srv
+        .client
+        .get(format!("{}{}", srv.base_url, de_submit_loc))
+        .header("Accept-Language", "en-US")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(de_sent_html.contains("Bestätigungslink versendet."));
+
+    let de_mails = srv.state.mailer.take_recorded();
+    assert_eq!(de_mails.len(), 1);
+    assert!(de_mails[0]
+        .subject
+        .contains("Freischaltung des Postfach-Schlüssels bestätigen"));
+    assert!(de_mails[0]
+        .body
+        .contains("Konten mit dieser E-Mail: 0 / 2 (nach Freischaltung: 1 / 2, 1 frei)"));
+    let de_confirm_url = de_mails[0]
+        .body
+        .lines()
+        .find(|l| l.starts_with("http://"))
+        .expect("confirm link in email")
+        .trim()
+        .to_string();
+    assert!(de_confirm_url.ends_with("&lang=de"), "url={de_confirm_url}");
+
+    let de_confirm_get = srv
+        .client
+        .get(&de_confirm_url)
+        .header("Accept-Language", "en-US")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(de_confirm_get.status().as_u16(), 200);
+    let de_confirm_html = de_confirm_get.text().await.unwrap();
+    assert!(de_confirm_html.contains("<html lang=\"de\">"));
+    assert!(de_confirm_html.contains("Schlüssel jetzt freischalten"));
+    assert!(de_confirm_html.contains(r#"<input type="hidden" name="lang" value="de">"#));
+
+    let de_tok = extract_confirm_token(&de_mails[0].body);
+    let de_confirm_post = srv
+        .client
+        .post(format!("{}/register/confirm", srv.base_url))
+        .header("Accept-Language", "en-US")
+        .form(&[("token", de_tok.as_str()), ("lang", "de")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(de_confirm_post.status().as_u16(), 303);
+    let de_done_loc = de_confirm_post
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        de_done_loc.contains("msg=key_activated&count=1&max=2&lang=de"),
+        "loc={de_done_loc}"
+    );
+    let de_done_html = srv
+        .client
+        .get(format!("{}{}", srv.base_url, de_done_loc))
+        .header("Accept-Language", "en-US")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let de_banner = de_done_html
+        .split(r#"<div class="alert ok">"#)
+        .nth(1)
+        .and_then(|s| s.split("</div>").next())
+        .expect("green banner rendered after German activation");
+    assert!(de_banner.contains("(1/2 Konten für diese E-Mail.)"));
+    assert!(de_banner.contains("Freischaltung prüfen"));
+    assert!(de_banner.contains("Abgleich &amp; Sichtbarkeit"));
+    assert!(de_done_html.contains("Freischaltung ausstehend"));
+    assert!(de_done_html.contains("<strong>Freischaltung prüfen</strong>"));
+    assert!(!de_done_html.contains("Re-check Activation"));
+    assert!(!de_done_html.contains("Aktivierung erneut prüfen"));
+
+    // 2. English email registration flow even when Accept-Language is German (explicit lang=en)
+    let (_, en_pk) = gen_keypair();
+    let en_submit = srv
+        .client
+        .post(format!("{}/register/email", srv.base_url))
+        .header("Accept-Language", "de-DE")
+        .form(&[
+            ("pubkey", en_pk.as_str()),
+            ("email", "nutzer@example.de"),
+            ("lang", "en"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(en_submit.status().as_u16(), 303);
+    let en_mails = srv.state.mailer.take_recorded();
+    assert_eq!(en_mails.len(), 1);
+    assert!(en_mails[0].subject.contains("Confirm Sync Key Activation"));
+    assert!(en_mails[0].body.contains("&lang=en"));
+
+    let en_tok = extract_confirm_token(&en_mails[0].body);
+    let en_confirm_post = srv
+        .client
+        .post(format!("{}/register/confirm", srv.base_url))
+        .header("Accept-Language", "de-DE")
+        .form(&[("token", en_tok.as_str()), ("lang", "en")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(en_confirm_post.status().as_u16(), 303);
+    let en_done_loc = en_confirm_post
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        en_done_loc.contains("msg=key_activated&count=2&max=2&lang=en"),
+        "loc={en_done_loc}"
+    );
+    let en_done_html = srv
+        .client
+        .get(format!("{}{}", srv.base_url, en_done_loc))
+        .header("Accept-Language", "de-DE")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let en_banner = en_done_html
+        .split(r#"<div class="alert ok">"#)
+        .nth(1)
+        .and_then(|s| s.split("</div>").next())
+        .expect("green banner rendered after English activation");
+    assert!(en_banner.contains("(2/2 accounts for this email.)"));
+    assert!(en_banner.contains("Check activation"));
+    assert!(en_banner.contains("Sync &amp; Visibility"));
+    assert!(en_done_html.contains("Key verification pending"));
+    assert!(en_done_html.contains("<strong>Check activation</strong>"));
+    assert!(!en_done_html.contains("Re-check Activation"));
+}
+
+#[tokio::test]
+async fn register_msg_allowlist_and_legacy_confirm_lang_edges() {
+    let (_admin_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.mode.registration_gates = vec!["email".to_string()];
+    cfg.email.enabled = true;
+    cfg.email.transport = "log".to_string();
+    let srv = TestServer::start(cfg).await;
+    let (_, de_pk) = gen_keypair();
+
+    // Closed ?msg= allowlist ignores spoofed arbitrary green banners; malformed numeric params stay HTTP 200
+    let spoof_resp = srv
+        .client
+        .get(format!(
+            "{}/register?key={}&msg=Free+Money+Claim+Here&count=abc&max=xyz&lang=de",
+            srv.base_url, de_pk
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof_resp.status().as_u16(), 200);
+    let spoof_html = spoof_resp.text().await.unwrap();
+    assert!(!spoof_html.contains(r#"<div class="alert ok">"#));
+    assert!(!spoof_html.contains("Free Money Claim Here"));
+
+    // Malformed or inconsistent count/max on a valid key_activated code must stay HTTP 200 and omit bogus counts
+    let bad_count_resp = srv
+        .client
+        .get(format!(
+            "{}/register?key={}&msg=key_activated&count=abc&max=xyz&lang=de",
+            srv.base_url, de_pk
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_count_resp.status().as_u16(), 200);
+    let bad_count_html = bad_count_resp.text().await.unwrap();
+    assert!(bad_count_html.contains("Schlüssel aktiviert! Zurück in der Human-Money-App"));
+
+    let bogus_range_html = srv
+        .client
+        .get(format!(
+            "{}/register?key={}&msg=key_activated&count=9999&max=1&lang=de",
+            srv.base_url, de_pk
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(bogus_range_html.contains("Schlüssel aktiviert! Zurück in der Human-Money-App"));
+    assert!(!bogus_range_html.contains("9999/1"));
+
+    // Early validation errors on POST /register/email must preserve explicit lang=de
+    let bad_email_resp = srv
+        .client
+        .post(format!("{}/register/email", srv.base_url))
+        .header("Accept-Language", "en-US")
+        .form(&[
+            ("pubkey", de_pk.as_str()),
+            ("email", "not-an-email"),
+            ("lang", "de"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_email_resp.status().as_u16(), 303);
+    let bad_email_loc = bad_email_resp
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(bad_email_loc.ends_with("&lang=de"), "loc={bad_email_loc}");
+
+    // Legacy confirm link without &lang= must still follow Accept-Language: de-DE
+    let legacy_confirm_html = srv
+        .client
+        .get(format!(
+            "{}/register/confirm?token={}",
+            srv.base_url,
+            sign_stateless_token(
+                srv.state.db.pepper(),
+                &SignedActionToken {
+                    action: "confirm_register".to_string(),
+                    pubkey: gen_keypair().1,
+                    email_hmac: "00".repeat(32),
+                    contact_email: None,
+                    profile: "free".to_string(),
+                    exp: unix_now().saturating_add(600),
+                    jti: "legacy-lang-test-jti".to_string(),
+                },
+            )
+        ))
+        .header("Accept-Language", "de-DE")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(legacy_confirm_html.contains("<html lang=\"de\">"));
+    assert!(legacy_confirm_html.contains("Schlüssel jetzt freischalten"));
+
+    // Spoofed profile on code_redeemed must NOT reflect arbitrary text
+    let spoof_prof_resp = srv
+        .client
+        .get(format!(
+            "{}/register?key={}&msg=code_redeemed&profile=FAKE_VIP_TIER&lang=en",
+            srv.base_url, de_pk
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof_prof_resp.status().as_u16(), 200);
+    let spoof_prof_html = spoof_prof_resp.text().await.unwrap();
+    assert!(spoof_prof_html.contains("Code redeemed!"));
+    assert!(!spoof_prof_html.contains("FAKE_VIP_TIER"));
 }

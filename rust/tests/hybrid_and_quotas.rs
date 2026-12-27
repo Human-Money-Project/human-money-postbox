@@ -445,7 +445,13 @@ async fn test_4_zero_pii_email_codes_downgrade_and_safe_deletion() {
         srv.state.db.get_registered_user(&k1_pk).unwrap().is_none(),
         "GET /register/confirm must not mutate before POST"
     );
-    let conf_tok = confirm_url.split("token=").nth(1).unwrap();
+    let conf_tok = confirm_url
+        .split("token=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
     let conf_resp = srv
         .client
         .post(format!("{}/register/confirm", srv.base_url))

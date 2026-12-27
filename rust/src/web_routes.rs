@@ -419,17 +419,127 @@ struct RegisterQuery {
     err: Option<String>,
     #[serde(default)]
     lang: Option<String>,
+    #[serde(default)]
+    count: Option<String>,
+    #[serde(default)]
+    max: Option<String>,
+    #[serde(default)]
+    slots: Option<String>,
+    #[serde(default)]
+    media: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
+}
+
+fn explicit_lang_code(query_lang: Option<&str>) -> Option<&'static str> {
+    match query_lang.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("de") => Some("de"),
+        Some("en") => Some("en"),
+        _ => None,
+    }
+}
+
+fn lang_query_suffix(query_lang: Option<&str>) -> &'static str {
+    match explicit_lang_code(query_lang) {
+        Some("de") => "&lang=de",
+        Some("en") => "&lang=en",
+        _ => "",
+    }
+}
+
+fn lang_hidden_input(query_lang: Option<&str>) -> String {
+    match explicit_lang_code(query_lang) {
+        Some(code) => format!(r#"<input type="hidden" name="lang" value="{code}">"#),
+        None => String::new(),
+    }
+}
+
+fn render_register_msg(
+    code: &str,
+    q: &RegisterQuery,
+    cfg: &Config,
+    is_de: bool,
+) -> Option<String> {
+    match code.trim() {
+        "email_sent" => Some(if is_de {
+            "Bestätigungslink versendet. Schau in dein Postfach und klicke auf den Link, um deinen Schlüssel freizuschalten."
+                .to_string()
+        } else {
+            "Confirmation link dispatched. Check your inbox and click the link to activate."
+                .to_string()
+        }),
+        "key_activated" => {
+            let count = q.count.as_deref().and_then(|v| v.parse::<u32>().ok());
+            let max = q.max.as_deref().and_then(|v| v.parse::<u32>().ok());
+            let slots_part = match (count, max) {
+                (Some(c), Some(m)) if m > 0 && c <= m && is_de => {
+                    format!(" ({c}/{m} Konten für diese E-Mail.)")
+                }
+                (Some(c), Some(m)) if m > 0 && c <= m => {
+                    format!(" ({c}/{m} accounts for this email.)")
+                }
+                _ => String::new(),
+            };
+            Some(if is_de {
+                format!(
+                    "Schlüssel aktiviert!{slots_part} Zurück in der Human-Money-App erkennt sie das meist automatisch — falls nicht, tippe unter Einstellungen → Abgleich & Sichtbarkeit auf „Freischaltung prüfen“."
+                )
+            } else {
+                format!(
+                    "Key activated!{slots_part} Return to the Human Money App — it usually detects this automatically; otherwise go to Settings → Sync & Visibility and click \"Check activation\"."
+                )
+            })
+        }
+        "code_redeemed" => {
+            let profile_label = q
+                .profile
+                .as_deref()
+                .and_then(|p| cfg.profiles.get(p).map(|prof| prof.display_name.as_str()));
+            Some(match (profile_label, is_de) {
+                (Some(name), true) => format!("Code eingelöst! Aktives Profil: {name}"),
+                (Some(name), false) => format!("Code redeemed! Profile active: {name}"),
+                (None, true) => "Code eingelöst!".to_string(),
+                (None, false) => "Code redeemed!".to_string(),
+            })
+        }
+        "pow_activated" => Some(if is_de {
+            "Über Proof-of-Work freigeschaltet!".to_string()
+        } else {
+            "Activated via Proof-of-Work!".to_string()
+        }),
+        "open_activated" => Some(if is_de {
+            "Konto freigeschaltet!".to_string()
+        } else {
+            "Account activated!".to_string()
+        }),
+        "delete_requested" => Some(if is_de {
+            "Falls Schlüssel und E-Mail zu einem per E-Mail bestätigten Konto passen, wurde ein Bestätigungslink zum Löschen versendet."
+                .to_string()
+        } else {
+            "If the key and email match an email-verified account, a deletion confirmation link has been sent."
+                .to_string()
+        }),
+        "account_deleted" => {
+            let slots = q.slots.as_deref().and_then(|v| v.parse::<u32>().ok());
+            let media = q.media.as_deref().and_then(|v| v.parse::<u32>().ok());
+            Some(match (slots, media, is_de) {
+                (Some(s), Some(m), true) => format!(
+                    "Kontodaten dauerhaft gelöscht ({s} Eintrag/Einträge, {m} Mediendatei(en))."
+                ),
+                (Some(s), Some(m), false) => {
+                    format!("Account data permanently deleted ({s} slot(s), {m} media blob(s)).")
+                }
+                (_, _, true) => "Kontodaten dauerhaft gelöscht.".to_string(),
+                (_, _, false) => "Account data permanently deleted.".to_string(),
+            })
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn prefer_german(query_lang: Option<&str>, headers: &HeaderMap) -> bool {
-    if let Some(raw) = query_lang {
-        let l = raw.trim().to_ascii_lowercase();
-        if l == "de" {
-            return true;
-        }
-        if l == "en" {
-            return false;
-        }
+    if let Some(code) = explicit_lang_code(query_lang) {
+        return code == "de";
     }
     headers
         .get(header::ACCEPT_LANGUAGE)
@@ -495,8 +605,12 @@ async fn register_page(
         en_w = if is_de { "400" } else { "700" },
     );
 
-    if let Some(ref m) = q.msg {
-        let _ = write!(body, r#"<div class="alert ok">{}</div>"#, escape_html(m));
+    if let Some(m) = q
+        .msg
+        .as_deref()
+        .and_then(|code| render_register_msg(code, &q, &state.config, is_de))
+    {
+        let _ = write!(body, r#"<div class="alert ok">{}</div>"#, escape_html(&m));
     }
     if let Some(ref e) = q.err {
         let _ = write!(body, r#"<div class="alert err">{}</div>"#, escape_html(e));
@@ -517,14 +631,7 @@ async fn register_page(
     });
 
     // Key Status Card
-    let lang_hidden = if q.lang.as_deref().is_some_and(|l| matches!(l, "de" | "en")) {
-        format!(
-            r#"<input type="hidden" name="lang" value="{}">"#,
-            escape_html(q.lang.as_deref().unwrap_or(""))
-        )
-    } else {
-        String::new()
-    };
+    let lang_hidden = lang_hidden_input(q.lang.as_deref());
     let _ = write!(
         body,
         r#"<div class="card"><h2>{heading}</h2>
@@ -615,9 +722,9 @@ async fn register_page(
                 }
             }
             body.push_str(if is_de {
-                r#"<p class="muted">Du kannst jetzt zur Human-Money-App zurückkehren und <strong>Aktivierung erneut prüfen</strong> klicken.</p></div>"#
+                r#"<p class="muted">Du kannst jetzt zur Human-Money-App zurückkehren. Sie erkennt die Freischaltung meist automatisch &mdash; falls das Postfach noch als &bdquo;Freischaltung ausstehend&ldquo; angezeigt wird, tippe unter <strong>Einstellungen &rarr; Abgleich &amp; Sichtbarkeit</strong> auf <strong>Freischaltung prüfen</strong>.</p></div>"#
             } else {
-                r#"<p class="muted">You can now return to your Human Money App and click <strong>Re-check Activation</strong>.</p></div>"#
+                r#"<p class="muted">You can now return to your Human Money App. It usually detects activation automatically &mdash; if the mailbox still shows as &ldquo;Key verification pending&rdquo;, go to <strong>Settings &rarr; Sync &amp; Visibility</strong> and click <strong>Check activation</strong>.</p></div>"#
             });
         } else if reg_rec
             .as_ref()
@@ -729,6 +836,7 @@ async fn register_page(
             <p class="muted">{pii_note}</p>
             <p class="muted"><strong>{limit_note}</strong></p>
             <form method="POST" action="{reg_base}/email">
+              {lang_hidden}
               <label>{key_lbl}</label>
               <input name="pubkey" value="{esc_key}" placeholder="{key_ph}" required>
               <label>{mail_lbl}</label>
@@ -1179,6 +1287,8 @@ fn public_auto_delete_days(cfg: &Config) -> u32 {
 struct EmailRegisterForm {
     pubkey: String,
     email: String,
+    #[serde(default)]
+    lang: Option<String>,
 }
 
 async fn register_email_submit(
@@ -1190,10 +1300,15 @@ async fn register_email_submit(
     if let Some(resp) = reject_if_revoked_registration(&state, false) {
         return resp;
     }
+    let is_de = prefer_german(form.lang.as_deref(), &headers);
+    let lang_suffix = lang_query_suffix(form.lang.as_deref());
     let reg_base = register_path_with_prefix(&state.config);
     if !state.config.gate_enabled("email") {
-        return Redirect::to(&format!("{}?err=Email+registration+disabled", reg_base))
-            .into_response();
+        return Redirect::to(&format!(
+            "{}?err=Email+registration+disabled{}",
+            reg_base, lang_suffix
+        ))
+        .into_response();
     }
     let ip = extract_client_ip(
         peer.map(|ConnectInfo(s)| s),
@@ -1201,16 +1316,20 @@ async fn register_email_submit(
         state.config.server.trusted_proxy_hops,
     );
     let Some(pubkey) = normalize_pubkey_hex(&form.pubkey) else {
-        return Redirect::to(&format!("{}?err=Invalid+public+sync+key", reg_base)).into_response();
-    };
-    let Some(canon_email) = canonicalize_email(&form.email) else {
         return Redirect::to(&format!(
-            "{}?key={}&err=Invalid+email+address",
-            reg_base, pubkey
+            "{}?err=Invalid+public+sync+key{}",
+            reg_base, lang_suffix
         ))
         .into_response();
     };
-    if let Some(resp) = ensure_pubkey_unregistered_for_public_gate(&state, &pubkey) {
+    let Some(canon_email) = canonicalize_email(&form.email) else {
+        return Redirect::to(&format!(
+            "{}?key={}&err=Invalid+email+address{}",
+            reg_base, pubkey, lang_suffix
+        ))
+        .into_response();
+    };
+    if let Some(resp) = ensure_pubkey_unregistered_for_public_gate(&state, &pubkey, lang_suffix) {
         return resp;
     }
     let slot_status =
@@ -1221,10 +1340,11 @@ async fn register_email_submit(
             Ok(status) => status,
             Err(err) => {
                 return Redirect::to(&format!(
-                    "{}?key={}&err={}",
+                    "{}?key={}&err={}{}",
                     reg_base,
                     pubkey,
-                    url_encode(&sanitize_db_err_for_ui(&err))
+                    url_encode(&sanitize_db_err_for_ui(&err)),
+                    lang_suffix
                 ))
                 .into_response();
             }
@@ -1232,8 +1352,8 @@ async fn register_email_submit(
     let Some(subnet_guard) = state.rate_limiter.try_reserve_registration_subnet(ip) else {
         let _ = record_registration_subnet_limit(&state, "email");
         return Redirect::to(&format!(
-            "{}?key={}&err=Daily+subnet+registration+limit+reached",
-            reg_base, pubkey
+            "{}?key={}&err=Daily+subnet+registration+limit+reached{}",
+            reg_base, pubkey, lang_suffix
         ))
         .into_response();
     };
@@ -1262,61 +1382,93 @@ async fn register_email_submit(
     };
     let token = sign_stateless_token(state.db.pepper(), &claims);
     let confirm_link = format!(
-        "{}{}/confirm?token={}",
-        state.config.server.public_base_url, state.config.mode.register_path, token
+        "{}{}/confirm?token={}&lang={}",
+        state.config.server.public_base_url,
+        state.config.mode.register_path,
+        token,
+        if is_de { "de" } else { "en" }
     );
     let after_count = slot_status.active_count.saturating_add(1);
     let remaining = slot_status.max_accounts.saturating_sub(after_count);
     let auto_delete_days = public_auto_delete_days(&state.config);
-    let auto_delete_line = if auto_delete_days > 0 {
-        format!(
-            "\nUnused free accounts are auto-deleted after {} days (slot becomes free again).",
-            auto_delete_days
+    let (mail_subject, mail_body) = if is_de {
+        let auto_delete_line = if auto_delete_days > 0 {
+            format!(
+                "\nUngenutzte kostenlose Konten werden nach {} Tagen automatisch gelöscht (der Platz wird wieder frei).",
+                auto_delete_days
+            )
+        } else {
+            String::new()
+        };
+        (
+            format!(
+                "{} — Freischaltung des Postfach-Schlüssels bestätigen",
+                state.config.mode.service_name
+            ),
+            format!(
+                "Hallo,\n\nbitte bestätige deinen Human-Money-Postfach-Schlüssel:\n{}\n\nHier freischalten (gültig für {} Min.):\n{}\n\n--- Info ---\nKonten mit dieser E-Mail: {} / {} (nach Freischaltung: {} / {}, {} frei)\nBewahre diese E-Mail auf, falls du diesen Schlüssel später löschen möchtest.{}\n",
+                pubkey,
+                state.config.email.token_ttl_minutes,
+                confirm_link,
+                slot_status.active_count,
+                slot_status.max_accounts,
+                after_count,
+                slot_status.max_accounts,
+                remaining,
+                auto_delete_line,
+            ),
         )
     } else {
-        String::new()
-    };
-    let mail_body = format!(
-        "Hello,\n\nPlease confirm your Human Money Postbox key:\n{}\n\nActivate here (valid for {} min):\n{}\n\n--- Info ---\nAccounts with this email: {} / {} (after activation: {} / {}, {} free)\nKeep this email if you later want to delete this key.{}\n",
-        pubkey,
-        state.config.email.token_ttl_minutes,
-        confirm_link,
-        slot_status.active_count,
-        slot_status.max_accounts,
-        after_count,
-        slot_status.max_accounts,
-        remaining,
-        auto_delete_line,
-    );
-    if let Err(err) = state
-        .send_mail_tracked(
-            form.email.trim(),
-            &format!(
+        let auto_delete_line = if auto_delete_days > 0 {
+            format!(
+                "\nUnused free accounts are auto-deleted after {} days (slot becomes free again).",
+                auto_delete_days
+            )
+        } else {
+            String::new()
+        };
+        (
+            format!(
                 "{} — Confirm Sync Key Activation",
                 state.config.mode.service_name
             ),
-            &mail_body,
+            format!(
+                "Hello,\n\nPlease confirm your Human Money Postbox key:\n{}\n\nActivate here (valid for {} min):\n{}\n\n--- Info ---\nAccounts with this email: {} / {} (after activation: {} / {}, {} free)\nKeep this email if you later want to delete this key.{}\n",
+                pubkey,
+                state.config.email.token_ttl_minutes,
+                confirm_link,
+                slot_status.active_count,
+                slot_status.max_accounts,
+                after_count,
+                slot_status.max_accounts,
+                remaining,
+                auto_delete_line,
+            ),
         )
+    };
+    if let Err(err) = state
+        .send_mail_tracked(form.email.trim(), &mail_subject, &mail_body)
         .await
     {
         tracing::error!(error = %err, "Failed to send confirmation email");
         return Redirect::to(&format!(
-            "{}?key={}&err={}",
+            "{}?key={}&err={}{}",
             reg_base,
             pubkey,
-            url_encode("Failed to send confirmation email. Please contact the operator.")
+            url_encode(if is_de {
+                "Bestätigungs-E-Mail konnte nicht gesendet werden. Bitte kontaktiere den Betreiber."
+            } else {
+                "Failed to send confirmation email. Please contact the operator."
+            }),
+            lang_suffix,
         ))
         .into_response();
     }
     subnet_guard.commit();
 
     Redirect::to(&format!(
-        "{}?key={}&msg={}",
-        reg_base,
-        pubkey,
-        url_encode(
-            "Confirmation link dispatched. Check your inbox and click the link to activate."
-        )
+        "{}?key={}&msg=email_sent{}",
+        reg_base, pubkey, lang_suffix
     ))
     .into_response()
 }
@@ -1325,14 +1477,24 @@ async fn register_email_submit(
 struct TokenQuery {
     #[serde(default)]
     token: String,
+    #[serde(default)]
+    lang: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct TokenForm {
     token: String,
+    #[serde(default)]
+    lang: Option<String>,
 }
 
-async fn register_confirm(State(state): State<AppState>, Query(q): Query<TokenQuery>) -> Response {
+async fn register_confirm(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    let is_de = prefer_german(q.lang.as_deref(), &headers);
+    let lang_suffix = lang_query_suffix(q.lang.as_deref());
     let reg_base = register_path_with_prefix(&state.config);
     let root_path = if state.config.base_path_prefix().is_empty() {
         "/".to_string()
@@ -1346,19 +1508,27 @@ async fn register_confirm(State(state): State<AppState>, Query(q): Query<TokenQu
         return resp;
     }
     if !state.config.gate_enabled("email") {
-        return Redirect::to(&format!("{}?err=Email+registration+disabled", reg_base))
-            .into_response();
+        return Redirect::to(&format!(
+            "{}?err=Email+registration+disabled{}",
+            reg_base, lang_suffix
+        ))
+        .into_response();
     }
     let now = unix_now();
     let claims = match verify_stateless_token(state.db.pepper(), &q.token, "confirm_register", now)
     {
         Ok(c) => c,
         Err(e) => {
-            return Redirect::to(&format!("{}?err={}", reg_base, url_encode(&e))).into_response();
+            return Redirect::to(&format!("{}?err={}{}", reg_base, url_encode(&e), lang_suffix))
+                .into_response();
         }
     };
     let Some(pubkey) = normalize_pubkey_hex(&claims.pubkey) else {
-        return Redirect::to(&format!("{}?err=Invalid+public+sync+key", reg_base)).into_response();
+        return Redirect::to(&format!(
+            "{}?err=Invalid+public+sync+key{}",
+            reg_base, lang_suffix
+        ))
+        .into_response();
     };
     if state
         .db
@@ -1366,32 +1536,60 @@ async fn register_confirm(State(state): State<AppState>, Query(q): Query<TokenQu
         .unwrap_or(false)
     {
         return Redirect::to(&format!(
-            "{}?key={}&err=Confirmation+link+already+used",
-            reg_base, pubkey
+            "{}?key={}&err=Confirmation+link+already+used{}",
+            reg_base, pubkey, lang_suffix
         ))
         .into_response();
     }
-    let body = format!(
-        r#"<div class="card">
+    let lang_hidden = lang_hidden_input(q.lang.as_deref());
+    let body = if is_de {
+        format!(
+            r#"<div class="card">
+        <h2>Freischaltung des Postfach-Schlüssels bestätigen</h2>
+        <p class="muted">Bestätige die Freischaltung für den öffentlichen Postfach-Schlüssel <code>{}</code> im Profil <strong>{}</strong>.</p>
+        <form method="POST" action="{}/confirm">
+          <input type="hidden" name="token" value="{}">
+          {}
+          <button type="submit">Schlüssel jetzt freischalten</button>
+        </form>
+        </div>"#,
+            escape_html(&pubkey),
+            escape_html(&claims.profile),
+            escape_html(&reg_base),
+            escape_html(&q.token),
+            lang_hidden,
+        )
+    } else {
+        format!(
+            r#"<div class="card">
         <h2>Confirm Sync Key Activation</h2>
         <p class="muted">Confirm activation for public sync key <code>{}</code> on profile <strong>{}</strong>.</p>
         <form method="POST" action="{}/confirm">
           <input type="hidden" name="token" value="{}">
+          {}
           <button type="submit">Confirm &amp; Activate Key</button>
         </form>
         </div>"#,
-        escape_html(&pubkey),
-        escape_html(&claims.profile),
-        escape_html(&reg_base),
-        escape_html(&q.token)
-    );
+            escape_html(&pubkey),
+            escape_html(&claims.profile),
+            escape_html(&reg_base),
+            escape_html(&q.token),
+            lang_hidden,
+        )
+    };
     html_response(
         StatusCode::OK,
-        layout_html(
-            "Confirm Registration",
+        layout_html_with_lang(
+            if is_de {
+                "Registrierung bestätigen"
+            } else {
+                "Confirm Registration"
+            },
             &state.config.mode.service_name,
             &state.config.mode.operator_contact,
             &body,
+            860,
+            is_de,
         ),
     )
 }
@@ -1400,9 +1598,7 @@ async fn register_confirm_post(
     State(state): State<AppState>,
     Form(form): Form<TokenForm>,
 ) -> Response {
-    if let Some(resp) = reject_if_revoked_registration(&state, false) {
-        return resp;
-    }
+    let lang_suffix = lang_query_suffix(form.lang.as_deref());
     let reg_base = register_path_with_prefix(&state.config);
     let root_path = if state.config.base_path_prefix().is_empty() {
         "/".to_string()
@@ -1416,20 +1612,32 @@ async fn register_confirm_post(
         return resp;
     }
     if !state.config.gate_enabled("email") {
-        return Redirect::to(&format!("{}?err=Email+registration+disabled", reg_base))
-            .into_response();
+        return Redirect::to(&format!(
+            "{}?err=Email+registration+disabled{}",
+            reg_base, lang_suffix
+        ))
+        .into_response();
     }
     let now = unix_now();
     let claims =
         match verify_stateless_token(state.db.pepper(), &form.token, "confirm_register", now) {
             Ok(c) => c,
             Err(e) => {
-                return Redirect::to(&format!("{}?err={}", reg_base, url_encode(&e)))
-                    .into_response();
+                return Redirect::to(&format!(
+                    "{}?err={}{}",
+                    reg_base,
+                    url_encode(&e),
+                    lang_suffix
+                ))
+                .into_response();
             }
         };
     let Some(pubkey) = normalize_pubkey_hex(&claims.pubkey) else {
-        return Redirect::to(&format!("{}?err=Invalid+public+sync+key", reg_base)).into_response();
+        return Redirect::to(&format!(
+            "{}?err=Invalid+public+sync+key{}",
+            reg_base, lang_suffix
+        ))
+        .into_response();
     };
 
     // Atomically consume JTI and register user in one write transaction.
@@ -1447,21 +1655,17 @@ async fn register_confirm_post(
         Ok((_, slot_status)) => {
             state.metrics.record_activity(ActivityCategory::Register);
             Redirect::to(&format!(
-                "{}?key={}&msg={}",
-                reg_base,
-                pubkey,
-                url_encode(&format!(
-                    "Key activated! ({}/{} accounts for this email.) Return to the Human Money App and click Re-check Activation.",
-                    slot_status.active_count, slot_status.max_accounts
-                ))
+                "{}?key={}&msg=key_activated&count={}&max={}{}",
+                reg_base, pubkey, slot_status.active_count, slot_status.max_accounts, lang_suffix
             ))
             .into_response()
         }
         Err(e) => Redirect::to(&format!(
-            "{}?key={}&err={}",
+            "{}?key={}&err={}{}",
             reg_base,
             pubkey,
-            url_encode(&sanitize_db_err_for_ui(&e))
+            url_encode(&sanitize_db_err_for_ui(&e)),
+            lang_suffix
         ))
         .into_response(),
     }
@@ -1495,10 +1699,10 @@ async fn register_redeem_submit(
         Ok(rec) => {
             state.metrics.record_activity(ActivityCategory::Register);
             Redirect::to(&format!(
-                "{}?key={}&msg={}",
+                "{}?key={}&msg=code_redeemed&profile={}",
                 reg_base,
                 pubkey,
-                url_encode(&format!("Code redeemed! Profile active: {}", rec.profile))
+                url_encode(&rec.profile)
             ))
             .into_response()
         }
@@ -1710,7 +1914,7 @@ async fn register_pow_submit(
     let Some(pubkey) = normalize_pubkey_hex(&form.pubkey) else {
         return Redirect::to(&format!("{}?err=Invalid+public+sync+key", reg_base)).into_response();
     };
-    if let Some(resp) = ensure_pubkey_unregistered_for_public_gate(&state, &pubkey) {
+    if let Some(resp) = ensure_pubkey_unregistered_for_public_gate(&state, &pubkey, "") {
         return resp;
     }
     let challenge = form.challenge.trim();
@@ -1746,7 +1950,7 @@ async fn register_pow_submit(
             subnet_guard.commit();
             state.metrics.record_activity(ActivityCategory::Register);
             Redirect::to(&format!(
-                "{}?key={}&msg=Activated+via+Proof-of-Work!",
+                "{}?key={}&msg=pow_activated",
                 reg_base, pubkey
             ))
             .into_response()
@@ -1788,7 +1992,7 @@ async fn register_open_submit(
     let Some(pubkey) = normalize_pubkey_hex(&form.pubkey) else {
         return Redirect::to(&format!("{}?err=Invalid+public+sync+key", reg_base)).into_response();
     };
-    if let Some(resp) = ensure_pubkey_unregistered_for_public_gate(&state, &pubkey) {
+    if let Some(resp) = ensure_pubkey_unregistered_for_public_gate(&state, &pubkey, "") {
         return resp;
     }
     let Some(subnet_guard) = state.rate_limiter.try_reserve_registration_subnet(ip) else {
@@ -1809,7 +2013,7 @@ async fn register_open_submit(
             subnet_guard.commit();
             state.metrics.record_activity(ActivityCategory::Register);
             Redirect::to(&format!(
-                "{}?key={}&msg=Account+activated!",
+                "{}?key={}&msg=open_activated",
                 reg_base, pubkey
             ))
             .into_response()
@@ -1902,10 +2106,8 @@ async fn register_delete_request(
 
     // Generic message prevents probing whether arbitrary key is bound to an email
     Redirect::to(&format!(
-        "{}?key={}&msg={}",
-        reg_base,
-        pubkey,
-        url_encode("If the key and email match an email-verified account, a deletion confirmation link has been sent.")
+        "{}?key={}&msg=delete_requested",
+        reg_base, pubkey
     ))
     .into_response()
 }
@@ -2027,13 +2229,8 @@ async fn register_delete_confirm_post(
         now,
     ) {
         Ok(outcome) => Redirect::to(&format!(
-            "{}?key={}&msg={}",
-            reg_base,
-            pubkey,
-            url_encode(&format!(
-                "Account data permanently deleted ({} slot(s), {} media blob(s)).",
-                outcome.deleted_slots, outcome.deleted_media
-            ))
+            "{}?key={}&msg=account_deleted&slots={}&media={}",
+            reg_base, pubkey, outcome.deleted_slots, outcome.deleted_media
         ))
         .into_response(),
         Err(e) => Redirect::to(&format!(
@@ -2107,7 +2304,11 @@ fn reject_if_revoked_registration(state: &AppState, json_mode: bool) -> Option<R
     }
 }
 
-fn ensure_pubkey_unregistered_for_public_gate(state: &AppState, pubkey: &str) -> Option<Response> {
+fn ensure_pubkey_unregistered_for_public_gate(
+    state: &AppState,
+    pubkey: &str,
+    lang_suffix: &str,
+) -> Option<Response> {
     let reg_base = register_path_with_prefix(&state.config);
     match state.db.get_registered_user(pubkey) {
         Ok(Some(rec)) => {
@@ -2116,15 +2317,19 @@ fn ensure_pubkey_unregistered_for_public_gate(state: &AppState, pubkey: &str) ->
             } else {
                 "Public+key+is+already+registered"
             };
-            Some(Redirect::to(&format!("{}?key={}&err={}", reg_base, pubkey, msg)).into_response())
+            Some(
+                Redirect::to(&format!("{}?key={}&err={}{}", reg_base, pubkey, msg, lang_suffix))
+                    .into_response(),
+            )
         }
         Ok(None) => None,
         Err(e) => Some(
             Redirect::to(&format!(
-                "{}?key={}&err={}",
+                "{}?key={}&err={}{}",
                 reg_base,
                 pubkey,
-                url_encode(&sanitize_db_err_for_ui(&e))
+                url_encode(&sanitize_db_err_for_ui(&e)),
+                lang_suffix
             ))
             .into_response(),
         ),
