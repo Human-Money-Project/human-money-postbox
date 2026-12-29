@@ -562,7 +562,7 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                     ChannelQuotaConfig {
                         max_bytes: 524_288,
                         ttl_days: 60,
-                        max_user_count: Some(6),
+                        max_user_count: Some(10),
                         max_user_bytes: Some(1_048_576),
                     },
                 ),
@@ -1559,6 +1559,13 @@ mod tests {
             free.channels.get("wot").expect("wot channel").max_bytes,
             131_072
         );
+        assert_eq!(
+            free.channels
+                .get("media")
+                .expect("media channel")
+                .max_user_count,
+            Some(10)
+        );
         let friends = profiles.get("friends").expect("friends profile must exist");
         assert_eq!(
             friends
@@ -1579,6 +1586,14 @@ mod tests {
                 .expect("example post channel")
                 .max_bytes,
             524_288
+        );
+        assert_eq!(
+            ex_free
+                .channels
+                .get("media")
+                .expect("example media channel")
+                .max_user_count,
+            Some(10)
         );
         let ex_friends = ex.profiles.get("friends").expect("example friends profile");
         assert_eq!(

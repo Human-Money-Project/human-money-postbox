@@ -148,7 +148,7 @@ ttl_days = 90
 [profiles.free.channels.media]
 max_bytes = 524288
 ttl_days = 60
-max_user_count = 6
+max_user_count = 10
 max_user_bytes = 1048576
 
 [profiles.friends]
