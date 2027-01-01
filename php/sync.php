@@ -21,16 +21,16 @@ if (!function_exists('sodium_crypto_sign_verify_detached') || !in_array('sha3-25
 }
 
 define('HUMOCO_SYNC_PROTOCOL_VERSION', 1);
-define('HUMOCO_SYNC_SERVER_VERSION', '0.4.19');
+define('HUMOCO_SYNC_SERVER_VERSION', '0.5.0');
 define('HUMOCO_SYNC_ADMIN_MEMBER_CHANNELS', ['card', 'wot', 'backup', 'post', 'media', 'lock']);
 define('HUMOCO_SYNC_INDEX_CHANNELS', ['card', 'card_delta', 'wot']);
 
 define('HUMOCO_POST_INBOX_TTL_SECS', 90 * 86400);
-define('HUMOCO_POST_INBOX_MAX_ENTRIES', 32);
+define('HUMOCO_POST_INBOX_MAX_ENTRIES', 128);
 define('HUMOCO_POST_INBOX_MAX_TOTAL_BYTES', 4 * 1024 * 1024);
 define('HUMOCO_POST_INBOX_MAX_ENTRY_BYTES', 524288);
-define('HUMOCO_POST_INBOX_PERSONAL_MAX_ENTRIES', 4);
-define('HUMOCO_POST_INBOX_PERSONAL_MAX_BYTES', 524288);
+define('HUMOCO_POST_INBOX_PERSONAL_MAX_ENTRIES', 16);
+define('HUMOCO_POST_INBOX_PERSONAL_MAX_BYTES', 2 * 1024 * 1024);
 define('HUMOCO_POST_INBOX_OPEN_TOKEN_MAX_ENTRIES', 16);
 define('HUMOCO_POST_INBOX_OPEN_TOKEN_PER_IP_MAX_ENTRIES', 8);
 define('HUMOCO_POST_INBOX_OPEN_TOKEN_MAX_BYTES', 1048576);
@@ -1112,9 +1112,9 @@ function sync_check_member_ratelimit($disableRateLimit, $lockFp, $stateFile, arr
         return;
     }
     $bucketKey = $isSealChannel ? 'seal_member_buckets' : 'member_buckets';
-    $cap = $isSealChannel ? 45.0 : 15.0;
-    $refillPerSec = $isSealChannel ? 3.0 : 0.25;
-    $retryAfter = $isSealChannel ? '1' : '4';
+    $cap = $isSealChannel ? 45.0 : 30.0;
+    $refillPerSec = $isSealChannel ? 3.0 : 0.5;
+    $retryAfter = $isSealChannel ? '1' : '2';
     if (!isset($state[$bucketKey][$pubkey])) {
         $state[$bucketKey][$pubkey] = [$now, $cap];
     }
@@ -1152,7 +1152,7 @@ function sync_rate_limit_ip_key(string $rawIp): string {
 // 1-Inode IP rate limiter file
 $rlFp = null;
 $ipBucketIdx = 0;
-$bucket = ['ipTag' => 0, 'lastTs' => $now, 'tokens' => 30.0, 'failCount' => 0];
+$bucket = ['ipTag' => 0, 'lastTs' => $now, 'tokens' => 60.0, 'failCount' => 0];
 
 if (!$disableRateLimit) {
     $rlFile = dirname($configFile) . DIRECTORY_SEPARATOR . 'ratelimit.bin.php';
@@ -1182,17 +1182,17 @@ if (!$disableRateLimit) {
     if ($rawBucket !== false && strlen($rawBucket) === 16) {
         $bucket = unpack('VipTag/VlastTs/ftokens/VfailCount', $rawBucket);
     } else {
-        $bucket = ['ipTag' => 0, 'lastTs' => 0, 'tokens' => 30.0, 'failCount' => 0];
+        $bucket = ['ipTag' => 0, 'lastTs' => 0, 'tokens' => 60.0, 'failCount' => 0];
     }
 
     if ($bucket['ipTag'] !== $ipBucketTag) {
-        $bucket = ['ipTag' => $ipBucketTag, 'lastTs' => $now, 'tokens' => 30.0, 'failCount' => 0];
+        $bucket = ['ipTag' => $ipBucketTag, 'lastTs' => $now, 'tokens' => 60.0, 'failCount' => 0];
     } else {
         $elapsed = max(0, $now - $bucket['lastTs']);
         if ($bucket['failCount'] >= 10 && $elapsed >= 900) {
             $bucket['failCount'] = 0;
         }
-        $bucket['tokens'] = min(30.0, $bucket['tokens'] + $elapsed * 0.5);
+        $bucket['tokens'] = min(60.0, $bucket['tokens'] + $elapsed * 1.0);
         if ($bucket['failCount'] < 10) {
             $bucket['lastTs'] = $now;
         }
@@ -1418,8 +1418,12 @@ function sync_read_post_acl_file(string $aclPath): ?array {
     return $decoded;
 }
 
-function sync_respond_json_error(int $statusCode, $lockFp, ?string $stateFile, ?array $state, string $msg, array $commonHeaders): never {
-    $payload = json_encode(['error' => $msg], JSON_UNESCAPED_SLASHES);
+function sync_respond_json_error(int $statusCode, $lockFp, ?string $stateFile, ?array $state, string $msg, array $commonHeaders, ?string $reason = null): never {
+    $body = ['error' => $msg];
+    if ($reason !== null && $reason !== '') {
+        $body['reason'] = $reason;
+    }
+    $payload = json_encode($body, JSON_UNESCAPED_SLASHES);
     $hdrs = array_merge($commonHeaders, ['Content-Type' => 'application/json; charset=utf-8']);
     if ($stateFile !== null && $state !== null) {
         sync_save_and_respond($statusCode, $lockFp, $stateFile, $state, $payload, $hdrs);
@@ -3499,8 +3503,11 @@ if ($method === 'POST' && isset($_GET['post_deposit'], $_GET['slot']) && count($
         lazy_prune_slots($dataDir, $channels, $state, $now);
     }
 
+    $postInboxMaxEntries = (isset($config['post_inbox_max_entries']) && is_int($config['post_inbox_max_entries']) && $config['post_inbox_max_entries'] >= 1 && $config['post_inbox_max_entries'] <= 4096)
+        ? $config['post_inbox_max_entries']
+        : HUMOCO_POST_INBOX_MAX_ENTRIES;
     $depositResult = sync_with_post_lock($dataDir, $rawSlot, static function () use (
-        $dataDir, $rawSlot, $rawEntry, $sourceKind, $hash16Bin, $tag16, $now, &$state, $maxTotalBytes, $postTtlSecs
+        $dataDir, $rawSlot, $rawEntry, $sourceKind, $hash16Bin, $tag16, $now, &$state, $maxTotalBytes, $postTtlSecs, $postInboxMaxEntries
     ) {
         $inboxFile = $dataDir . DIRECTORY_SEPARATOR . $rawSlot . '.post.bin';
         $oldFileBytes = is_file($inboxFile) ? (filesize($inboxFile) ?: 0) : 0;
@@ -3531,7 +3538,13 @@ if ($method === 'POST' && isset($_GET['post_deposit'], $_GET['slot']) && count($
                         }
                     }
                 }
-                return ['status' => 200, 'idempotent' => true, 'tag' => bin2hex($tag16)];
+                $idemTotalBytes = 0;
+                foreach ($entries as $e) {
+                    $idemTotalBytes += strlen($e['raw_entry']);
+                }
+                $idemSpaceLow = ($sourceKind === HUMOCO_POST_SOURCE_PERSONAL)
+                    && ((count($entries) * 4) >= ($postInboxMaxEntries * 3) || ($idemTotalBytes * 4) >= (HUMOCO_POST_INBOX_MAX_TOTAL_BYTES * 3));
+                return ['status' => 200, 'idempotent' => true, 'tag' => bin2hex($tag16), 'space_low' => $idemSpaceLow];
             }
         }
 
@@ -3540,8 +3553,11 @@ if ($method === 'POST' && isset($_GET['post_deposit'], $_GET['slot']) && count($
             $curTotalBytes += strlen($e['raw_entry']);
         }
         $entryLen = strlen($rawEntry);
-        if (count($entries) >= HUMOCO_POST_INBOX_MAX_ENTRIES || ($curTotalBytes + $entryLen) > HUMOCO_POST_INBOX_MAX_TOTAL_BYTES) {
-            return ['status' => 507, 'error' => 'inbox_full'];
+        if (count($entries) >= $postInboxMaxEntries) {
+            return ['status' => 507, 'error' => 'inbox_full', 'reason' => 'count'];
+        }
+        if (($curTotalBytes + $entryLen) > HUMOCO_POST_INBOX_MAX_TOTAL_BYTES) {
+            return ['status' => 507, 'error' => 'inbox_full', 'reason' => 'bytes'];
         }
 
         if ($sourceKind === HUMOCO_POST_SOURCE_PERSONAL) {
@@ -3553,8 +3569,11 @@ if ($method === 'POST' && isset($_GET['post_deposit'], $_GET['slot']) && count($
                     $pBytes += strlen($e['raw_entry']);
                 }
             }
-            if ($pCount >= HUMOCO_POST_INBOX_PERSONAL_MAX_ENTRIES || ($pBytes + $entryLen) > HUMOCO_POST_INBOX_PERSONAL_MAX_BYTES) {
-                return ['status' => 507, 'error' => 'ticket_quota_exceeded'];
+            if ($pCount >= HUMOCO_POST_INBOX_PERSONAL_MAX_ENTRIES) {
+                return ['status' => 507, 'error' => 'ticket_quota_exceeded', 'reason' => 'count'];
+            }
+            if (($pBytes + $entryLen) > HUMOCO_POST_INBOX_PERSONAL_MAX_BYTES) {
+                return ['status' => 507, 'error' => 'ticket_quota_exceeded', 'reason' => 'bytes'];
             }
         } else {
             $oCount = 0;
@@ -3570,10 +3589,13 @@ if ($method === 'POST' && isset($_GET['post_deposit'], $_GET['slot']) && count($
                 }
             }
             if ($oIpCount >= HUMOCO_POST_INBOX_OPEN_TOKEN_PER_IP_MAX_ENTRIES) {
-                return ['status' => 429, 'error' => 'open_token_ip_quota_exceeded'];
+                return ['status' => 429, 'error' => 'open_token_ip_quota_exceeded', 'reason' => 'count'];
             }
-            if ($oCount >= HUMOCO_POST_INBOX_OPEN_TOKEN_MAX_ENTRIES || ($oBytes + $entryLen) > HUMOCO_POST_INBOX_OPEN_TOKEN_MAX_BYTES) {
-                return ['status' => 507, 'error' => 'ticket_quota_exceeded'];
+            if ($oCount >= HUMOCO_POST_INBOX_OPEN_TOKEN_MAX_ENTRIES) {
+                return ['status' => 507, 'error' => 'open_token_quota_exceeded', 'reason' => 'count'];
+            }
+            if (($oBytes + $entryLen) > HUMOCO_POST_INBOX_OPEN_TOKEN_MAX_BYTES) {
+                return ['status' => 507, 'error' => 'open_token_quota_exceeded', 'reason' => 'bytes'];
             }
         }
 
@@ -3596,10 +3618,10 @@ if ($method === 'POST' && isset($_GET['post_deposit'], $_GET['slot']) && count($
         }
         if ($deltaBytes > 0) {
             if (($state['used_bytes'] - $totalAllMediaBytes) + $deltaBytes > $maxTotalBytes) {
-                return ['status' => 507, 'error' => 'inbox_full'];
+                return ['status' => 507, 'error' => 'inbox_full', 'reason' => 'bytes'];
             }
             if ($state['used_bytes'] + $deltaBytes > $maxTotalBytes && !evict_oldest_media_for_space($dataDir, $state, $deltaBytes, $maxTotalBytes)) {
-                return ['status' => 507, 'error' => 'inbox_full'];
+                return ['status' => 507, 'error' => 'inbox_full', 'reason' => 'bytes'];
             }
         }
 
@@ -3607,7 +3629,10 @@ if ($method === 'POST' && isset($_GET['post_deposit'], $_GET['slot']) && count($
             return ['status' => 500, 'error' => 'Failed to persist post inbox'];
         }
         $state['used_bytes'] = max(0, $state['used_bytes'] + $deltaBytes);
-        return ['status' => 200, 'idempotent' => false, 'tag' => bin2hex($tag16)];
+        $newTotalBytes = $curTotalBytes + $entryLen;
+        $spaceLow = ($sourceKind === HUMOCO_POST_SOURCE_PERSONAL)
+            && ((count($entries) * 4) >= ($postInboxMaxEntries * 3) || ($newTotalBytes * 4) >= (HUMOCO_POST_INBOX_MAX_TOTAL_BYTES * 3));
+        return ['status' => 200, 'idempotent' => false, 'tag' => bin2hex($tag16), 'space_low' => $spaceLow];
     });
 
     if ($depositResult['status'] !== 200) {
@@ -3615,13 +3640,17 @@ if ($method === 'POST' && isset($_GET['post_deposit'], $_GET['slot']) && count($
         if ($depositResult['status'] === 429 && $depositResult['error'] === 'open_token_ip_quota_exceeded') {
             $errHeaders['Retry-After'] = '15';
         }
-        sync_respond_json_error($depositResult['status'], $lockFp, $stateFile, $state, $depositResult['error'], $errHeaders);
+        sync_respond_json_error($depositResult['status'], $lockFp, $stateFile, $state, $depositResult['error'], $errHeaders, $depositResult['reason'] ?? null);
     }
-    sync_save_and_respond(200, $lockFp, $stateFile, $state, json_encode([
+    $okBody = [
         'status'     => 'ok',
         'tag'        => $depositResult['tag'],
         'idempotent' => $depositResult['idempotent'],
-    ], JSON_UNESCAPED_SLASHES), array_merge($commonHeaders, [
+    ];
+    if (!empty($depositResult['space_low'])) {
+        $okBody['space_low'] = true;
+    }
+    sync_save_and_respond(200, $lockFp, $stateFile, $state, json_encode($okBody, JSON_UNESCAPED_SLASHES), array_merge($commonHeaders, [
         'Content-Type' => 'application/json; charset=utf-8',
     ]));
 }

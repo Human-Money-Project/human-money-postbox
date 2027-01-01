@@ -2108,15 +2108,17 @@ async fn handle_post_deposit(
         .db
         .deposit_post_entry(&state.config, &slot_pk, raw_ticket, client_ip, &bytes, now)
     {
-        Ok(out) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
+        Ok(out) => {
+            let mut body = serde_json::json!({
                 "status": "ok",
                 "tag": out.tag_hex,
                 "idempotent": out.idempotent,
-            })),
-        )
-            .into_response(),
+            });
+            if out.space_low {
+                body["space_low"] = serde_json::Value::Bool(true);
+            }
+            (StatusCode::OK, Json(body)).into_response()
+        }
         Err(e) => db_err_to_response(e),
     }
 }

@@ -215,15 +215,41 @@ pub fn db_err_to_response(err: DbError) -> Response {
                     return resp;
                 }
             }
-            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            let mut resp = json_error(code, &message);
+            if status == 507 {
+                if let Some((err_code, reason)) = message.split_once(':') {
+                    if matches!(
+                        err_code,
+                        "inbox_full" | "ticket_quota_exceeded" | "open_token_quota_exceeded"
+                    ) && !reason.is_empty()
+                    {
+                        return (
+                            StatusCode::INSUFFICIENT_STORAGE,
+                            Json(serde_json::json!({
+                                "error": err_code,
+                                "reason": reason,
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
             if status == 429 && message == "open_token_ip_quota_exceeded" {
+                let mut resp = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "error": "open_token_ip_quota_exceeded",
+                        "reason": "count",
+                    })),
+                )
+                    .into_response();
                 resp.headers_mut().insert(
                     axum::http::header::RETRY_AFTER,
                     axum::http::HeaderValue::from_static("15"),
                 );
+                return resp;
             }
-            resp
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            json_error(code, &message)
         }
         DbError::Revoked(notice) => (
             StatusCode::GONE,

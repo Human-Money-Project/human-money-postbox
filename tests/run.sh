@@ -1677,15 +1677,17 @@ ack_all = json.dumps({"tags": list(new_tags)}).encode()
 st, _, _ = http_req(f"{endpoint}?post_ack", "POST", {**sign_member("POST", "post_ack", ack_all), "Content-Type": "application/json"}, ack_all)
 assert st == 200
 
-# 7. Quotas: 4 per personal ticket (507 ticket_quota_exceeded), 8 open_token (507), 32 total (507 inbox_full, 0 FIFO eviction)
-for i in range(4):
+# 7. Quotas: 16 per personal ticket (507 ticket_quota_exceeded + reason), 16 open_token (8/IP -> 429, 507 open_token_quota_exceeded), 128 total (507 inbox_full, 0 FIFO eviction) + space_low >= 75%
+for i in range(16):
     ent, _ = make_entry(50 + i)
-    assert http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tickets2[0].hex()}, ent)[0] == 200
-ent5, _ = make_entry(55)
-st507, _, b507 = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tickets2[0].hex()}, ent5)
-assert st507 == 507 and json.loads(b507)["error"] == "ticket_quota_exceeded"
+    st_ok, _, b_ok = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tickets2[0].hex()}, ent)
+    assert st_ok == 200 and "space_low" not in json.loads(b_ok), f"unexpected deposit {i}: {st_ok} {b_ok}"
+ent17, _ = make_entry(66)
+st507, _, b507 = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tickets2[0].hex()}, ent17)
+j507 = json.loads(b507)
+assert st507 == 507 and j507["error"] == "ticket_quota_exceeded" and j507.get("reason") == "count", f"got {st507} {b507}"
 # Other ticket still works
-assert http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tickets2[1].hex()}, ent5)[0] == 200
+assert http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tickets2[1].hex()}, ent17)[0] == 200
 
 # 16 open_token entries cap across IPs; single IP caps at 8 -> 9th is 429 open_token_ip_quota_exceeded with Retry-After: 15
 for i in range(8):
@@ -1693,28 +1695,37 @@ for i in range(8):
     assert http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": b64u(tok2)}, ent)[0] == 200
 ent_o9, _ = make_entry(79)
 sto, ohdrs, bo = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": b64u(tok2)}, ent_o9)
-assert sto == 429 and json.loads(bo)["error"] == "open_token_ip_quota_exceeded"
+jo = json.loads(bo)
+assert sto == 429 and jo["error"] == "open_token_ip_quota_exceeded" and jo.get("reason") == "count", f"got {sto} {bo}"
 assert {k.lower(): v for k, v in ohdrs.items()}.get("retry-after") == "15", f"Expected Retry-After: 15, got {ohdrs}"
 
-# Fill remaining 19 slots up to 32 across personal tickets 1..=9 -> 33rd is 507 inbox_full, 0 FIFO eviction
-# (Already in box: 4 on tickets2[0], 1 on tickets2[1], 8 on tok2 => 13 entries; need 19 more)
-for idx in range(19):
+# Fill remaining 103 slots up to 128 across personal tickets 1..=9 -> 95th has no space_low, 96th has space_low: true, 129th is 507 inbox_full
+# (Already in box: 16 on tickets2[0], 1 on tickets2[1], 8 on tok2 => 25 entries; need 103 more)
+for idx in range(103):
     ent, _ = make_entry(100 + idx)
-    tick = tickets2[2 + (idx // 3)]
+    tick = tickets2[1 + (idx // 14)]
     stx, _, bx = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tick.hex()}, ent)
     assert stx == 200, f"fill {idx} failed {stx}: {bx}"
+    jx = json.loads(bx)
+    total_now = 25 + idx + 1
+    if total_now == 95:
+        assert "space_low" not in jx, f"95/128 must not set space_low: {jx}"
+    elif total_now == 96:
+        assert jx.get("space_low") is True, f"96/128 must set space_low: {jx}"
 
-ent33, _ = make_entry(199)
-st_full, _, b_full = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tickets2[9].hex()}, ent33)
-assert st_full == 507 and json.loads(b_full)["error"] == "inbox_full"
+ent129, _ = make_entry(250)
+st_full, _, b_full = http_req(f"{endpoint}?post_deposit&slot={friend_pk}", "POST", {"X-Post-Ticket": tickets2[9].hex()}, ent129)
+j_full = json.loads(b_full)
+assert st_full == 507 and j_full["error"] == "inbox_full" and j_full.get("reason") == "count", f"got {st_full} {b_full}"
 
 st, _, final_raw = http_req(f"{endpoint}?post_inbox", "GET", sign_member("GET", "post_inbox", b""))
 final_tags = parse_hmpost02_tags(final_raw)
-assert len(final_tags) == 32 and ent33[56:72].hex() not in final_tags
+assert len(final_tags) == 128 and ent129[56:72].hex() not in final_tags
 
-# Clean up inbox & post member
-ack_final = json.dumps({"tags": final_tags}).encode()
-assert http_req(f"{endpoint}?post_ack", "POST", {**sign_member("POST", "post_ack", ack_final), "Content-Type": "application/json"}, ack_final)[0] == 200
+# Clean up inbox & post member in 64-tag chunks
+for off in range(0, len(final_tags), 64):
+    ack_chunk = json.dumps({"tags": final_tags[off:off+64]}).encode()
+    assert http_req(f"{endpoint}?post_ack", "POST", {**sign_member("POST", "post_ack", ack_chunk), "Content-Type": "application/json"}, ack_chunk)[0] == 200
 print(f"OK Group 14 ({label}) all post-mailbox parity, quota, and concurrency checks passed")
 PYEOF
 
@@ -1759,7 +1770,7 @@ EOF
   done
 
   local got_info_429=false
-  for _ in $(seq 1 35); do
+  for _ in $(seq 1 70); do
     local ic
     ic="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${rl_port}/sync.php?info")"
     if [[ "$ic" == "429" ]]; then
@@ -2256,13 +2267,13 @@ EOF
     sleep 0.1
   done
 
-  for _ in $(seq 1 30); do
+  for _ in $(seq 1 65); do
     curl -s -o /dev/null -H "X-Test-Remote-Addr: 2001:db8:abcd:1234::1" "http://127.0.0.1:${rl6_port}/sync.php?info"
   done
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -H "X-Test-Remote-Addr: 2001:db8:abcd:1234:dead:beef::99" "http://127.0.0.1:${rl6_port}/sync.php?info")" "429" "SYNC-S06-12: IPv6 /64 shares rate-limit bucket across interface IDs"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -H "X-Test-Remote-Addr: ::1" "http://127.0.0.1:${rl6_port}/sync.php?info")" "200" "SYNC-S06-12: ::1 loopback stays isolated from non-loopback IPv6"
 
-  for _ in $(seq 1 30); do
+  for _ in $(seq 1 65); do
     curl -s -o /dev/null -H "X-Test-Remote-Addr: 203.0.113.7" "http://127.0.0.1:${rl6_port}/sync.php?info"
   done
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -H "X-Test-Remote-Addr: ::ffff:203.0.113.7" "http://127.0.0.1:${rl6_port}/sync.php?info")" "429" "SYNC-S06-12: IPv4-mapped IPv6 shares rate-limit bucket with IPv4"

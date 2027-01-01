@@ -393,7 +393,7 @@ async fn open_token_two_slot_rotation_is_deterministic() {
 }
 
 #[tokio::test]
-async fn personal_ticket_quota_enforces_4_entries_and_512kib_with_isolation() {
+async fn personal_ticket_quota_enforces_16_entries_and_2mib_with_isolation() {
     let (admin_sk, admin_pk) = gen_keypair();
     let (owner_sk, owner_pk) = gen_keypair();
     let srv = TestServer::start(base_hybrid_config(&admin_pk)).await;
@@ -421,8 +421,8 @@ async fn personal_ticket_quota_enforces_4_entries_and_512kib_with_isolation() {
         200
     );
 
-    // 4 small entries (4096 + 76 = 4172 B each) hit 4-entry cap
-    for i in 0u8..4 {
+    // 16 small entries (4096 + 76 = 4172 B each) hit 16-entry personal cap
+    for i in 0u8..16 {
         let (e, _, _) = build_post_box_entry(i, 4096);
         assert_eq!(
             deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(t_spam)), &e)
@@ -432,39 +432,39 @@ async fn personal_ticket_quota_enforces_4_entries_and_512kib_with_isolation() {
             200
         );
     }
-    let (e5, _, _) = build_post_box_entry(5, 4096);
-    let over_count = deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(t_spam)), &e5).await;
+    let (e17, _, _) = build_post_box_entry(17, 4096);
+    let over_count = deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(t_spam)), &e17).await;
     assert_eq!(over_count.status().as_u16(), 507);
-    assert_eq!(
-        over_count.json::<serde_json::Value>().await.unwrap()["error"],
-        "ticket_quota_exceeded"
-    );
+    let over_count_json = over_count.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(over_count_json["error"], "ticket_quota_exceeded");
+    assert_eq!(over_count_json["reason"], "count");
 
     // Another personal ticket still succeeds immediately
     assert_eq!(
-        deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(t_other)), &e5)
+        deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(t_other)), &e17)
             .await
             .status()
             .as_u16(),
         200
     );
 
-    // Byte quota (512 KiB = 524_288 B): 2nd 262_144 tier (+76 header -> 524_440 > 524_288) -> 507
-    let (big1, _, _) = build_post_box_entry(6, 262_144);
-    let (big2, _, _) = build_post_box_entry(7, 262_144);
-    assert_eq!(
-        deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(t_big)), &big1)
-            .await
-            .status()
-            .as_u16(),
-        200
-    );
-    let over_bytes = deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(t_big)), &big2).await;
+    // Byte quota (2 MiB = 2_097_152 B): 5th 524_202 tier (+76 header -> 524_278 * 5 > 2 MiB) -> 507 bytes
+    for i in 0u8..4 {
+        let (big, _, _) = build_post_box_entry(60 + i, 524_202);
+        assert_eq!(
+            deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(t_big)), &big)
+                .await
+                .status()
+                .as_u16(),
+            200
+        );
+    }
+    let (big5, _, _) = build_post_box_entry(64, 524_202);
+    let over_bytes = deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(t_big)), &big5).await;
     assert_eq!(over_bytes.status().as_u16(), 507);
-    assert_eq!(
-        over_bytes.json::<serde_json::Value>().await.unwrap()["error"],
-        "ticket_quota_exceeded"
-    );
+    let over_bytes_json = over_bytes.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(over_bytes_json["error"], "ticket_quota_exceeded");
+    assert_eq!(over_bytes_json["reason"], "bytes");
 }
 
 #[tokio::test]
@@ -532,10 +532,9 @@ async fn open_token_quota_caps_at_3_per_ip_16_entries_and_1mib_leaving_contact_r
             .and_then(|v| v.to_str().ok()),
         Some("15")
     );
-    assert_eq!(
-        troll9.json::<serde_json::Value>().await.unwrap()["error"],
-        "open_token_ip_quota_exceeded"
-    );
+    let troll9_body = troll9.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(troll9_body["error"], "open_token_ip_quota_exceeded");
+    assert_eq!(troll9_body["reason"], "count");
 
     // 2. Remaining 8 entries from distinct client IPs succeed up to 16 total -> 17th from fresh IP is 507
     for i in 0u8..8 {
@@ -570,10 +569,9 @@ async fn open_token_quota_caps_at_3_per_ip_16_entries_and_1mib_leaving_contact_r
         .await
         .unwrap();
     assert_eq!(r17.status().as_u16(), 507);
-    assert_eq!(
-        r17.json::<serde_json::Value>().await.unwrap()["error"],
-        "ticket_quota_exceeded"
-    );
+    let r17_json = r17.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(r17_json["error"], "open_token_quota_exceeded");
+    assert_eq!(r17_json["reason"], "count");
 
     // Contact still succeeds in reserved capacity
     let (ec, _, _) = build_post_box_entry(60, 262_144);
@@ -619,20 +617,20 @@ async fn open_token_quota_caps_at_3_per_ip_16_entries_and_1mib_leaving_contact_r
     );
     let over_1mib = deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(tok2)), &o3).await;
     assert_eq!(over_1mib.status().as_u16(), 507);
-    assert_eq!(
-        over_1mib.json::<serde_json::Value>().await.unwrap()["error"],
-        "ticket_quota_exceeded"
-    );
+    let over_1mib_json = over_1mib.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(over_1mib_json["error"], "open_token_quota_exceeded");
+    assert_eq!(over_1mib_json["reason"], "bytes");
 }
 
 #[tokio::test]
-async fn full_32_entry_inbox_returns_507_without_fifo_eviction() {
+async fn full_128_entry_inbox_space_low_and_profile_downsize() {
     let (admin_sk, admin_pk) = gen_keypair();
     let (owner_sk, owner_pk) = gen_keypair();
     let srv = TestServer::start(base_hybrid_config(&admin_pk)).await;
     authorize_post_members(&srv, &admin_sk, &[&owner_pk]).await;
 
     let salt = [0x66u8; 16];
+    let tok_open = [0xEEu8; 16];
     let mut tickets = Vec::new();
     let mut ticket_hashes = Vec::new();
     for seed in 1u8..=10 {
@@ -641,7 +639,7 @@ async fn full_32_entry_inbox_returns_507_without_fifo_eviction() {
         tickets.push(t);
     }
     assert_eq!(
-        put_post_acl(&srv, &owner_sk, &salt, &ticket_hashes, &[])
+        put_post_acl(&srv, &owner_sk, &salt, &ticket_hashes, &[hash16_hex(&tok_open)])
             .await
             .status()
             .as_u16(),
@@ -649,35 +647,139 @@ async fn full_32_entry_inbox_returns_507_without_fifo_eviction() {
     );
 
     let mut expected_tags = Vec::new();
-    for i in 0u8..32 {
-        let t = &tickets[(i / 4) as usize];
+    // 95th entry (< 75% of 128) must NOT set space_low; 96th entry (== 75%) MUST set space_low: true on personal only
+    for i in 0u8..128 {
+        let t = &tickets[(i / 16) as usize];
         let (e, tag16, _) = build_post_box_entry(100 + i, 4096);
-        assert_eq!(
-            deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(t)), &e)
-                .await
-                .status()
-                .as_u16(),
-            200
-        );
+        let resp = deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(t)), &e).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let json = resp.json::<serde_json::Value>().await.unwrap();
+        if i + 1 == 95 {
+            assert!(
+                json.get("space_low").is_none(),
+                "95/128 (<75%) must not set space_low"
+            );
+        } else if i + 1 == 96 {
+            assert_eq!(json["space_low"], serde_json::Value::Bool(true));
+            // Verify open_token never exposes space_low even at >= 75%
+            let (eo, _, _) = build_post_box_entry(250, 4096);
+            let ro = deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(tok_open)), &eo).await;
+            assert_eq!(ro.status().as_u16(), 200);
+            let jo = ro.json::<serde_json::Value>().await.unwrap();
+            assert!(
+                jo.get("space_low").is_none(),
+                "open_token response must never leak space_low"
+            );
+            // Ack the open_token test entry immediately so personal loop fills cleanly to 128
+            assert_eq!(
+                ack_tags(&srv, &owner_sk, &[hex::encode(&eo[56..72])])
+                    .await
+                    .status()
+                    .as_u16(),
+                200
+            );
+        }
         expected_tags.push(tag16);
     }
 
-    // 33rd deposit on unused personal ticket MUST fail 507 inbox_full
-    let (e33, _, _) = build_post_box_entry(199, 4096);
-    let full = deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(tickets[9])), &e33).await;
+    // 129th deposit on unused personal ticket MUST fail 507 inbox_full with reason: count
+    let (e129, _, _) = build_post_box_entry(240, 4096);
+    let full = deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(tickets[9])), &e129).await;
     assert_eq!(full.status().as_u16(), 507);
-    assert_eq!(
-        full.json::<serde_json::Value>().await.unwrap()["error"],
-        "inbox_full"
-    );
+    let full_json = full.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(full_json["error"], "inbox_full");
+    assert_eq!(full_json["reason"], "count");
 
-    // No FIFO eviction: exact 32 original tags remain intact
+    // No FIFO eviction: exact 128 original tags remain intact and ack cleanly in 64-tag chunks
     let inbox_bytes = get_post_inbox(&srv, &owner_sk, None)
         .await
         .bytes()
         .await
         .unwrap();
-    assert_eq!(parse_hmpost02_tags(&inbox_bytes), expected_tags);
+    let got_tags = parse_hmpost02_tags(&inbox_bytes);
+    assert_eq!(got_tags, expected_tags);
+    let tag_hexes: Vec<String> = got_tags.into_iter().map(hex::encode).collect();
+    for chunk in tag_hexes.chunks(64) {
+        assert_eq!(
+            ack_tags(&srv, &owner_sk, chunk).await.status().as_u16(),
+            200
+        );
+    }
+}
+
+#[tokio::test]
+async fn profile_config_downsize_allows_reading_and_acking_existing_entries() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (owner_sk, owner_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    let admin_prof = cfg.mode.admin_app_profile.clone();
+    cfg.profiles
+        .get_mut(&admin_prof)
+        .unwrap()
+        .channels
+        .get_mut("post")
+        .unwrap()
+        .max_user_count = Some(6);
+    let srv = TestServer::start(cfg).await;
+    authorize_post_members(&srv, &admin_sk, &[&owner_pk]).await;
+
+    let salt = [0x67u8; 16];
+    let t = derive_test_ticket(1, &salt);
+    assert_eq!(
+        put_post_acl(&srv, &owner_sk, &salt, &[hash16_hex(&t)], &[])
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // 4 entries OK (4/6 < 75%), 5th sets space_low: true (5/6 >= 75%), 6th OK, 7th -> 507 inbox_full count
+    let mut tags = Vec::new();
+    for i in 0u8..6 {
+        let (e, tag16, _) = build_post_box_entry(i, 4096);
+        let resp = deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(t)), &e).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let json = resp.json::<serde_json::Value>().await.unwrap();
+        if i + 1 == 4 {
+            assert!(json.get("space_low").is_none());
+        } else if i + 1 == 5 {
+            assert_eq!(json["space_low"], serde_json::Value::Bool(true));
+        }
+        tags.push(hex::encode(tag16));
+    }
+    let (e7, _, _) = build_post_box_entry(7, 4096);
+    let r7 = deposit_with_ticket(&srv, &owner_pk, Some(&hex::encode(t)), &e7).await;
+    assert_eq!(r7.status().as_u16(), 507);
+    let j7 = r7.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(j7["error"], "inbox_full");
+    assert_eq!(j7["reason"], "count");
+
+    // Reopen check against lowered limit via DB directly: all 6 remain readable & ackable
+    let mut smaller_cfg = base_hybrid_config(&admin_pk);
+    let smaller_admin_prof = smaller_cfg.mode.admin_app_profile.clone();
+    smaller_cfg
+        .profiles
+        .get_mut(&smaller_admin_prof)
+        .unwrap()
+        .channels
+        .get_mut("post")
+        .unwrap()
+        .max_user_count = Some(2);
+    let now = human_money_postbox::crypto::unix_now();
+    let (raw_inbox, _) = srv
+        .state
+        .db
+        .get_post_inbox(&smaller_cfg, &owner_pk, now)
+        .expect("reading inbox above lowered limit must succeed");
+    assert_eq!(parse_hmpost02_tags(&raw_inbox).len(), 6);
+    let ack_body = serde_json::to_vec(&serde_json::json!({ "tags": tags })).unwrap();
+    assert_eq!(
+        srv.state
+            .db
+            .ack_post_entries(&smaller_cfg, &owner_pk, &ack_body, now)
+            .expect("acking inbox above lowered limit must succeed"),
+        6
+    );
 }
 
 #[tokio::test]

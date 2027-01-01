@@ -553,8 +553,8 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                     ChannelQuotaConfig {
                         max_bytes: 524_288,
                         ttl_days: 90,
-                        max_user_count: None,
-                        max_user_bytes: None,
+                        max_user_count: Some(128),
+                        max_user_bytes: Some(4_194_304),
                     },
                 ),
                 (
@@ -637,8 +637,8 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                     ChannelQuotaConfig {
                         max_bytes: 524_288,
                         ttl_days: 90,
-                        max_user_count: None,
-                        max_user_bytes: None,
+                        max_user_count: Some(128),
+                        max_user_bytes: Some(4_194_304),
                     },
                 ),
                 (
@@ -721,8 +721,8 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                     ChannelQuotaConfig {
                         max_bytes: 524_288,
                         ttl_days: 180,
-                        max_user_count: None,
-                        max_user_bytes: None,
+                        max_user_count: Some(128),
+                        max_user_bytes: Some(4_194_304),
                     },
                 ),
                 (

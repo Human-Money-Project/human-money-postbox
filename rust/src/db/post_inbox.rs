@@ -13,11 +13,11 @@ use crate::crypto::sha256_hex;
 use crate::sync_routes::parse_json_strict;
 
 pub const POST_INBOX_TTL_DAYS: u32 = 90;
-pub const POST_INBOX_MAX_ENTRIES: usize = 32;
+pub const POST_INBOX_MAX_ENTRIES: usize = 128;
 pub const POST_INBOX_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 pub const POST_INBOX_MAX_ENTRY_BYTES: usize = 524_288;
-pub const POST_INBOX_PERSONAL_MAX_ENTRIES: usize = 4;
-pub const POST_INBOX_PERSONAL_MAX_BYTES: usize = 524_288;
+pub const POST_INBOX_PERSONAL_MAX_ENTRIES: usize = 16;
+pub const POST_INBOX_PERSONAL_MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const POST_INBOX_OPEN_TOKEN_MAX_ENTRIES: usize = 16;
 pub const POST_INBOX_OPEN_TOKEN_PER_IP_MAX_ENTRIES: usize = 8;
 pub const POST_INBOX_OPEN_TOKEN_MAX_BYTES: usize = 1_048_576;
@@ -83,6 +83,31 @@ pub struct PostSaltResponse {
 pub struct PostDepositOutcome {
     pub tag_hex: String,
     pub idempotent: bool,
+    pub space_low: bool,
+}
+
+fn is_inbox_space_low(
+    entry_count: usize,
+    total_bytes: usize,
+    max_entries: usize,
+    max_total_bytes: usize,
+) -> bool {
+    entry_count.saturating_mul(4) >= max_entries.saturating_mul(3)
+        || total_bytes.saturating_mul(4) >= max_total_bytes.saturating_mul(3)
+}
+
+fn resolve_post_inbox_limits(profile: &crate::config::ProfileConfig) -> (usize, usize) {
+    let q = profile.channels.get("post");
+    let max_entries = q
+        .and_then(|c| c.max_user_count)
+        .filter(|&v| v > 0)
+        .unwrap_or(POST_INBOX_MAX_ENTRIES);
+    let max_total_bytes = q
+        .and_then(|c| c.max_user_bytes)
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(POST_INBOX_MAX_TOTAL_BYTES);
+    (max_entries, max_total_bytes)
 }
 
 #[derive(Debug, Deserialize)]
@@ -488,6 +513,8 @@ impl SyncDb {
             };
             let pruned = prune_expired_post_entries(&mut inbox.entries, now_secs, post_ttl_secs);
 
+            let (max_entries, max_total_bytes) = resolve_post_inbox_limits(&access.profile);
+
             if inbox.entries.iter().any(|e| e.tag16 == tag16) {
                 if pruned {
                     if inbox.entries.is_empty() {
@@ -497,16 +524,25 @@ impl SyncDb {
                         post_inboxes.insert(slot_pubkey, bytes.as_slice())?;
                     }
                 }
+                let space_low = source_kind == POST_SOURCE_PERSONAL
+                    && is_inbox_space_low(
+                        inbox.entries.len(),
+                        inbox.total_payload_bytes(),
+                        max_entries,
+                        max_total_bytes,
+                    );
                 PostDepositOutcome {
                     tag_hex: hex::encode(tag16),
                     idempotent: true,
+                    space_low,
                 }
             } else {
                 let cur_total_bytes = inbox.total_payload_bytes();
-                if inbox.entries.len() >= POST_INBOX_MAX_ENTRIES
-                    || cur_total_bytes.saturating_add(raw_entry.len()) > POST_INBOX_MAX_TOTAL_BYTES
-                {
-                    return Err(DbError::http(507, "inbox_full"));
+                if inbox.entries.len() >= max_entries {
+                    return Err(DbError::http(507, "inbox_full:count"));
+                }
+                if cur_total_bytes.saturating_add(raw_entry.len()) > max_total_bytes {
+                    return Err(DbError::http(507, "inbox_full:bytes"));
                 }
 
                 if source_kind == POST_SOURCE_PERSONAL {
@@ -519,10 +555,11 @@ impl SyncDb {
                             p_bytes = p_bytes.saturating_add(e.raw_entry.len());
                         }
                     }
-                    if p_count >= POST_INBOX_PERSONAL_MAX_ENTRIES
-                        || p_bytes.saturating_add(raw_entry.len()) > POST_INBOX_PERSONAL_MAX_BYTES
-                    {
-                        return Err(DbError::http(507, "ticket_quota_exceeded"));
+                    if p_count >= POST_INBOX_PERSONAL_MAX_ENTRIES {
+                        return Err(DbError::http(507, "ticket_quota_exceeded:count"));
+                    }
+                    if p_bytes.saturating_add(raw_entry.len()) > POST_INBOX_PERSONAL_MAX_BYTES {
+                        return Err(DbError::http(507, "ticket_quota_exceeded:bytes"));
                     }
                 } else {
                     let mut o_count = 0usize;
@@ -540,10 +577,11 @@ impl SyncDb {
                     if o_ip_count >= POST_INBOX_OPEN_TOKEN_PER_IP_MAX_ENTRIES {
                         return Err(DbError::http(429, "open_token_ip_quota_exceeded"));
                     }
-                    if o_count >= POST_INBOX_OPEN_TOKEN_MAX_ENTRIES
-                        || o_bytes.saturating_add(raw_entry.len()) > POST_INBOX_OPEN_TOKEN_MAX_BYTES
-                    {
-                        return Err(DbError::http(507, "ticket_quota_exceeded"));
+                    if o_count >= POST_INBOX_OPEN_TOKEN_MAX_ENTRIES {
+                        return Err(DbError::http(507, "open_token_quota_exceeded:count"));
+                    }
+                    if o_bytes.saturating_add(raw_entry.len()) > POST_INBOX_OPEN_TOKEN_MAX_BYTES {
+                        return Err(DbError::http(507, "open_token_quota_exceeded:bytes"));
                     }
                 }
 
@@ -593,7 +631,7 @@ impl SyncDb {
                     ) {
                         return match err {
                             DbError::Http { status: 507, .. } => {
-                                Err(DbError::http(507, "inbox_full"))
+                                Err(DbError::http(507, "inbox_full:bytes"))
                             }
                             other => Err(other),
                         };
@@ -614,15 +652,26 @@ impl SyncDb {
                     now_secs,
                 ) {
                     return match err {
-                        DbError::Http { status: 507, .. } => Err(DbError::http(507, "inbox_full")),
+                        DbError::Http { status: 507, .. } => {
+                            Err(DbError::http(507, "inbox_full:bytes"))
+                        }
                         other => Err(other),
                     };
                 }
 
                 post_inboxes.insert(slot_pubkey, encoded.as_slice())?;
+                let new_total_bytes = cur_total_bytes.saturating_add(raw_entry.len());
+                let space_low = source_kind == POST_SOURCE_PERSONAL
+                    && is_inbox_space_low(
+                        inbox.entries.len(),
+                        new_total_bytes,
+                        max_entries,
+                        max_total_bytes,
+                    );
                 PostDepositOutcome {
                     tag_hex: hex::encode(tag16),
                     idempotent: false,
+                    space_low,
                 }
             }
         };
